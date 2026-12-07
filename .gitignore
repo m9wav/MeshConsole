@@ -134,5 +134,8 @@ dmypy.json
 # pytype static type analyzer
 .pytype/
 CLAUDE.md
-CHANGELOG.md
 scripts
+
+# Raspberry Pi image build artefacts
+pi-image/.cache/
+pi-image/out/

@@ -1,0 +1,10 @@
+
+  MeshConsole appliance — https://github.com/m9wav/MeshConsole
+
+    Web UI     http://meshconsole.local/
+    Config     /etc/meshconsole/config.ini
+    Data       /var/lib/meshconsole/
+    Service    sudo systemctl status|restart meshconsole
+    Logs       journalctl -u meshconsole -f
+    Upgrade    sudo /opt/meshconsole/venv/bin/pip install -U "meshconsole[all]" && sudo systemctl restart meshconsole
+

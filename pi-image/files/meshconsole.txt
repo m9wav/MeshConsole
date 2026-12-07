@@ -1,0 +1,18 @@
+# MeshConsole appliance settings — read once, on the very first boot.
+# Edit this file on the SD card (it is on the FAT "bootfs" partition, so any
+# computer can open it) BEFORE the first boot.  Everything is optional.
+
+# Password for sending messages / traceroutes from the web UI.
+# Leave empty to have a unique one generated; it will be written to
+# meshconsole-password.txt next to this file.
+WEB_PASSWORD=
+
+# Port for the web UI (default 80 → http://meshconsole.local/)
+#WEB_PORT=80
+
+# Days of packet history to keep (default 30, 0 = keep forever)
+#RETENTION_DAYS=30
+
+# Wi-Fi, SSH, user account, hostname and timezone are standard Raspberry Pi OS
+# settings: set them in Raspberry Pi Imager's "OS customisation" when flashing,
+# or edit user-data / network-config on this partition (cloud-init).

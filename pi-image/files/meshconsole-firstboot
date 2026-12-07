@@ -1,0 +1,68 @@
+#!/bin/bash
+# MeshConsole appliance first-boot setup.
+#
+#  * applies optional settings from /boot/firmware/meshconsole.txt
+#    (WEB_PASSWORD, WEB_PORT, RETENTION_DAYS)
+#  * otherwise generates a unique web password for this unit
+#  * leaves the password where the owner can read it: on the SD card's boot
+#    partition (meshconsole-password.txt) and on the HDMI/serial console.
+set -euo pipefail
+
+CONF=/etc/meshconsole/config.ini
+SETTINGS=/boot/firmware/meshconsole.txt
+PWFILE=/boot/firmware/meshconsole-password.txt
+
+setting() {  # setting KEY -> value from meshconsole.txt ('' if unset/commented)
+    [[ -f "$SETTINGS" ]] || return 0
+    tr -d '\r' < "$SETTINGS" | sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/p" | tail -n1 | sed -E 's/[[:space:]]+$//'
+}
+
+set_ini() {  # set_ini KEY VALUE  (first occurrence of "KEY = ..." in the file)
+    local key="$1" val="$2" esc
+    esc=$(printf '%s' "$val" | sed -e 's/[\\&|]/\\&/g')
+    sed -i -E "0,/^$key[[:space:]]*=.*/s|^$key[[:space:]]*=.*|$key = $esc|" "$CONF"
+}
+
+password="$(setting WEB_PASSWORD)"
+generated=0
+if [[ -z "$password" ]]; then
+    password="$(tr -dc 'a-hjkmnp-z2-9' < /dev/urandom | head -c 16 || true)"
+    generated=1
+fi
+# configparser treats % specially; double it
+set_ini auth_password "${password//%/%%}"
+
+port="$(setting WEB_PORT)"
+if [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )); then
+    set_ini port "$port"
+fi
+
+days="$(setting RETENTION_DAYS)"
+if [[ "$days" =~ ^[0-9]+$ ]]; then
+    set_ini max_age_days "$days"
+fi
+
+chown root:meshconsole "$CONF"
+chmod 0640 "$CONF"
+
+if (( generated )); then
+    {
+        echo "MeshConsole web password for this unit: $password"
+        echo
+        echo "Open http://$(hostname).local/ and sign in to send messages or run traceroutes."
+        echo "Change it in /etc/meshconsole/config.ini ([Security] auth_password), then delete this file."
+    } > "$PWFILE" 2>/dev/null || true
+    msg="MeshConsole: web password is '$password' (also saved as meshconsole-password.txt on the SD card's boot partition)"
+else
+    rm -f "$PWFILE" 2>/dev/null || true
+    msg="MeshConsole: web password taken from meshconsole.txt"
+fi
+
+# Blank the password line in the settings file so it does not linger on the FAT partition
+if [[ -f "$SETTINGS" ]]; then
+    sed -i -E 's/^([[:space:]]*WEB_PASSWORD[[:space:]]*=).*/\1/' "$SETTINGS" 2>/dev/null || true
+fi
+
+echo "$msg" > /dev/console 2>/dev/null || true
+echo "$msg"
+touch /etc/meshconsole/.firstboot-done

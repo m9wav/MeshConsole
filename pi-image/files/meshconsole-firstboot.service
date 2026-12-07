@@ -1,0 +1,13 @@
+[Unit]
+Description=MeshConsole first-boot setup
+After=local-fs.target
+Before=meshconsole.service
+ConditionPathExists=!/etc/meshconsole/.firstboot-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/meshconsole-firstboot
+
+[Install]
+WantedBy=multi-user.target

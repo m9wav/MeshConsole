@@ -1,0 +1,7 @@
+# Keep USB serial radios awake: autosuspend drops CP210x / CH34x / native-USB
+# LoRa boards off the bus on some hubs.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="10c4", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="239a", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2886", TEST=="power/control", ATTR{power/control}="on"
