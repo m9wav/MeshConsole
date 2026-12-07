@@ -1,0 +1,225 @@
+/* Packet detail drawer: decoded fields for every packet type, the route path,
+ * a lazy mini-map and the raw JSON. */
+import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../lib/dom.js';
+import { openDrawer, toast } from '../lib/ui.js';
+import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
+import { packetType, packetSignal, packetHops, packetSummary, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey } from '../lib/packets.js';
+import { routePathHTML } from './route-path.js';
+import { mountMiniMap } from './minimap.js';
+import { isNodeId } from '../lib/nodes.js';
+import { router } from '../lib/router.js';
+
+const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const row = (label, value) => (value === null || value === undefined || value === '' ? '' : html`<dt>${label}</dt><dd>${value}</dd>`);
+
+function tile(label, value, unit = '', sub = '') {
+    return html`<div class="tile"><span class="tile-label">${label}</span>
+        <span class="tile-value">${value}${unit ? html`<small>${unit}</small>` : ''}</span>${sub ? html`<span class="tile-sub">${sub}</span>` : ''}</div>`;
+}
+
+function candidateList(target) {
+    if (!target || typeof target !== 'object') return '';
+    const names = Array.isArray(target.candidate_names) ? target.candidate_names : [];
+    if (target.candidates === 1 && target.name) return html`${target.name}`;
+    if (names.length) {
+        const conf = Math.round((target.confidence || 0) * 100);
+        return html`${names.slice(0, 4).join(' / ')}${names.length > 4 ? ` +${names.length - 4}` : ''} <span class="faint num">(${conf}% sure)</span>`;
+    }
+    return html`<span class="mono">${target.hash || ''}</span>`;
+}
+
+function typeSection(p, mounts) {
+    const r = rawOf(p);
+    const kind = packetType(p.port_name).kind;
+
+    if (kind === 'text') {
+        mounts.push((root) => {
+            const b = root.querySelector('[data-msg]');
+            if (b) b.replaceChildren(linkify(p.message || r.text || '(no text)'));
+        });
+        return html`<div class="pd-bubble" data-msg></div>`;
+    }
+
+    if (kind === 'position' || (kind === 'nodeinfo' && p.backend === 'meshcore')) {
+        const pos = (r.decoded && r.decoded.position) || {};
+        const coords = hasCoords(p);
+        if (coords) mounts.push((root) => mountMiniMap(root.querySelector('[data-minimap]'), { lat: +p.latitude, lon: +p.longitude, label: p.from_name || p.from_id }));
+        const fix = p.position_time ? fmtDateTime(p.position_time) : '';
+        return html`
+            <dl class="kv">
+                ${kind === 'nodeinfo' ? html`${row('Name', p.from_name || 'Unknown')}${row('Public key', html`<span class="mono">${String(p.from_id || '').replace(/^mc:/, '')}</span>`)}` : ''}
+                ${coords ? html`${row('Latitude', html`<span class="num">${fmtCoord(p.latitude)}</span>`)}${row('Longitude', html`<span class="num">${fmtCoord(p.longitude)}</span>`)}`
+                    : row('Location', html`<span class="faint">No position in this packet</span>`)}
+                ${row('Altitude', n(p.altitude) !== null ? html`<span class="num">${p.altitude} m</span>` : '')}
+                ${row('Satellites', n(pos.satsInView) !== null ? html`<span class="num">${pos.satsInView}</span>` : '')}
+                ${row('Ground speed', n(pos.groundSpeed) ? html`<span class="num">${pos.groundSpeed} m/s</span>` : '')}
+                ${row('Precision', n(pos.precisionBits) !== null ? html`<span class="num">${pos.precisionBits} bits</span>` : '')}
+                ${row('Fix time', fix)}
+                ${kind === 'nodeinfo' && p.payload ? row('Info', String(p.payload)) : ''}
+            </dl>
+            ${coords ? html`<div data-minimap></div>` : ''}`;
+    }
+
+    if (kind === 'nodeinfo') {
+        const u = (r.decoded && r.decoded.user) || {};
+        return html`<dl class="kv">
+            ${row('Long name', u.longName || p.from_name || 'Unknown')}
+            ${row('Short name', u.shortName || '')}
+            ${row('Hardware', u.hwModel || '')}
+            ${row('Role', u.role || '')}
+            ${row('Node id', html`<span class="mono">${u.id || p.from_id}</span>`)}
+            ${row('Licensed', u.isLicensed ? 'Yes (amateur radio)' : '')}
+            ${row('Public key', u.publicKey ? html`<span class="mono">${u.publicKey}</span>` : '')}
+        </dl>`;
+    }
+
+    if (kind === 'telemetry') {
+        const t = (r.decoded && r.decoded.telemetry) || {};
+        const env = t.environmentMetrics || {};
+        const pwr = t.powerMetrics || {};
+        const tiles = [];
+        if (n(p.battery_level) !== null) tiles.push(tile('Battery', p.battery_level > 100 ? 'USB' : p.battery_level, p.battery_level > 100 ? '' : '%'));
+        if (n(p.voltage) !== null) tiles.push(tile('Voltage', p.voltage.toFixed(2), 'V'));
+        if (n(p.channel_util) !== null) tiles.push(tile('Channel util', p.channel_util.toFixed(1), '%'));
+        if (n(p.air_util_tx) !== null) tiles.push(tile('Air util TX', p.air_util_tx.toFixed(2), '%'));
+        if (n(p.uptime_hours) !== null) tiles.push(tile('Uptime', fmtDuration((p.uptime_hours || 0) * 3600 + (p.uptime_minutes || 0) * 60)));
+        if (n(env.temperature) !== null) tiles.push(tile('Temperature', env.temperature.toFixed(1), '°C'));
+        if (n(env.relativeHumidity) !== null) tiles.push(tile('Humidity', env.relativeHumidity.toFixed(0), '%'));
+        if (n(env.barometricPressure) !== null) tiles.push(tile('Pressure', env.barometricPressure.toFixed(0), 'hPa'));
+        if (n(pwr.ch1Voltage) !== null) tiles.push(tile('Ch1', pwr.ch1Voltage.toFixed(2), 'V'));
+        if (!tiles.length) return html`<p class="muted">${typeof p.payload === 'string' && p.backend === 'meshcore' && p.payload ? p.payload : 'No decoded metrics in this telemetry packet.'}</p>`;
+        return html`<div class="pd-tiles">${tiles}</div>`;
+    }
+
+    if (kind === 'trace') {
+        if (p.backend === 'meshcore') {
+            if (r.out_path || r.in_path) {
+                return html`<dl class="kv">
+                    ${row('Destination', r.pubkey_pre ? html`<span class="mono">${r.pubkey_pre}</span>` : '')}
+                    ${row('Outbound', r.out_path ? html`<span class="mono">${r.out_path}</span> <span class="faint">(${r.out_path_len ?? String(r.out_path).length / 2} hops)</span>` : '')}
+                    ${row('Inbound', r.in_path ? html`<span class="mono">${r.in_path}</span> <span class="faint">(${r.in_path_len ?? String(r.in_path).length / 2} hops)</span>` : '')}
+                </dl>`;
+            }
+            return html`<p class="muted">${packetSummary(p)}. The path it took to reach this station is below.</p>`;
+        }
+        const tr = (r.decoded && r.decoded.traceroute) || {};
+        const hop = (v) => {
+            const id = '!' + (Number(v) >>> 0).toString(16).padStart(8, '0');
+            return nodeRef(id, '');
+        };
+        const list = (arr) => (Array.isArray(arr) && arr.length ? arr.map((h, i) => html`${i ? html` <span class="route-sep">${icon('chevron-right')}</span> ` : ''}${hop(h)}`) : html`<span class="faint">direct</span>`);
+        return html`<dl class="kv">
+            ${row('Towards', list(tr.route))}
+            ${tr.routeBack ? row('Back', list(tr.routeBack)) : ''}
+        </dl>`;
+    }
+
+    if (kind === 'routing') {
+        const t = r.payload_typename || '';
+        const sender = p.sender_node;
+        const routing = (r.decoded && r.decoded.routing) || {};
+        return html`<dl class="kv">
+            ${row('Kind', packetSummary(p).split(' for ')[0].split(' about ')[0])}
+            ${p.target_node ? row(t === 'ANON_REQ' ? 'About' : 'Target', candidateList(p.target_node)) : ''}
+            ${sender ? row('Requested by', /^[0-9a-f]{12}$/.test(String(sender)) ? html`<span class="mono">${sender}</span>` : String(sender)) : ''}
+            ${routing.errorReason ? row('Result', routing.errorReason === 'NONE' ? 'Delivered' : String(routing.errorReason)) : ''}
+            ${r.route_typename ? row('Route type', String(r.route_typename)) : ''}
+        </dl>`;
+    }
+
+    const payload = typeof p.payload === 'string' ? p.payload : '';
+    return payload ? html`<p class="pd-payload mono">${payload}</p>` : html`<p class="muted">No decoded content for this packet type.</p>`;
+}
+
+function render(body, p, ctx) {
+    const mounts = [];
+    const r = rawOf(p);
+    const sig = packetSignal(p);
+    const hops = packetHops(p);
+    const type = packetType(p.port_name);
+    const hasRoute = Array.isArray(p.route_hops) && p.route_hops.length > 0;
+    const senderIsNode = isNodeId(p.from_id);
+
+    setHTML(body, html`
+        <section class="drawer-section">
+            <div class="pd-flow">
+                <div class="pd-end"><span class="section-title">From</span>${nodeRef(p.from_id, p.from_name, { cls: 'pd-name' })}
+                    <span class="mono faint truncate">${p.from_id}</span></div>
+                <span class="pd-arrow" aria-hidden="true">${icon('arrow-right')}</span>
+                <div class="pd-end"><span class="section-title">To</span><span class="pd-name">${destRef(p)}</span>
+                    <span class="mono faint truncate">${p.to_id}</span></div>
+            </div>
+            <dl class="kv">
+                ${row('Received', html`${fmtDateTime(p.timestamp)} <span class="faint">(${agoLong(p.timestamp)})</span>`)}
+                ${row('Network', html`${backendBadge(p.backend)} <span class="mono faint">${p.device_id || ''}</span>`)}
+                ${row('Port', html`<span class="mono">${p.port_name}</span>`)}
+                ${row('Signal', sig.level ? signalHTML(p, { numbers: false }) : '')}
+                ${row('RSSI', sig.rssi !== null ? html`<span class="num">${sig.rssi} dBm</span>` : '')}
+                ${row('SNR', sig.snr !== null ? html`<span class="num">${sig.snr} dB</span>` : '')}
+                ${row('Hops', hops !== null ? html`<span class="num">${hops}</span>${n(r.hopStart) !== null ? html` <span class="faint">of ${r.hopStart} allowed</span>` : ''}` : '')}
+            </dl>
+        </section>
+
+        <section class="drawer-section">
+            <h3 class="section-title">${icon(type.icon)} ${type.label}</h3>
+            ${typeSection(p, mounts)}
+        </section>
+
+        ${hasRoute ? html`<section class="drawer-section">
+            <h3 class="section-title">${icon('route')} Path to this station · ${p.route_hops.length} hops</h3>
+            ${routePathHTML(p.route_hops, { legend: true })}
+        </section>` : ''}
+
+        <section class="drawer-section">
+            <div class="pd-actions">
+                ${senderIsNode ? html`<button class="btn btn-sm" type="button" data-pd="filter">${icon('filter')} Packets from this node</button>
+                    <button class="btn btn-sm" type="button" data-pd="node">${icon('radio-tower')} Open node</button>` : ''}
+                ${hasCoords(p) ? html`<a class="btn btn-sm" href="https://www.openstreetmap.org/?mlat=${encodeURIComponent(p.latitude)}&mlon=${encodeURIComponent(p.longitude)}#map=14/${encodeURIComponent(p.latitude)}/${encodeURIComponent(p.longitude)}"
+                    target="_blank" rel="noopener noreferrer">${icon('external-link')} OpenStreetMap</a>` : ''}
+            </div>
+        </section>
+
+        <details class="disclosure drawer-section" data-raw>
+            <summary><span class="icon-wrap">${icon('chevron-right', 'chev')}</span><h3 class="section-title grow">Raw packet</h3>
+                <button class="btn btn-sm" type="button" data-pd="copy">${icon('copy')} Copy JSON</button></summary>
+            <pre class="code" tabindex="0" data-json></pre>
+        </details>`);
+
+    const cleanups = mounts.map((m) => m(body)).filter((c) => typeof c === 'function');
+
+    // Raw JSON is rendered only when opened (packets can be large).
+    const details = body.querySelector('[data-raw]');
+    details.addEventListener('toggle', () => {
+        const pre = details.querySelector('[data-json]');
+        if (details.open && !pre.firstChild) setHTML(pre, jsonHTML(p));
+    });
+    const off = on(body, 'click', '[data-pd]', async (e, btn) => {
+        const act = btn.getAttribute('data-pd');
+        if (act === 'copy') {
+            e.preventDefault();
+            const ok = await copyText(JSON.stringify(p, null, 2));
+            ok ? toast.ok('Packet JSON copied.') : toast.error('Copy failed.');
+        } else if (act === 'filter') {
+            ctx.closeDrawer();
+            router.go('live', { node: p.from_id });
+        } else if (act === 'node') {
+            ctx.openNode(p.from_id, p.from_name);
+        }
+    });
+    return () => {
+        off();
+        cleanups.forEach((c) => c());
+    };
+}
+
+/** Open the packet detail drawer. ctx: { openNode, closeDrawer } */
+export function openPacket(p, ctx, { push = false } = {}) {
+    const type = packetType(p.port_name);
+    const d = parseTs(p.timestamp);
+    openDrawer({
+        key: `pkt:${packetKey(p)}`,
+        title: `${type.label} packet`,
+        subtitle: d ? fmtDateTime(d) : '',
+        render: (body) => render(body, p, ctx),
+    }, { push });
+}

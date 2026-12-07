@@ -1,0 +1,172 @@
+/* MeshConsole design tokens.
+   Everything visual derives from these custom properties. Themes switch by
+   data-theme on <html>; density by data-density. Charts read the same tokens
+   through ctx.tokens() so SVG/canvas output always matches the theme. */
+
+:root {
+    /* type */
+    --font-ui: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
+        "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+    --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
+        "Liberation Mono", monospace, "Apple Color Emoji", "Segoe UI Emoji";
+    --text-2xs: 0.6875rem;  /* 11 */
+    --text-xs: 0.75rem;     /* 12 */
+    --text-sm: 0.8125rem;   /* 13 */
+    --text-md: 0.875rem;    /* 14 */
+    --text-lg: 1rem;        /* 16 */
+    --text-xl: 1.1875rem;   /* 19 */
+    --text-2xl: 1.5rem;     /* 24 */
+    --leading-tight: 1.2;
+    --leading: 1.45;
+
+    /* space (4px grid) */
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 20px;
+    --sp-6: 24px;
+    --sp-8: 32px;
+    --sp-10: 40px;
+
+    /* shape */
+    --radius-xs: 3px;
+    --radius-sm: 5px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+
+    /* layout */
+    --rail-w: 208px;
+    --strip-h: 48px;
+    --tabbar-h: 58px;
+    --drawer-w: 520px;
+    --row-h: 34px;
+    --control-h: 32px;
+
+    /* motion */
+    --dur-fast: 90ms;
+    --dur: 160ms;
+    --dur-slow: 260ms;
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+    --z-rail: 20;
+    --z-drawer: 40;
+    --z-modal: 60;
+    --z-popover: 70;
+    --z-toast: 80;
+}
+
+[data-density="comfortable"] {
+    --row-h: 42px;
+    --control-h: 36px;
+}
+
+/* ── Dark: the default "radio operations console" ───────────────────────── */
+:root,
+[data-theme="dark"] {
+    color-scheme: dark;
+
+    --bg: #0b0e13;             /* app canvas */
+    --surface-1: #11151c;      /* panels, rail */
+    --surface-2: #171c25;      /* raised: cards, inputs */
+    --surface-3: #1f2632;      /* hover / selected */
+    --surface-inset: #080a0e;  /* wells, code */
+    --overlay: rgba(4, 6, 10, 0.62);
+
+    --border: #232b38;
+    --border-strong: #344052;
+    --border-faint: #191f29;
+
+    --text: #e7ebf2;
+    --text-2: #a9b3c3;         /* secondary — 8.6:1 on bg */
+    --text-3: #8a96a8;         /* tertiary — AA on every surface */
+    --text-inverse: #0b0e13;
+
+    --accent: #f2b33d;         /* dial amber: the one accent */
+    --accent-strong: #ffc65c;
+    --accent-ink: #1a1203;     /* text on accent */
+    --accent-soft: rgba(242, 179, 61, 0.14);
+    --accent-line: rgba(242, 179, 61, 0.45);
+
+    --mt: #2dd4bf;             /* Meshtastic — teal, everywhere */
+    --mt-soft: rgba(45, 212, 191, 0.14);
+    --mc: #8ea2ff;             /* MeshCore — periwinkle, everywhere */
+    --mc-soft: rgba(142, 162, 255, 0.16);
+
+    --ok: #4ade80;
+    --ok-soft: rgba(74, 222, 128, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --bad: #f87171;
+    --bad-soft: rgba(248, 113, 113, 0.15);
+    --info: #60a5fa;
+    --info-soft: rgba(96, 165, 250, 0.15);
+    --muted-dot: #556070;
+
+    --focus: #ffd27a;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-2: 0 8px 28px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+    --shadow-3: 0 24px 64px rgba(0, 0, 0, 0.6);
+
+    --grid-line: rgba(255, 255, 255, 0.045);
+    --map-filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.88) saturate(0.55);
+}
+
+/* ── Light ─────────────────────────────────────────────────────────────── */
+[data-theme="light"] {
+    color-scheme: light;
+
+    --bg: #f4f5f7;
+    --surface-1: #ffffff;
+    --surface-2: #ffffff;
+    --surface-3: #eef0f4;
+    --surface-inset: #eceef2;
+    --overlay: rgba(20, 26, 38, 0.38);
+
+    --border: #dde1e8;
+    --border-strong: #c3c9d4;
+    --border-faint: #e9ecf1;
+
+    --text: #131822;
+    --text-2: #475163;         /* 7.9:1 on white */
+    --text-3: #5b6577;         /* AA on every surface */
+    --text-inverse: #ffffff;
+
+    --accent: #975200;         /* amber darkened for AA text on light */
+    --accent-strong: #7d4400;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(196, 118, 0, 0.12);
+    --accent-line: rgba(151, 82, 0, 0.45);
+
+    --mt: #0f766e;
+    --mt-soft: rgba(15, 118, 110, 0.11);
+    --mc: #3f51c7;
+    --mc-soft: rgba(63, 81, 199, 0.11);
+
+    --ok: #13773a;
+    --ok-soft: rgba(21, 128, 61, 0.11);
+    --warn: #925807;
+    --warn-soft: rgba(202, 138, 4, 0.14);
+    --bad: #c62828;
+    --bad-soft: rgba(198, 40, 40, 0.1);
+    --info: #1d5fd0;
+    --info-soft: rgba(29, 95, 208, 0.1);
+    --muted-dot: #a3acba;
+
+    --focus: #975200;
+    --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
+    --shadow-2: 0 8px 28px rgba(16, 24, 40, 0.12);
+    --shadow-3: 0 24px 64px rgba(16, 24, 40, 0.2);
+
+    --grid-line: rgba(16, 24, 40, 0.06);
+    --map-filter: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --dur-fast: 0ms;
+        --dur: 0ms;
+        --dur-slow: 0ms;
+    }
+}
