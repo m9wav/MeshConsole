@@ -466,6 +466,37 @@ class TestAuth:
         assert client.post('/auth/login', json={'password': PASSWORD},
                            headers={**CSRF, 'X-Forwarded-For': '198.51.100.2'}).status_code == 200
 
+    def test_forwarding_headers_only_believed_from_named_proxies(self, tmp_db):
+        cfg = {'trusted_proxies': '1', 'trusted_proxy_ips': '203.0.113.7, 10.9.0.0/24'}
+        _, _, client = make(tmp_db, web_cfg=cfg)
+        wrong = {'password': 'x'}
+        direct = {'REMOTE_ADDR': '198.51.100.50'}        # a visitor connecting straight to the port
+        proxy = {'REMOTE_ADDR': '203.0.113.7'}
+
+        # A direct visitor cannot dodge the login limit by inventing addresses...
+        for i in range(5):
+            client.post('/auth/login', json=wrong, environ_base=direct,
+                        headers={**CSRF, 'X-Forwarded-For': f'192.0.2.{i}'})
+        assert client.post('/auth/login', json={'password': PASSWORD}, environ_base=direct,
+                           headers={**CSRF, 'X-Forwarded-For': '192.0.2.99'}).status_code == 429
+        # ...nor claim https to get a Secure cookie decision made for them.
+        # Visitors arriving through the proxy are still told apart.
+        for _ in range(5):
+            client.post('/auth/login', json=wrong, environ_base=proxy,
+                        headers={**CSRF, 'X-Forwarded-For': '192.0.2.200'})
+        assert client.post('/auth/login', json=wrong, environ_base=proxy,
+                           headers={**CSRF, 'X-Forwarded-For': '192.0.2.200'}).status_code == 429
+        ok = client.post('/auth/login', json={'password': PASSWORD}, environ_base={'REMOTE_ADDR': '10.9.0.4'},
+                         headers={**CSRF, 'X-Forwarded-For': '192.0.2.201', 'X-Forwarded-Proto': 'https'})
+        assert ok.status_code == 200 and 'Secure' in ok.headers['Set-Cookie']
+
+    def test_bad_trusted_proxy_entries_are_ignored(self, tmp_db):
+        cfg = {'trusted_proxies': '1', 'trusted_proxy_ips': 'not-an-ip'}
+        _, _, client = make(tmp_db, web_cfg=cfg)          # falls back to trusting the one proxy hop
+        resp = client.post('/auth/login', json={'password': PASSWORD},
+                           headers={**CSRF, 'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '203.0.113.9'})
+        assert resp.status_code == 200 and 'Secure' in resp.headers['Set-Cookie']
+
     def test_password_hash_login(self, tmp_db):
         _, _, client = make(tmp_db, security={'auth_password_hash': hash_password(PASSWORD)})
         assert login(client, 'wrong').status_code == 401

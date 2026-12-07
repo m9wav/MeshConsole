@@ -448,6 +448,49 @@ def _generate_brand_icon(size: int) -> bytes:
 
 # ── App factory ───────────────────────────────────────────────────
 
+_FORWARDING_HEADERS = ('HTTP_X_FORWARDED_FOR', 'HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_HOST',
+                       'HTTP_X_FORWARDED_PORT', 'HTTP_X_FORWARDED_PREFIX', 'HTTP_FORWARDED',
+                       'HTTP_X_REAL_IP')
+
+
+def _parse_networks(text: str) -> list:
+    """Addresses or CIDR ranges from a comma- or space-separated setting."""
+    networks = []
+    for item in text.replace(',', ' ').split():
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning(f"[Web] trusted_proxy_ips: ignoring {item!r}, not an address or range")
+    return networks
+
+
+class _ProxyGate:
+    """Believe forwarding headers only when they come from a known proxy.
+
+    Requests from any other peer have those headers removed, so a client that
+    connects directly cannot pretend to be someone else.
+    """
+
+    def __init__(self, direct, proxied, networks):
+        self.direct = direct
+        self.proxied = proxied
+        self.networks = networks
+
+    def __call__(self, environ, start_response):
+        try:
+            peer = ipaddress.ip_address((environ.get('REMOTE_ADDR') or '').split('%')[0])
+            if peer.version == 6 and peer.ipv4_mapped:
+                peer = peer.ipv4_mapped
+            trusted = any(peer in network for network in self.networks)
+        except ValueError:
+            trusted = False
+        if trusted:
+            return self.proxied(environ, start_response)
+        for header in _FORWARDING_HEADERS:
+            environ.pop(header, None)
+        return self.direct(environ, start_response)
+
+
 def create_app(orchestrator):
     """Create and configure the Flask application.
 
@@ -497,8 +540,16 @@ def create_app(orchestrator):
     trusted_proxies = max(0, cfg_int('Web', 'trusted_proxies', 0))
     if trusted_proxies:
         from werkzeug.middleware.proxy_fix import ProxyFix
-        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxies,
-                                x_proto=trusted_proxies, x_host=trusted_proxies)
+        direct = app.wsgi_app
+        proxied = ProxyFix(direct, x_for=trusted_proxies,
+                           x_proto=trusted_proxies, x_host=trusted_proxies)
+        proxy_networks = _parse_networks(cfg('Web', 'trusted_proxy_ips', ''))
+        if proxy_networks:
+            # The server is reachable both through the proxy and directly:
+            # only the proxy's word about who the client is can be believed.
+            app.wsgi_app = _ProxyGate(direct, proxied, proxy_networks)
+        else:
+            app.wsgi_app = proxied
 
     # ── Sessions ──────────────────────────────────────────────
     auth_timeout = max(1, cfg_int('Security', 'auth_timeout', 60))
