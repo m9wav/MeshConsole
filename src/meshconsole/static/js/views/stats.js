@@ -177,7 +177,7 @@ function deviceCard(dev) {
             <span class="sx-device-ic" aria-hidden="true">${icon(dev.connected ? 'radio' : 'unplug')}</span>
             <div class="sx-device-title">
                 <h3 class="truncate">${name || (mc ? 'MeshCore radio' : 'Meshtastic radio')}</h3>
-                <span class="mono faint truncate">${dev.device_id}</span>
+                <span class="mono faint truncate">${ctx.packets.readableDeviceId(dev.device_id) || (dev.connected ? '' : 'not identified yet')}</span>
             </div>
             ${ctx.packets.backendBadge(dev.type)}
             <span class="badge ${dev.connected ? 'badge-ok' : 'badge-bad'}">${dev.connected ? 'Connected' : 'Offline'}</span>

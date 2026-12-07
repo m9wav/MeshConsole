@@ -20,6 +20,7 @@ export default {
     onRefresh(info) {},       // optional: throttled "new data may exist" tick (live stream or 5 s polling)
     onPacketEvent(evt) {},    // optional: every live packet {event, port_name, backend, from_id, trail}
     onHide() {},              // optional, keepAlive views only
+    onBackgroundPacket(evt) {},// optional, keepAlive views only: live packets while hidden (e.g. keep a nav badge current)
     unmount() {},             // remove listeners/timers/maps; `el` is discarded afterwards
 };
 ```
@@ -50,7 +51,7 @@ calls `onRoute({ tool: 'traceroute' })`. Use `{ replace: true }` for filter twea
 
 | Member | Purpose |
 |---|---|
-| `api.get(path, {params, stream})`, `api.post(path, body)`, `api.cancel(stream)`, `api.isAbort(e)` | Fetch wrapper. Rejects with `ApiError {message, status, data}`. A new request on the same `stream` aborts the previous one. POSTs carry `X-Requested-With: MeshConsole`. |
+| `api.get(path, {params, stream})`, `api.post(path, body)`, `api.download(path, name, {params})`, `api.blob(path)`, `api.cancel(stream)`, `api.isAbort(e)` | Fetch wrapper. Rejects with `ApiError {message, status, data}`. A new request on the same `stream` aborts the previous one. POSTs carry `X-Requested-With: MeshConsole`. |
 | `store.get/set/subscribe(key, fn, now)` | Keys: `auth`, `status`, `devices`, `stream`, `rate`, `prefs`, `health`, `nodesVersion`. `subscribe` returns an unsubscribe fn. |
 | `bus.on(type, fn)` | `packet`, `refresh`, `theme`. |
 | `router.go(path, params, {replace})`, `router.update(partial)`, `router.route` | Hash routing. |
@@ -61,7 +62,9 @@ calls `onRoute({ tool: 'traceroute' })`. Use `{ replace: true }` for filter twea
 | `ui.openModal`, `ui.confirm`, `ui.openDrawer`, `ui.closeDrawer`, `ui.openPopover`, `ui.closePopover`, `ui.emptyState`, `ui.errorState`, `ui.skeletonRows` | Overlays and state blocks. |
 | `openNode(id, name)` | Open the node drawer. Any element with `data-node-id` does this automatically — render names with `ctx.packets.nodeRef(id, name)`. |
 | `openPacket(packet)` | Open the packet detail drawer. |
-| `requireAuth(reason)` → `Promise<boolean>`, `isAuthed()` | Gate operator actions; shows the sign-in dialog when needed. |
+| `requireAuth(reason)` → `Promise<boolean>`, `isAuthed()`, `canTransmit()` | Gate operator actions; shows the sign-in dialog when needed. `isAuthed()` is false until `/auth/status` has answered; `canTransmit()` is false when the server has no operator password. Store key `auth` = `{known, required, authenticated, configured, transmit_enabled, public_read, setup_available, password_changeable}`. |
+| `access()` → `'ok' \| 'signin' \| 'setup' \| 'off'`, `accessButton(cls?, attr?)` | What a locked state should offer: `signin` shows the sign-in dialog, `setup` is first-run (this browser may choose the operator password — `auth.setup()`), `off` means no password exists and it cannot be set from here. `accessButton()` returns the matching button ("Sign in" / "Choose password") or nothing; wire its `data-sign-in` attribute to `requireAuth()`. `auth.changePassword()` opens the change dialog (only when the store's `auth.password_changeable` is true). |
+| `packets.deviceLabel(d)`, `packets.readableDeviceId(id)` | Label for a radio `{device_id, type, name}`: its name, else a readable configured id, else "Meshtastic radio" / "MeshCore radio". Never print `device_id` raw: an unidentified radio's id is a bare number. |
 | `packets.*` | `packetType`, `packetSummary`, `packetSignal`, `packetHops`, `packetKey`, `signalHTML`, `backendBadge`, `nodeRef`, `destRef`, `hasCoords`, `TYPE_FILTERS`. |
 | `RoutePath.html(hops, {max, legend})` | Hop chips with confidence styling and the hop popover (delegated globally). |
 | `VirtualList`, `mountMiniMap(host, {lat, lon, label, auto})`, `sparkCard({label, unit, points})`, `attachNodePicker(input, {onPick})` | Shared components. |

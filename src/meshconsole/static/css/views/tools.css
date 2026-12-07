@@ -1,6 +1,7 @@
 /* Tools view styles (owned by the Tools view module). */
-.tl-tabs { padding: 0 var(--sp-4); flex: none; background: var(--bg); }
-.tl-tabs .tab { white-space: nowrap; flex: none; }
+/* Same height as every other view's .pane-head, so the rule under the toolbar does not jump between views. */
+.tl-tabs { padding: 0 var(--sp-4); flex: none; background: var(--bg); min-height: 49px; align-items: flex-end; }
+.tl-tabs .tab { white-space: nowrap; flex: none; height: 48px; }
 .tl-tabs .tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--radius-xs); }
 .tl-wrap { max-width: 1180px; margin: 0 auto; width: 100%; }
 .tl-narrow { max-width: 640px; }

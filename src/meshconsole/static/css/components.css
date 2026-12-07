@@ -402,7 +402,11 @@ textarea.input {
     padding: var(--sp-3) var(--sp-4);
     border-bottom: 1px solid var(--border);
     font-weight: 600;
-    font-size: var(--text-sm);
+    font-size: var(--text-md);
+}
+
+.card-head > .icon {
+    color: var(--text-3);
 }
 
 .card-body {
@@ -1051,6 +1055,18 @@ textarea.input {
     tab-size: 2;
 }
 
+/* Inline variant for config keys / ids inside running text. */
+.code.code-inline {
+    display: inline;
+    padding: 1px 5px;
+    margin: 0;
+    border-radius: var(--radius-xs, 4px);
+    white-space: normal;
+    overflow: visible;
+    max-height: none;
+    font-size: 0.92em;
+}
+
 .code .j-key { color: var(--mc); }
 .code .j-str { color: var(--mt); }
 .code .j-num { color: var(--accent); }
@@ -1115,9 +1131,16 @@ details.disclosure > :not(summary) {
     color: var(--accent);
 }
 
-.leaflet-container {
-    background: var(--surface-inset);
+:root .leaflet-container {
+    background: var(--map-bg, var(--surface-inset));
     font-family: var(--font-ui);
+}
+
+/* Maps zoom in half steps, which draws tiles scaled and leaves hairline seams between
+ * them. Leaflet's additive blend turns those into bright lines; a plain blend over a
+ * background in the tiles' own land colour makes them disappear instead. */
+:root .leaflet-container img.leaflet-tile {
+    mix-blend-mode: normal;
 }
 
 [data-theme="dark"] .leaflet-tile-pane {
@@ -1340,3 +1363,9 @@ details.disclosure > :not(summary) {
 }
 
 .toast > .btn { flex: none; margin: -4px -4px 0 0; }
+
+/* Sign-in, first-run setup and change-password dialogs */
+.auth-form { display: flex; flex-direction: column; gap: var(--sp-4); }
+.auth-form > p { margin: 0; }
+.auth-form .field-error:empty { display: none; }
+.modal-setup { width: min(440px, 100%); }

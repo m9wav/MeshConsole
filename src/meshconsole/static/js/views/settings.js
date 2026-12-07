@@ -96,10 +96,19 @@ function render() {
             <section class="card st-card">
                 <div class="card-head">${icon('key-round')} Operator session</div>
                 <div class="card-body st-rows">
-                    <div class="st-row"><div><div class="st-label">${!a.required ? 'No password is set on this server' : a.authenticated ? 'Signed in as operator' : 'Viewing as guest'}</div>
-                        <div class="field-hint">${!a.required ? 'Anyone who can open this page can send messages. Set auth_password in config.ini to protect it.'
+                    <div class="st-row"><div><div class="st-label">${a.configured === false ? 'Operator password not set — sending is disabled'
+                            : !a.required ? 'No password is set on this server' : a.authenticated ? 'Signed in as operator' : 'Viewing as guest'}</div>
+                        <div class="field-hint">${a.configured === false && a.setup_available ? 'Choose an operator password to enable messages, traceroutes, direct messages and exports on this station.'
+                            : a.configured === false ? 'Set auth_password in the [Security] section of config.ini and restart to enable messages, traceroutes, direct messages and exports.'
+                            : !a.required ? 'Anyone who can open this page can send messages. Set auth_password in config.ini to protect it.'
                             : 'Sending messages, traceroutes, direct messages and exports need the operator password.'}</div></div>
-                        ${a.required ? html`<button class="btn" type="button" data-auth>${icon(a.authenticated ? 'log-out' : 'log-in')} ${a.authenticated ? 'Sign out' : 'Sign in'}</button>` : ''}</div>
+                        ${a.configured === false && a.setup_available ? html`<button class="btn btn-primary" type="button" data-auth-setup>${icon('key-round')} Choose password</button>`
+                            : a.required && a.configured !== false ? html`<button class="btn" type="button" data-auth>${icon(a.authenticated ? 'log-out' : 'log-in')} ${a.authenticated ? 'Sign out' : 'Sign in'}</button>` : ''}</div>
+                    ${a.password_changeable && a.configured !== false ? html`
+                    <div class="st-row" data-password-row><div><div class="st-label">Change operator password</div>
+                        <div class="field-hint">${a.authenticated ? 'Replaces the password chosen when this station was set up. Other signed-in browsers are signed out.'
+                            : 'Sign in first to change the password chosen when this station was set up.'}</div></div>
+                        <button class="btn" type="button" data-auth-change ${a.authenticated ? '' : html`disabled`}>${icon('key-round')} Change password</button></div>` : ''}
                 </div>
             </section>
 
@@ -149,6 +158,8 @@ export default {
                 ctx.setPref('notify', want);
             }),
             on(el, 'click', '[data-auth]', () => (ctx.store.get('auth').authenticated ? ctx.auth.logout() : ctx.auth.login())),
+            on(el, 'click', '[data-auth-setup]', () => ctx.auth.setup()),
+            on(el, 'click', '[data-auth-change]', () => ctx.auth.changePassword()),
             ctx.store.subscribe('prefs', render),
             ctx.store.subscribe('auth', render),
             ctx.store.subscribe('health', render),

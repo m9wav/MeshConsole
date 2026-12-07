@@ -47,8 +47,9 @@ export const TYPE_FILTERS = [
     { value: 'GRP_DATA', label: 'Group data' },
 ];
 
-/** Stable identity for keyed list diffing (packets carry no id). */
+/** Stable identity for keyed list diffing: the server's packet id when it sends one. */
 export function packetKey(p) {
+    if (p && (typeof p.id === 'number' || (typeof p.id === 'string' && p.id !== ''))) return `#${p.id}`;
     return `${p.timestamp}|${p.from_id}|${p.to_id}|${p.port_name}|${p.device_id || ''}`;
 }
 
@@ -199,4 +200,22 @@ export function backendBadge(backend) {
     if (backend === 'meshcore') return html`<span class="badge badge-mc" data-tip="MeshCore">MC</span>`;
     if (backend === 'meshtastic') return html`<span class="badge badge-mt" data-tip="Meshtastic">MT</span>`;
     return html`<span class="badge">${backend || '?'}</span>`;
+}
+
+/** Readable form of a radio/device id: drops the backend prefix, and returns '' for the
+ *  bare numeric id the server invents for a radio that has not identified itself yet. */
+export function readableDeviceId(id) {
+    const v = String(id || '').replace(/^(meshtastic|meshcore):/, '');
+    return v && !/^\d{6,}$/.test(v) ? v : '';
+}
+
+/** Human label for a radio {device_id, type, name}: its node name, else a readable
+ *  configured id, else the backend ("Meshtastic radio"). Never a raw object id. */
+export function deviceLabel(d, { bare = false } = {}) {
+    if (!d) return '';
+    const name = d.name || d.device_name || '';
+    if (name && name !== d.device_id && readableDeviceId(name)) return readableDeviceId(name);
+    const id = readableDeviceId(d.device_id);
+    if (id || bare) return id;
+    return d.type === 'meshcore' ? 'MeshCore radio' : d.type === 'meshtastic' ? 'Meshtastic radio' : 'Radio';
 }

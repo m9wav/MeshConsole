@@ -131,6 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
     hash_parser.add_argument('--password', type=str, default=None,
                              help="Password to hash (prompted for when omitted)")
 
+    subparsers.add_parser(
+        'reset-password',
+        help='Forget the operator password that was chosen in the browser')
+
     db_parser = subparsers.add_parser('db', help='Database maintenance')
     db_sub = db_parser.add_subparsers(dest='db_command', help='Maintenance action')
     db_sub.add_parser('info', help='Show database size, row counts and date range')
@@ -380,6 +384,38 @@ def _hash_password_command(args) -> int:
     return 0
 
 
+def _reset_password_command(args) -> int:
+    """Remove the operator password chosen in the browser (first-run setup).
+
+    A password in config.ini is not touched.  Restart MeshConsole afterwards.
+    """
+    from meshconsole.config import MeshConsoleConfig
+    from meshconsole.web import stored_password_path
+
+    settings = MeshConsoleConfig()
+    path = stored_password_path(settings.database_file)
+    if not path:
+        print("This database has no place for a stored password.", file=sys.stderr)
+        return 1
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        print(f"No stored operator password ({path} does not exist).")
+        from meshconsole.web import DEFAULT_PASSWORDS
+        plain = (settings.get('Security', 'auth_password', fallback='') or '').strip()
+        if (plain and plain.lower() not in DEFAULT_PASSWORDS) or \
+                (settings.get('Security', 'auth_password_hash', fallback='') or '').strip():
+            print("The password in use comes from [Security] in config.ini; change it there.")
+        return 0
+    except OSError as e:
+        print(f"Could not remove {path}: {e}", file=sys.stderr)
+        return 1
+    print(f"Removed {path}.")
+    print("Restart MeshConsole. With [Security] first_run_setup = true the next visitor from the "
+          "local network chooses a new operator password.")
+    return 0
+
+
 def dispatch(args):
     """Execute the CLI command described by *args*.
 
@@ -410,6 +446,9 @@ def dispatch(args):
 
     if command == 'hash-password':
         sys.exit(_hash_password_command(args))
+
+    if command == 'reset-password':
+        sys.exit(_reset_password_command(args))
 
     # Bridge CLI --backend/--mc-* args into env vars for the orchestrator
     try:

@@ -3,7 +3,7 @@
 import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../lib/dom.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
-import { packetType, packetSignal, packetHops, packetSummary, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey } from '../lib/packets.js';
+import { packetType, packetSignal, packetHops, packetSummary, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
 import { isNodeId } from '../lib/nodes.js';
@@ -151,7 +151,7 @@ function render(body, p, ctx) {
             </div>
             <dl class="kv">
                 ${row('Received', html`${fmtDateTime(p.timestamp)} <span class="faint">(${agoLong(p.timestamp)})</span>`)}
-                ${row('Network', html`${backendBadge(p.backend)} <span class="mono faint">${p.device_id || ''}</span>`)}
+                ${row('Network', html`${backendBadge(p.backend)} <span class="mono faint">${readableDeviceId(p.device_id)}</span>`)}
                 ${row('Port', html`<span class="mono">${p.port_name}</span>`)}
                 ${row('Signal', sig.level ? signalHTML(p, { numbers: false }) : '')}
                 ${row('RSSI', sig.rssi !== null ? html`<span class="num">${sig.rssi} dBm</span>` : '')}

@@ -20,10 +20,22 @@ function commands(views) {
         { group: 'Actions', icon: 'monitor', label: 'Use system theme', keywords: 'theme auto system', run: () => setPref('theme', 'system') },
         { group: 'Actions', icon: 'list', label: `Use ${store.get('prefs').density === 'compact' ? 'comfortable' : 'compact'} density`, keywords: 'density rows compact comfortable',
             run: () => setPref('density', store.get('prefs').density === 'compact' ? 'comfortable' : 'compact') },
+        { group: 'Go to', icon: 'map', label: 'Mesh map', hint: '#/topology?mode=map', keywords: 'topology map positions gps', run: () => router.go('topology', { mode: 'map' }) },
+        { group: 'Go to', icon: 'waypoints', label: 'Mesh graph', hint: '#/topology?mode=graph', keywords: 'topology graph routes links network', run: () => router.go('topology', { mode: 'graph' }) },
+        { group: 'Go to', icon: 'film', label: 'Mesh Cinema', hint: '#/topology?mode=cinema', keywords: 'topology cinema replay time lapse timelapse history', run: () => router.go('topology', { mode: 'cinema' }) },
         { group: 'Actions', icon: 'route', label: 'Traceroute…', keywords: 'trace route tools', run: () => router.go('tools', { tool: 'traceroute' }) },
+        { group: 'Actions', icon: 'radio-tower', label: 'Flood advert…', keywords: 'advert advertise meshcore flood tools', run: () => router.go('tools', { tool: 'advert' }) },
         { group: 'Actions', icon: 'download', label: 'Export packets…', keywords: 'export csv json download tools', run: () => router.go('tools', { tool: 'export' }) },
+        { group: 'Actions', icon: 'bell', label: 'Alerts', keywords: 'alerts webhook notifications rules tools', run: () => router.go('tools', { tool: 'alerts' }) },
+        { group: 'Actions', icon: 'send', label: 'New message…', keywords: 'chat dm direct message send', run: () => router.go('chat', { new: 1 }) },
     );
-    if (a.required) {
+    if (a.configured === false && a.setup_available) {
+        list.push({ group: 'Actions', icon: 'key-round', label: 'Choose operator password…', keywords: 'setup password first run welcome auth sign in login', run: () => auth.setup() });
+    }
+    if (a.password_changeable && a.authenticated) {
+        list.push({ group: 'Actions', icon: 'key-round', label: 'Change operator password…', keywords: 'password change auth security settings', run: () => auth.changePassword() });
+    }
+    if (a.required && a.configured !== false) {
         list.push(a.authenticated
             ? { group: 'Actions', icon: 'log-out', label: 'Sign out', keywords: 'logout auth', run: () => auth.logout() }
             : { group: 'Actions', icon: 'log-in', label: 'Sign in', keywords: 'login auth password', run: () => auth.login() });
@@ -35,6 +47,15 @@ function match(cmd, q) {
     if (!q) return true;
     const hay = `${cmd.label} ${cmd.keywords || ''}`.toLowerCase();
     return q.split(/\s+/).every((w) => hay.includes(w));
+}
+
+/** How directly the query names this entry: its label beats a keyword-only hit. */
+function rank(label, q) {
+    const l = String(label || '').toLowerCase().replace(/…$/, '');
+    if (l === q) return 4;
+    if (l.startsWith(q)) return 3;
+    if (l.includes(q)) return 2;
+    return 1;
 }
 
 export function openPalette({ views, openNode }) {
@@ -85,7 +106,13 @@ export function openPalette({ views, openNode }) {
             }));
             items = found.length && !items.some((c) => c.label.toLowerCase().startsWith(q)) ? found.concat(items) : items.concat(found);
         }
+        // Enter runs the entry the query names most directly ("cinema" is Mesh Cinema,
+        // not the Topology view that merely lists it as a keyword); order is unchanged.
         active = 0;
+        if (q) {
+            let best = 0;
+            items.forEach((it, i) => { const r = rank(it.label, q); if (r > best) { best = r; active = i; } });
+        }
         render();
     };
 

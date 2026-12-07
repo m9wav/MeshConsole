@@ -97,7 +97,9 @@
 }
 
 .lv-type .icon { font-size: 14px; color: var(--text-3); }
-.lv-type > span { overflow: hidden; text-overflow: ellipsis; }
+.lv-type { overflow: hidden; }
+.lv-type .icon { flex: none; }
+.lv-type > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv-row[data-kind="text"] .lv-type,
 .lv-row[data-kind="text"] .lv-type .icon { color: var(--accent); }
 .lv-row[data-kind="position"] .lv-type .icon { color: var(--info); }
@@ -297,7 +299,6 @@
 
 .more-list { display: flex; flex-direction: column; gap: 2px; }
 .more-list .nav-item { width: 100%; height: 44px; }
-.auth-form { display: flex; flex-direction: column; gap: var(--sp-4); }
 
 @media (max-width: 1180px) {
     .lv-cols, .lv-row { grid-template-columns: 78px 30px 100px minmax(170px, 1fr) minmax(100px, 1.4fr) 44px; }

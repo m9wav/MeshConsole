@@ -108,6 +108,15 @@ export const sse = {
         window.addEventListener('online', () => { if (enabled && !document.hidden) open(); });
         window.addEventListener('offline', () => { if (enabled) setState('offline'); });
         setInterval(updateRate, 5000);
+        // The server decides at connect time whether this client may hear about direct
+        // messages, so signing in or out needs a fresh connection.
+        let authed = !!store.get('auth').authenticated;
+        store.subscribe('auth', (a) => {
+            const now = !!(a && a.authenticated);
+            if (now === authed) return;
+            authed = now;
+            if (enabled && !document.hidden && es) open();
+        });
         open();
     },
     /** Pause / resume live updates (user toggle). */

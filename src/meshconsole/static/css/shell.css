@@ -213,11 +213,22 @@
 .device-pill[data-backend="meshtastic"] .kind { color: var(--mt); }
 .device-pill[data-backend="meshcore"] .kind { color: var(--mc); }
 
-.device-pill[data-connected="false"] {
+.device-pill[data-state="down"] {
     border-color: var(--bad);
     color: var(--bad);
     background: var(--bad-soft);
 }
+
+.device-pill[data-state="reconnecting"] {
+    border-color: var(--warn);
+    color: var(--warn);
+    background: var(--warn-soft, transparent);
+    border-style: dashed;
+}
+
+#auth-button[data-state="off"] { color: var(--text-3); }
+#auth-button[data-state="in"] { color: var(--ok); }
+#auth-button[data-state="setup"] { color: var(--accent); border-color: var(--accent); }
 
 .strip-stream {
     display: inline-flex;

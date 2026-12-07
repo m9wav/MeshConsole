@@ -605,7 +605,7 @@ function openDevicePopover() {
         cb.type = 'checkbox';
         cb.value = String(d.device_id);
         cb.checked = !chosen.size || chosen.has(String(d.device_id));
-        const name = d.name && d.name !== d.device_id ? d.name : String(d.device_id).replace(/^meshcore:/, '');
+        const name = ctx.packets.deviceLabel(d);
         label.append(cb, el('span', '', name));
         if (!d.connected) label.append(el('span', 'faint', 'offline'));
         box.append(label);

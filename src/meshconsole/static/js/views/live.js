@@ -17,6 +17,7 @@ let rows = [];
 let keys = new Set();
 let pending = [];        // new packets held back while paused / scrolled away
 let total = 0;
+let totalCapped = false;
 let filtered = false;
 let paused = false;
 let loading = false;
@@ -58,7 +59,7 @@ function createRow(p) {
         <div class="lv-row" role="row" tabindex="0" data-kind="${type.kind}">
             <span class="lv-time num" role="gridcell" data-tip="${fmtDateTime(p.timestamp)}">${fmtList(p.timestamp)}</span>
             <span class="lv-net" role="gridcell">${backendBadge(p.backend)}</span>
-            <span class="lv-type" role="gridcell">${icon(type.icon)}<span>${type.label}</span></span>
+            <span class="lv-type" role="gridcell" title="${type.label}">${icon(type.icon)}<span>${type.label}</span></span>
             <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${nodeRef(p.from_id, p.from_name)}</span>
                 <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${destRef(p)}</span></span>
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
@@ -68,11 +69,14 @@ function createRow(p) {
     return el;
 }
 
+const uniqMode = () => !!filters.uniq;
+
 function renderCount() {
     const n = rows.length;
     let text;
     if (!loadedOnce) text = '';
     else if (!n) text = 'No packets';
+    else if (filtered && total >= n && !uniqMode()) text = `${n.toLocaleString()} of ${total.toLocaleString()}${totalCapped ? '+' : ''} matching`;
     else if (filtered) text = `${n.toLocaleString()}${exhausted ? '' : '+'} matching`;
     else if (total > n) text = `${n.toLocaleString()} of ${total.toLocaleString()}`;
     else text = `${n.toLocaleString()} packet${n === 1 ? '' : 's'}`;
@@ -137,6 +141,7 @@ async function refreshHead({ reset = false } = {}) {
         if (myKey !== filterKey) return; // filters changed while in flight
         const got = Array.isArray(data.packets) ? data.packets : [];
         total = Number(data.total) || got.length;
+        totalCapped = !!data.total_capped;
         filtered = !!data.filtered || !!(filters.type || filters.node || filters.net || filters.uniq);
         loadedOnce = true;
         if (reset || !rows.length) {
@@ -208,7 +213,7 @@ function renderNetOptions() {
     const devices = ctx.store.get('devices') || [];
     const mt = devices.filter((d) => d.type === 'meshtastic');
     const mc = devices.filter((d) => d.type === 'meshcore');
-    const label = (d) => (d.name && d.name !== d.device_id ? d.name : String(d.device_id).replace(/^(meshtastic|meshcore):/, ''));
+    const label = (d) => ctx.packets.deviceLabel(d);
     const opt = (value, text) => html`<option value="${value}" ${value === filters.net ? html`selected` : ''}>${text}</option>`;
     const known = ['', 'meshtastic', 'meshcore', ...devices.map((d) => d.device_id)];
     setHTML(els.net, html`

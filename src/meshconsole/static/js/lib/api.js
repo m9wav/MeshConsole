@@ -51,7 +51,7 @@ async function request(method, path, opts = {}) {
     let timedOut = false;
     const timer = timeout ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeout) : 0;
 
-    const headers = { Accept: 'application/json' };
+    const headers = { Accept: opts.accept || 'application/json' };
     const init = { method, headers, signal: ctrl.signal, credentials: 'same-origin', cache: 'no-store' };
     if (method !== 'GET' && method !== 'HEAD') {
         headers['X-Requested-With'] = 'MeshConsole';
@@ -73,6 +73,9 @@ async function request(method, path, opts = {}) {
 
     let data = null;
     const type = res.headers.get('content-type') || '';
+    if (opts.blob && res.ok) {
+        return { blob: await res.blob(), type, filename: filenameFrom(res.headers.get('content-disposition')) };
+    }
     if (type.includes('application/json')) {
         try { data = await res.json(); } catch (e) { data = null; }
     } else if (opts.text) {
@@ -98,8 +101,37 @@ async function request(method, path, opts = {}) {
     return data;
 }
 
+function filenameFrom(disposition) {
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition || '');
+    if (!m) return '';
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+}
+
+/** Hand a Blob to the browser as a file download. */
+function saveBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.hidden = true;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
 export const api = {
     get: (path, opts) => request('GET', path, opts),
+    /** GET a non-JSON body. Resolves {blob, type, filename}; errors are ApiError as usual. */
+    blob: (path, opts) => request('GET', path, { timeout: 120000, ...(opts || {}), blob: true }),
+    /** GET a file and save it. Resolves {name, size}. */
+    async download(path, name, opts) {
+        const r = await request('GET', path, { timeout: 120000, ...(opts || {}), blob: true });
+        const file = name || r.filename || 'download';
+        saveBlob(r.blob, file);
+        return { name: file, size: r.blob.size };
+    },
+    saveBlob,
     post: (path, body, opts) => request('POST', path, { ...(opts || {}), body }),
     /** Abort whatever is in flight on a named stream. */
     cancel(stream) {

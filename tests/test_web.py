@@ -175,6 +175,9 @@ class FakeOrchestrator:
     def send_channel_message(self, channel_idx, message, device_id=None):
         self._maybe_fail()
         self.sent.append(('channel', channel_idx, message, device_id))
+        if device_id:
+            return next(b for b in self.backends if b.device_id == device_id)
+        return self.backends[1]
 
     def set_channel(self, channel_idx, channel_name, device_id=None):
         self._maybe_fail()
@@ -189,6 +192,7 @@ class FakeOrchestrator:
         if self.traceroute_error:
             raise self.traceroute_error
         self.sent.append(('traceroute', destination_id, hop_limit))
+        self.traceroute_device = device_id
         return dict(self.traceroute_result)
 
     def get_traceroute_results(self):
@@ -379,7 +383,8 @@ class TestAuth:
         _, _, client = make(tmp_db)
         st = client.get('/auth/status').get_json()
         assert st == {'auth_required': True, 'authenticated': False, 'auth_configured': True,
-                      'transmit_enabled': True, 'public_read': True}
+                      'transmit_enabled': True, 'public_read': True,
+                      'setup_available': False, 'password_changeable': False}
         assert login(client, 'nope').status_code == 401
         resp = login(client)
         assert resp.status_code == 200
@@ -812,6 +817,387 @@ class TestSending:
         resp = client.post('/traceroute', json={'destination': '!11112222'}, headers=CSRF)
         assert resp.status_code == 409 and resp.get_json()['busy'] is True
 
+    def test_traceroute_uses_the_device_from_the_body(self, tmp_db):
+        orch, _, client = make(tmp_db)
+        login(client)
+        client.post('/traceroute', json={'destination': '!11112222'}, headers=CSRF)
+        assert orch.traceroute_device is None
+        resp = client.post('/traceroute', json={'destination': '!11112222', 'device_id': 'mt-1'}, headers=CSRF)
+        assert resp.status_code == 200 and orch.traceroute_device == 'mt-1'
+        orch.traceroute_error = UnknownDeviceError('nope')
+        assert client.post('/traceroute', json={'destination': '!11112222', 'device_id': 'zz'},
+                           headers=CSRF).status_code == 404
+        assert client.post('/traceroute', json={'destination': '!11112222', 'device_id': 7},
+                           headers=CSRF).status_code == 400
+
+    def test_sent_channel_message_is_recorded(self, tmp_db):
+        orch, _, client = make(tmp_db)
+        login(client)
+        before = client.get('/channel-messages/Public').get_json()['messages']     # warms the cache
+        assert before == []
+        assert client.post('/send-channel', json={'channel': 0, 'message': 'on air now', 'device_id': 'mc-1'},
+                           headers=CSRF).status_code == 200
+        msgs = client.get('/channel-messages/Public').get_json()['messages']
+        assert [(m['message'], m['from_id'], m['backend'], m['device_id'], m['is_self']) for m in msgs] == \
+            [('on air now', 'mc:aaaaaaaaaaaa', 'meshcore', 'mc-1', True)]
+        # ... and from the Meshtastic radio it lands under that backend
+        assert client.post('/send-channel', json={'channel': 0, 'message': 'mt side', 'device_id': 'mt-1'},
+                           headers=CSRF).status_code == 200
+        msgs = client.get('/channel-messages/Public?backend=meshtastic').get_json()['messages']
+        assert [(m['message'], m['from_id']) for m in msgs] == [('mt side', '!0000aaaa')]
+
+    def test_a_received_message_is_visible_at_once_despite_the_cache(self, seeded):
+        db, _ = seeded
+        _, _, client = make(db)
+        assert len(client.get('/channel-messages/Public').get_json()['messages']) == 1     # cached now
+        channels = client.get('/channels').get_json()
+        db.log_message(_ts(0), '!33334444', 'channel:Public', 'TEXT_MESSAGE_APP', 'just arrived',
+                       backend='meshtastic')
+        msgs = client.get('/channel-messages/Public').get_json()['messages']
+        assert [m['message'] for m in msgs] == [PUBLIC_TEXT, 'just arrived']
+        assert client.get('/channels').get_json() != channels
+
+    def test_failed_channel_send_is_not_recorded(self, tmp_db):
+        orch, _, client = make(tmp_db)
+        login(client)
+        orch.send_error = ConnectionError('radio gone')
+        assert client.post('/send-channel', json={'channel': 0, 'message': 'lost'},
+                           headers=CSRF).status_code == 503
+        assert client.get('/channel-messages/Public').get_json()['messages'] == []
+
+    def test_channel_send_to_an_unnamed_slot_uses_the_hint(self, tmp_db):
+        orch, _, client = make(tmp_db)
+        login(client)
+        assert client.post('/send-channel', json={'channel': 5, 'message': 'slot five', 'channel_name': 'ch5'},
+                           headers=CSRF).status_code == 200
+        assert [m['message'] for m in client.get('/channel-messages/ch5').get_json()['messages']] == ['slot five']
+        # No name anywhere: sent, but nothing to file it under
+        assert client.post('/send-channel', json={'channel': 6, 'message': 'nowhere'},
+                           headers=CSRF).status_code == 200
+        assert orch.sent[-1] == ('channel', 6, 'nowhere', None)
+
+
+# ── First-run setup and the browser-set password ──────────────────
+
+FIRST_RUN = {'first_run_setup': 'true'}
+NEW_PASSWORD = 'a fresh operator secret'
+LAN = {'REMOTE_ADDR': '192.168.1.50'}
+WAN = {'REMOTE_ADDR': '203.0.113.9'}
+
+
+def _auth_file(db):
+    return os.path.join(os.path.dirname(db.db_file), web.AUTH_FILENAME)
+
+
+def setup(client, password=NEW_PASSWORD, env=None, headers=None):
+    return client.post('/auth/setup', json={'password': password},
+                       headers={**CSRF, **(headers or {})}, environ_base=env or LAN)
+
+
+class TestFirstRunSetup:
+    @pytest.mark.parametrize('addr,local', [
+        ('127.0.0.1', True), ('10.1.2.3', True), ('172.16.0.9', True), ('172.31.255.1', True),
+        ('192.168.50.4', True), ('169.254.10.10', True), ('::1', True), ('fe80::1', True),
+        ('fe80::1%eth0', True), ('fd12:3456::1', True), ('::ffff:192.168.1.9', True),
+        ('8.8.8.8', False), ('203.0.113.9', False), ('172.32.0.1', False), ('100.64.0.1', False),
+        ('2001:4860:4860::8888', False), ('::ffff:8.8.8.8', False), ('', False), (None, False),
+        ('not an address', False),
+    ])
+    def test_local_address_classification(self, addr, local):
+        assert web.is_local_address(addr) is local
+
+    def test_off_by_default(self, tmp_db):
+        _, _, client = make(tmp_db, security={})
+        st = client.get('/auth/status', environ_base=LAN).get_json()
+        assert st['setup_available'] is False and st['auth_configured'] is False
+        assert setup(client).status_code == 403
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    @pytest.mark.parametrize('security', [FIRST_RUN, {**FIRST_RUN, 'auth_password': 'changeme'},
+                                          {**FIRST_RUN, 'auth_password': ''}])
+    def test_offered_to_local_clients_only(self, tmp_db, security):
+        _, _, client = make(tmp_db, security=security)
+        assert client.get('/auth/status', environ_base=LAN).get_json()['setup_available'] is True
+        assert client.get('/auth/status').get_json()['setup_available'] is True          # 127.0.0.1
+        st = client.get('/auth/status', environ_base=WAN).get_json()
+        assert st['setup_available'] is False and st['auth_configured'] is False
+        resp = setup(client, env=WAN)
+        assert resp.status_code == 403 and 'local network' in resp.get_json()['error']
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    def test_forwarded_request_is_not_local_without_a_trusted_proxy(self, tmp_db):
+        """Behind an undeclared reverse proxy every client looks like 127.0.0.1."""
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        fwd = {'X-Forwarded-For': '192.168.1.20'}
+        assert client.get('/auth/status', headers=fwd).get_json()['setup_available'] is False
+        assert setup(client, env={'REMOTE_ADDR': '127.0.0.1'}, headers=fwd).status_code == 403
+        assert setup(client, env={'REMOTE_ADDR': '127.0.0.1'}, headers={'X-Real-IP': '10.0.0.2'}).status_code == 403
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    def test_client_address_comes_from_the_trusted_proxy(self, tmp_db):
+        _, _, client = make(tmp_db, security=FIRST_RUN, web_cfg={'trusted_proxies': '1'})
+        public = {'X-Forwarded-For': '198.51.100.7'}
+        private = {'X-Forwarded-For': '192.168.1.20'}
+        assert client.get('/auth/status', headers=public).get_json()['setup_available'] is False
+        assert client.get('/auth/status', headers=private).get_json()['setup_available'] is True
+        assert setup(client, env={'REMOTE_ADDR': '127.0.0.1'}, headers=public).status_code == 403
+        # A forged extra hop does not help: only the address the proxy appended counts
+        assert setup(client, env={'REMOTE_ADDR': '127.0.0.1'},
+                     headers={'X-Forwarded-For': '192.168.1.20, 198.51.100.7'}).status_code == 403
+        assert setup(client, env={'REMOTE_ADDR': '127.0.0.1'}, headers=private).status_code == 200
+
+    def test_setup_signs_in_and_enables_transmit_without_a_restart(self, tmp_db):
+        orch, _, client = make(tmp_db, security=FIRST_RUN)
+        assert client.post('/send-message', json={'destination': '!11112222', 'message': 'x'},
+                           headers=CSRF).status_code == 403
+        resp = setup(client)
+        assert resp.status_code == 200 and resp.get_json()['authenticated'] is True
+        st = client.get('/auth/status', environ_base=LAN).get_json()
+        assert st == {'auth_required': True, 'authenticated': True, 'auth_configured': True,
+                      'transmit_enabled': True, 'public_read': True,
+                      'setup_available': False, 'password_changeable': True}
+        assert client.post('/send-message', json={'destination': '!11112222', 'message': 'x'},
+                           headers=CSRF).status_code == 200
+        assert orch.sent[-1][:3] == ('dm', '!11112222', 'x')
+        # the file: a salted hash, private, and not the password
+        path = _auth_file(tmp_db)
+        stored = open(path).read().strip()
+        assert stored.startswith('scrypt$') and NEW_PASSWORD not in stored
+        assert verify_password_hash(NEW_PASSWORD, stored)
+        assert (os.stat(path).st_mode & 0o777) == 0o600
+        assert [f for f in os.listdir(os.path.dirname(path)) if f.endswith('.tmp')] == []
+        # a second browser has to log in with it
+        other = client.application.test_client()
+        assert other.get('/auth/status').get_json()['authenticated'] is False
+        assert login(other, 'wrong').status_code == 401
+        assert login(other, NEW_PASSWORD).status_code == 200
+
+    def test_second_setup_is_refused(self, tmp_db):
+        _, app, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        again = setup(app.test_client(), 'someone else was here')
+        assert again.status_code == 409
+        assert verify_password_hash(NEW_PASSWORD, open(_auth_file(tmp_db)).read().strip())
+
+    @pytest.mark.parametrize('security', [{**FIRST_RUN, 'auth_password': PASSWORD},
+                                          {**FIRST_RUN, 'auth_password_hash': hash_password(PASSWORD)}])
+    def test_setup_refused_when_config_has_a_password(self, tmp_db, security):
+        _, _, client = make(tmp_db, security=security)
+        st = client.get('/auth/status', environ_base=LAN).get_json()
+        assert st['setup_available'] is False and st['password_changeable'] is False
+        assert setup(client).status_code == 409
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    @pytest.mark.parametrize('bad', ['short', '', 'x' * 129, 'changeme', 'password', None, 12345678, ['abcdefgh']])
+    def test_password_rules(self, tmp_db, bad):
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client, bad).status_code == 400
+        assert client.get('/auth/status', environ_base=LAN).get_json()['setup_available'] is True
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    @pytest.mark.parametrize('ok', ['x' * 8, 'x' * 128, 'pässwörd mit ümlauten'])
+    def test_length_limits_are_inclusive(self, tmp_db, ok):
+        _, app, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client, ok).status_code == 200
+        assert login(app.test_client(), ok).status_code == 200
+
+    def test_needs_the_csrf_header_and_a_json_object(self, tmp_db):
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        assert client.post('/auth/setup', json={'password': NEW_PASSWORD}, environ_base=LAN).status_code == 403
+        assert client.post('/auth/setup', data='nope', headers=CSRF, environ_base=LAN).status_code == 400
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    def test_refused_setup_never_counts_against_the_login_limit(self, tmp_db):
+        """Spamming /auth/setup must not be a way to lock the operator out."""
+        # 409: a password exists (config)
+        _, _, client = make(tmp_db, security={**FIRST_RUN, 'auth_password': PASSWORD})
+        assert [setup(client).status_code for _ in range(12)] == [409] * 12
+        assert login(client, environ_base=LAN).status_code == 200        # same address, right password
+
+        # 403: setup is not enabled
+        _, _, client = make(tmp_db, security={'auth_password': ''})
+        assert [setup(client).status_code for _ in range(12)] == [403] * 12
+
+    def test_spam_after_setup_does_not_block_the_operator(self, tmp_db):
+        _, app, client = make(tmp_db, security=FIRST_RUN)
+        assert [setup(client, env=WAN).status_code for _ in range(12)] == [403] * 12   # not local: no strikes
+        assert setup(client).status_code == 200
+        intruder = app.test_client()
+        assert [setup(intruder, 'let me in please').status_code for _ in range(12)] == [409] * 12
+        assert [setup(intruder, 'let me in please', env=WAN).status_code for _ in range(12)] == [409] * 12
+        for env in (LAN, WAN):
+            assert login(app.test_client(), NEW_PASSWORD, environ_base=env).status_code == 200
+
+    def test_wrong_logins_are_still_limited_per_address(self, tmp_db):
+        _, app, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        attacker = app.test_client()
+        for _ in range(5):
+            assert login(attacker, 'guess', environ_base=WAN).status_code == 401
+        assert login(attacker, NEW_PASSWORD, environ_base=WAN).status_code == 429
+        # a different address is a different client: the right password gets in
+        assert login(app.test_client(), NEW_PASSWORD, environ_base=LAN).status_code == 200
+
+    def test_works_with_private_reads(self, tmp_db):
+        _, _, client = make(tmp_db, security={**FIRST_RUN, 'public_read': 'false'})
+        assert client.get('/packets', environ_base=LAN).status_code == 403
+        assert setup(client).status_code == 200
+        assert client.get('/packets', environ_base=LAN).status_code == 200
+
+    def test_stored_password_survives_a_restart(self, tmp_db):
+        _, _, client1 = make(tmp_db, security=FIRST_RUN)
+        cookie = setup(client1).headers['Set-Cookie'].split(';')[0]
+        _, _, client2 = make(tmp_db, security=FIRST_RUN)                 # "restart"
+        st = client2.get('/auth/status', environ_base=LAN).get_json()
+        assert st['auth_configured'] is True and st['setup_available'] is False
+        assert st['password_changeable'] is True and st['authenticated'] is False
+        assert setup(client2, 'try to take over').status_code == 409
+        assert login(client2, NEW_PASSWORD).status_code == 200
+        # the session from before the restart is still good too
+        client3 = make(tmp_db, security=FIRST_RUN)[2]
+        name, value = cookie.split('=', 1)
+        client3.set_cookie(name, value)
+        assert client3.get('/auth/status').get_json()['authenticated'] is True
+
+    def test_stored_password_is_used_even_when_setup_is_switched_off_again(self, tmp_db):
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        _, _, later = make(tmp_db, security={})
+        assert later.get('/auth/status').get_json()['auth_configured'] is True
+        assert login(later, NEW_PASSWORD).status_code == 200
+
+    def test_config_password_takes_precedence_over_the_stored_one(self, tmp_db):
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        for security in ({**FIRST_RUN, 'auth_password': PASSWORD},
+                         {**FIRST_RUN, 'auth_password_hash': hash_password(PASSWORD)}):
+            _, _, c = make(tmp_db, security=security)
+            st = c.get('/auth/status', environ_base=LAN).get_json()
+            assert st['auth_configured'] is True and st['password_changeable'] is False
+            assert login(c, NEW_PASSWORD).status_code == 401
+            assert login(c, PASSWORD).status_code == 200
+            assert c.post('/auth/change-password', json={'current': PASSWORD, 'new': 'another one entirely'},
+                          headers=CSRF).status_code == 403
+        # the placeholder password does not count as a configured one
+        _, _, c = make(tmp_db, security={'auth_password': 'changeme'})
+        assert login(c, NEW_PASSWORD).status_code == 200
+
+    def test_damaged_file_is_ignored(self, tmp_db):
+        with open(_auth_file(tmp_db), 'w') as f:
+            f.write('not a hash\n')
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        st = client.get('/auth/status', environ_base=LAN).get_json()
+        assert st['auth_configured'] is False and st['setup_available'] is True
+
+    def test_login_403_says_whether_setup_is_possible(self, tmp_db):
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        body = client.post('/auth/login', json={'password': 'x'}, headers=CSRF, environ_base=LAN).get_json()
+        assert body['setup_available'] is True and body['auth_configured'] is False
+        body = client.post('/auth/login', json={'password': 'x'}, headers=CSRF, environ_base=WAN).get_json()
+        assert body['setup_available'] is False
+
+    def test_open_access_until_a_password_is_chosen(self, tmp_db):
+        _, _, client = make(tmp_db, security={**FIRST_RUN, 'allow_unauthenticated_send': 'true'})
+        st = client.get('/auth/status', environ_base=LAN).get_json()
+        assert st['auth_required'] is False and st['setup_available'] is True
+        assert setup(client).status_code == 200
+        st = client.application.test_client().get('/auth/status', environ_base=LAN).get_json()
+        assert st['auth_required'] is True and st['authenticated'] is False
+
+
+class TestChangePassword:
+    def _ready(self, tmp_db):
+        orch, app, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        return app, client
+
+    def change(self, client, current=NEW_PASSWORD, new='second operator secret'):
+        return client.post('/auth/change-password', json={'current': current, 'new': new}, headers=CSRF)
+
+    def test_change_keeps_caller_and_signs_out_everyone_else(self, tmp_db):
+        app, client = self._ready(tmp_db)
+        other = app.test_client()
+        assert login(other, NEW_PASSWORD).status_code == 200
+        assert other.get('/conversations').status_code == 200
+
+        resp = self.change(client)
+        assert resp.status_code == 200 and resp.get_json()['authenticated'] is True
+        assert client.get('/conversations').status_code == 200                 # caller stays in
+        assert other.get('/conversations').status_code == 401                  # everyone else is out
+        assert other.get('/auth/status').get_json()['authenticated'] is False
+        assert login(other, NEW_PASSWORD).status_code == 401
+        assert login(other, 'second operator secret').status_code == 200
+        assert verify_password_hash('second operator secret', open(_auth_file(tmp_db)).read().strip())
+        # and it holds across a restart
+        _, _, later = make(tmp_db, security=FIRST_RUN)
+        assert login(later, 'second operator secret').status_code == 200
+
+    def test_requires_login(self, tmp_db):
+        app, _ = self._ready(tmp_db)
+        assert self.change(app.test_client()).status_code == 401
+
+    def test_wrong_current_password(self, tmp_db):
+        _, client = self._ready(tmp_db)
+        resp = self.change(client, current='not it')
+        assert resp.status_code == 401 and resp.get_json()['field'] == 'current'
+        assert client.get('/auth/status').get_json()['authenticated'] is True   # still signed in
+        assert verify_password_hash(NEW_PASSWORD, open(_auth_file(tmp_db)).read().strip())
+
+    @pytest.mark.parametrize('bad', ['short', 'x' * 129, 'changeme', None, 7])
+    def test_new_password_rules(self, tmp_db, bad):
+        _, client = self._ready(tmp_db)
+        resp = self.change(client, new=bad)
+        assert resp.status_code == 400 and resp.get_json()['field'] == 'new'
+        assert verify_password_hash(NEW_PASSWORD, open(_auth_file(tmp_db)).read().strip())
+
+    def test_guessing_the_current_password_is_rate_limited_per_session(self, tmp_db):
+        app, client = self._ready(tmp_db)
+        for _ in range(5):
+            assert self.change(client, current='guess').status_code == 401
+        assert self.change(client).status_code == 429
+        # ...but those guesses are that session's alone: the same address can
+        # still sign in, and another signed-in browser can still change it
+        other = app.test_client()
+        assert login(other, NEW_PASSWORD).status_code == 200
+        assert self.change(other).status_code == 200
+
+    def test_not_available_for_a_config_password(self, tmp_db):
+        _, _, client = make(tmp_db)
+        login(client)
+        resp = client.post('/auth/change-password', json={'current': PASSWORD, 'new': 'another one entirely'},
+                           headers=CSRF)
+        assert resp.status_code == 403 and 'config.ini' in resp.get_json()['error']
+        assert not os.path.exists(_auth_file(tmp_db))
+
+    def test_needs_the_csrf_header(self, tmp_db):
+        _, client = self._ready(tmp_db)
+        assert client.post('/auth/change-password',
+                           json={'current': NEW_PASSWORD, 'new': 'second operator secret'}).status_code == 403
+
+
+class TestResetPasswordCommand:
+    def test_removes_the_stored_password_only(self, tmp_db, tmp_path, monkeypatch, capsys):
+        from meshconsole import cli
+        from meshconsole.config import ENV_CONFIG_FILE
+        _, _, client = make(tmp_db, security=FIRST_RUN)
+        assert setup(client).status_code == 200
+        cfg_file = tmp_path / 'config.ini'
+        cfg_file.write_text(f"[Database]\nfile = {tmp_db.db_file}\n[Security]\nfirst_run_setup = true\n")
+        monkeypatch.setenv(ENV_CONFIG_FILE, str(cfg_file))
+        assert web.stored_password_path(tmp_db.db_file) == _auth_file(tmp_db)
+        assert cli._reset_password_command(None) == 0
+        assert not os.path.exists(_auth_file(tmp_db))
+        assert os.path.exists(tmp_db.db_file)
+        assert 'Removed' in capsys.readouterr().out
+        assert cli._reset_password_command(None) == 0            # nothing left: still fine
+        # after the "restart" the appliance is back at first-run setup
+        _, _, fresh = make(tmp_db, security=FIRST_RUN)
+        assert fresh.get('/auth/status', environ_base=LAN).get_json()['setup_available'] is True
+
+    def test_no_storage_for_in_memory_databases(self):
+        assert web.stored_password_path(':memory:') is None
+        assert web.stored_password_path('') is None
+
 
 # ── Live stream ───────────────────────────────────────────────────
 
@@ -946,6 +1332,23 @@ class TestNewEndpoints:
         assert st['version'] == __version__ and isinstance(st['utc_offset_minutes'], int)
         assert st['connected'] is True and 'backends_list' in st
 
+    def test_last_seen_is_the_newest_packet_not_the_last_announcement(self, seeded):
+        db, rows = seeded
+        _, _, client = make(db)
+        [node] = [n for n in client.get('/nodes').get_json()['nodes'] if n['id'] == '!11112222']
+        announced, newest = rows[4]['timestamp'], rows[5]['timestamp']      # NODEINFO, then TELEMETRY
+        assert node['lastSeen'] == newest and newest > announced
+        # a node silent for longer than the window keeps the time it last announced itself
+        old = _packet('!55556666', '^all', 'NODEINFO_APP', 60 * 30,
+                      raw={'decoded': {'user': {'longName': 'Sleeper', 'shortName': 'SLP'}}})
+        db.log_packet(old)
+        db.log_packet(_packet('!55556666', '^all', 'TELEMETRY_APP', 60 * 26))
+        _, _, client = make(db)
+        [sleeper] = [n for n in client.get('/nodes').get_json()['nodes'] if n['id'] == '!55556666']
+        assert sleeper['lastSeen'] == old['timestamp']
+        # and the backend filter still applies
+        assert [n['id'] for n in client.get('/nodes?backend=meshcore').get_json()['nodes']] == []
+
     def test_nodes_include_role(self, seeded):
         db, _ = seeded
         _, _, client = make(db)
@@ -1001,3 +1404,49 @@ class TestCachingAndErrors:
         _, _, client = make(tmp_db)
         resp = client.get('/packets', headers={'Origin': 'https://b.example'})
         assert 'Access-Control-Allow-Origin' not in resp.headers
+
+
+# ── Cinema message text ───────────────────────────────────────────
+
+class TestCinemaText:
+    def test_public_text_is_included_and_dm_text_follows_the_dm_rule(self, seeded):
+        db, _ = seeded
+        db.log_packet(_packet('Hilltop', 'channel:Public', 'TEXT_MESSAGE', 3, backend='meshcore',
+                              text='Hilltop: morning all'))
+        _, _, anon = make(db)
+        packets = anon.get('/cinema/window').get_json()['packets']
+        texts = [p.get('text') for p in packets if p.get('text')]
+        assert PUBLIC_TEXT in texts and 'Hilltop: morning all' in texts
+        blob = json.dumps(packets)
+        assert DM_SECRET not in blob and MC_DM_SECRET not in blob
+        # non-text packets carry no text key at all
+        assert all('text' not in p for p in packets if not p['port_name'].startswith('TEXT'))
+
+        _, _, authed = make(db)
+        login(authed)
+        blob = json.dumps(authed.get('/cinema/window').get_json()['packets'])
+        assert DM_SECRET in blob and MC_DM_SECRET in blob and PUBLIC_TEXT in blob
+
+    @pytest.mark.parametrize('port', ['TEXT_MSG', 'GRP_TXT', 'PRIVATE_APP', 'TXT_MSG'])
+    def test_no_text_for_ports_the_dm_rule_does_not_know(self, tmp_db, port):
+        """Text is only ever attached where the DM predicate can vouch for it."""
+        secret = 'directed text on an unrecognised port'
+        tmp_db.log_packet(_packet('mc:bbbbbbbbbbbb', 'mc:aaaaaaaaaaaa', port, 2, backend='meshcore', text=secret))
+        tmp_db.log_packet(_packet('!11112222', '!0000aaaa', port, 2, text=secret))
+        _, _, anon = make(tmp_db)
+        packets = anon.get('/cinema/window').get_json()['packets']
+        assert secret not in json.dumps(packets)
+        assert all('text' not in p for p in packets)
+
+    def test_text_follows_the_predicate_the_orchestrator_supplies(self, tmp_db):
+        """The same is_dm() the feed uses decides here too, not a private copy."""
+        tmp_db.log_packet(_packet('!11112222', '^all', 'TEXT_MESSAGE_APP', 2, text='looks public'))
+        orch, _, anon = make(tmp_db)
+        orch.is_dm_packet = lambda packet: True          # stricter house rule: everything is private
+        assert anon.get('/cinema/window?max_packets=4999').get_json()['packets'] == []
+
+    def test_text_is_capped(self, tmp_db):
+        tmp_db.log_packet(_packet('!11112222', '^all', 'TEXT_MESSAGE_APP', 2, text='y' * 1000))
+        _, _, client = make(tmp_db)
+        [p] = client.get('/cinema/window').get_json()['packets']
+        assert p['text'] == 'y' * 240

@@ -55,6 +55,23 @@ export function createContext({ setBadge }) {
         VirtualList, mountMiniMap, sparkCard, attachNodePicker,
         // libraries
         loadLeaflet, loadD3, addBaseLayer, tokens,
+        // operator access
+        /** 'ok' (may act), 'signin' (password needed), 'setup' (first run: this browser may
+         *  choose the password) or 'off' (no password on the server, nothing to sign in to). */
+        access: () => {
+            const a = store.get('auth');
+            if (!a.known) return 'signin';
+            if (a.configured === false && a.required) return a.setup_available ? 'setup' : 'off';
+            return !a.required || a.authenticated ? 'ok' : 'signin';
+        },
+        /** The button for a locked state: "Sign in", or "Choose password" on first run;
+         *  nothing when no password exists and it cannot be set from here. */
+        accessButton: (cls = 'btn btn-sm', attr = 'data-sign-in') => {
+            const mode = ctx.access();
+            if (mode === 'off' || mode === 'ok') return '';
+            const setup = mode === 'setup';
+            return dom.html`<button class="${cls}" type="button" ${dom.raw(attr)}>${dom.icon(setup ? 'key-round' : 'log-in')} ${setup ? 'Choose password' : 'Sign in'}</button>`;
+        },
         // preferences
         prefs: () => store.get('prefs'), setPref,
         // app actions
@@ -62,7 +79,10 @@ export function createContext({ setBadge }) {
         openPacket: (p, opts) => openPacketDrawer(p, ctx, opts),
         closeDrawer: ui.closeDrawer,
         requireAuth: (reason) => auth.requireAuth(reason),
-        isAuthed: () => { const a = store.get('auth'); return !a.required || a.authenticated; },
+        /** True only once /auth/status has answered and operator actions are allowed. */
+        isAuthed: () => { const a = store.get('auth'); return !!a.known && (!a.required || a.authenticated); },
+        /** False when the server has transmit switched off (no operator password set). */
+        canTransmit: () => store.get('auth').transmit_enabled !== false,
         setBadge,
     };
     return ctx;

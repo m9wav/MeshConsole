@@ -113,31 +113,15 @@ export function createExport(ctx) {
         busy = fmt; last = null; render();
         ctrl = new AbortController();
         try {
-            const res = await fetch(`/export?format=${encodeURIComponent(fmt)}`, {
-                credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal,
-                headers: { Accept: fmt === 'csv' ? 'text/csv' : 'application/json' },
-            });
-            if (!res.ok) {
-                let msg = `The server returned an error (${res.status}).`;
-                try { const j = await res.json(); if (j && j.error) msg = String(j.error); } catch (e) { /* not JSON */ }
-                if (res.status === 401) { ctx.bus.emit('auth:required', { path: '/export' }); msg = 'Your session expired. Sign in and try again.'; }
-                if (res.status === 429) msg = 'Too many exports in a short time. Wait a moment and try again.';
-                throw new Error(msg);
-            }
-            const blob = await res.blob();
             const stamp = ctx.time.toLocalInput(new Date()).replace(/[-:]/g, '').replace('T', '-');
-            const name = `meshconsole-packets-${stamp}.${fmt}`;
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url; a.download = name; a.hidden = true;
-            document.body.append(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 4000);
-            last = { ok: true, name, size: fmtSize(blob.size) };
+            const done = await ctx.api.download('/export', `meshconsole-packets-${stamp}.${fmt}`, {
+                params: { format: fmt }, signal: ctrl.signal, accept: fmt === 'csv' ? 'text/csv' : 'application/json',
+            });
+            last = { ok: true, name: done.name, size: fmtSize(done.size) };
         } catch (e) {
-            if (e.name === 'AbortError') return;
-            last = { ok: false, error: e instanceof TypeError ? 'Cannot reach the MeshConsole server.' : e.message };
+            if (ctx.api.isAbort(e)) return;
+            last = { ok: false, error: e.status === 401 ? 'Your session expired. Sign in and try again.'
+                : e.status === 429 ? 'Too many exports in a short time. Wait a moment and try again.' : e.message };
         } finally {
             busy = ''; ctrl = null; render();
         }
@@ -185,9 +169,12 @@ export function createAlerts(ctx, { onUnsupported }) {
     let host; let off = []; let timer = 0;
 
     function gate() {
-        setHTML(host, html`<div class="state">${icon('lock')}<h3>Sign in to see alerts</h3>
-            <p>Alert rules and recent events are only shown to operators.</p>
-            <button type="button" class="btn btn-primary" data-signin>${icon('log-in')} Sign in</button></div>`);
+        const mode = ctx.access();
+        setHTML(host, html`<div class="state">${icon('lock')}<h3>${mode === 'signin' ? 'Sign in to see alerts' : 'Alerts are for operators'}</h3>
+            <p>${mode === 'off' ? 'Alert rules and recent events appear here once an operator password is set on this server.'
+                : mode === 'setup' ? 'Choose an operator password to see alert rules and recent events.'
+                : 'Alert rules and recent events are only shown to operators.'}</p>
+            ${ctx.accessButton('btn btn-primary', 'data-signin')}</div>`);
     }
 
     function render(d) {

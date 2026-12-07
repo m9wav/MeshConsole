@@ -7,6 +7,7 @@ import { setServerOffset } from './lib/time.js';
 import { sse } from './lib/sse.js';
 import { auth } from './lib/auth.js';
 import { nodes } from './lib/nodes.js';
+import { deviceLabel } from './lib/packets.js';
 import { toast, initTooltips, openModal, errorState, closePopover } from './lib/ui.js';
 import { openPalette } from './lib/palette.js';
 import { createContext } from './lib/ctx.js';
@@ -53,7 +54,8 @@ function openMore() {
         body: html`<div class="more-list">
             ${secondary.map((v) => html`<a class="nav-item" href="#/${v.id}" data-modal-close>${icon(v.icon)}<span>${v.title}</span></a>`)}
             <button type="button" class="nav-item" data-more="theme">${icon(dark ? 'sun' : 'moon')}<span>${dark ? 'Light' : 'Dark'} theme</span></button>
-            ${a.required ? html`<button type="button" class="nav-item" data-more="auth">${icon(a.authenticated ? 'log-out' : 'log-in')}<span>${a.authenticated ? 'Sign out' : 'Sign in'}</span></button>` : ''}
+            ${a.configured === false && a.setup_available ? html`<button type="button" class="nav-item" data-more="auth">${icon('key-round')}<span>Choose operator password</span></button>`
+                : a.required && a.configured !== false ? html`<button type="button" class="nav-item" data-more="auth">${icon(a.authenticated ? 'log-out' : 'log-in')}<span>${a.authenticated ? 'Sign out' : 'Sign in'}</span></button>` : ''}
         </div>`,
     });
     on(m.el, 'click', '[data-more]', (e, btn) => {
@@ -150,12 +152,18 @@ function renderDevices(devices) {
         return;
     }
     setHTML(el, html`${devices.map((d) => {
-        const kind = d.type === 'meshcore' ? 'MC' : d.type === 'meshtastic' ? 'MT' : (d.type || '?');
-        const name = d.name && d.name !== d.device_id ? d.name : String(d.device_id || '').replace(/^(meshtastic|meshcore):/, '');
-        const tip = `${d.type === 'meshcore' ? 'MeshCore' : 'Meshtastic'} · ${name} · ${d.connected ? 'connected' : 'disconnected'}`;
-        return html`<span class="device-pill" data-backend="${d.type}" data-connected="${d.connected ? 'true' : 'false'}" data-tip="${tip}">
-            <span class="dot ${d.connected ? 'dot-ok' : 'dot-bad'}"></span><span class="kind">${kind}</span><span class="label truncate">${name}</span>
-            <span class="sr-only">${d.connected ? 'connected' : 'disconnected'}</span></span>`;
+        const mc = d.type === 'meshcore';
+        const kind = mc ? 'MC' : d.type === 'meshtastic' ? 'MT' : (d.type || '?');
+        const full = mc ? 'MeshCore' : d.type === 'meshtastic' ? 'Meshtastic' : 'Radio';
+        const name = deviceLabel(d, { bare: true });
+        // connected | reconnecting (configured, link down, supervisor retrying) | down (never seen)
+        const state = d.connected ? 'connected' : (d.local_node_id || name) ? 'reconnecting' : 'down';
+        const stateText = { connected: 'connected', reconnecting: 'not connected — retrying', down: 'not connected' }[state];
+        const tip = `${full}${name ? ` · ${name}` : ''} · ${stateText}`;
+        return html`<span class="device-pill" data-backend="${d.type}" data-connected="${d.connected ? 'true' : 'false'}" data-state="${state}" data-tip="${tip}">
+            <span class="dot ${state === 'connected' ? 'dot-ok' : state === 'reconnecting' ? 'dot-warn dot-pulse' : 'dot-bad'}"></span><span class="kind">${kind}</span>${
+            name ? html`<span class="label truncate">${name}</span>` : html`<span class="label">${state === 'connected' ? full : 'offline'}</span>`}
+            <span class="sr-only">${stateText}</span></span>`;
     })}`);
 }
 
@@ -163,10 +171,15 @@ function renderAuthButton(a) {
     const btn = $('#auth-button');
     btn.hidden = !a.known || !a.required;
     if (btn.hidden) return;
-    setHTML(btn, a.authenticated ? icon('log-out') : icon('lock'));
-    const label = a.authenticated ? 'Sign out' : 'Sign in';
+    const off = a.configured === false;
+    const setup = off && a.setup_available;
+    setHTML(btn, a.authenticated ? icon('log-out') : setup ? icon('key-round') : icon('lock'));
+    btn.dataset.state = setup ? 'setup' : off ? 'off' : a.authenticated ? 'in' : 'out';
+    const label = setup ? 'Choose an operator password' : off ? 'Operator password not set' : a.authenticated ? 'Sign out' : 'Sign in';
     btn.setAttribute('aria-label', label);
-    btn.setAttribute('data-tip', a.authenticated ? 'Signed in as operator — sign out' : 'Sign in for operator actions');
+    btn.setAttribute('data-tip', setup ? 'Finish setup: choose an operator password'
+        : off ? 'Operator password not set — sending is disabled'
+        : a.authenticated ? 'Signed in as operator — sign out' : 'Sign in for operator actions');
 }
 
 /* ── Server status polling ─────────────────────────────────────────────── */
@@ -217,6 +230,35 @@ function maybeNotify(evt) {
     } catch (e) { /* some browsers need a service worker for notifications */ }
 }
 
+/* ── Service worker (offline shell only; see static/sw.js) ─────────────── */
+async function registerServiceWorker() {
+    const secure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+    if (!('serviceWorker' in navigator) || !secure) return;
+    const sw = navigator.serviceWorker;
+    // Browsers that used MeshConsole 3.x still run its worker, which answered several
+    // JSON routes cache-first. When the v4 worker takes over from it, reload once so
+    // nothing drawn from those stale answers survives the upgrade.
+    let legacy = false;
+    try {
+        if (sw.controller && 'caches' in window) {
+            legacy = (await caches.keys()).some((n) => n.startsWith('meshconsole-shell-'));
+        }
+    } catch (e) { /* storage blocked: nothing to clean up */ }
+    if (legacy) {
+        sw.addEventListener('controllerchange', () => {
+            try {
+                if (sessionStorage.getItem('mc.sw-upgraded')) return;
+                sessionStorage.setItem('mc.sw-upgraded', '1');
+            } catch (e) { /* private mode: reload anyway, the legacy cache is gone by now */ }
+            location.reload();
+        }, { once: true });
+    }
+    try {
+        const reg = await sw.register('/service-worker.js');
+        if (legacy && reg && reg.update) await reg.update();
+    } catch (e) { /* the PWA shell is optional */ }
+}
+
 /* ── Boot ──────────────────────────────────────────────────────────────── */
 function boot() {
     hydrateIcons();
@@ -265,6 +307,8 @@ function boot() {
         maybeNotify(evt);
         const entry = activeId && mounted.get(activeId);
         if (entry) safeCall(entry.view, 'onPacketEvent', evt);
+        // Hidden keep-alive views may keep a nav badge current without rendering.
+        mounted.forEach((m, id) => { if (id !== activeId) safeCall(m.view, 'onBackgroundPacket', evt); });
     });
     bus.on('refresh', (info) => {
         const entry = activeId && mounted.get(activeId);
@@ -272,12 +316,19 @@ function boot() {
     });
 
     renderNav();
-    router.onChange(showView);
-    if (!router.route.path) router.go(DEFAULT_VIEW, {}, { replace: true });
-    else showView(router.route);
 
-    auth.refresh();
-    pollStatus().then(pollDeviceNames);
+    // Views convert time windows with the server's UTC offset and gate operator UI on
+    // the auth state, so the first view mounts only once /status and /auth/status have
+    // answered (or after a short grace period if the server is slow or unreachable).
+    const ready = Promise.all([auth.refresh(), pollStatus()]);
+    const grace = new Promise((resolve) => setTimeout(resolve, 2500));
+    Promise.race([ready, grace]).then(() => {
+        router.onChange(showView);
+        if (!router.route.path) router.go(DEFAULT_VIEW, {}, { replace: true });
+        else showView(router.route);
+    });
+    ready.then(pollDeviceNames);
+    ready.then(() => auth.offerSetup());   // first-run appliance: welcome dialog
     pollHealth();
     nodes.load().catch(() => {});
     setInterval(() => { if (!document.hidden) pollStatus(); }, 15000);
@@ -285,9 +336,7 @@ function boot() {
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { pollStatus(); auth.refresh(); } });
     sse.start();
 
-    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-        navigator.serviceWorker.register('/service-worker.js').catch(() => { /* PWA is optional */ });
-    }
+    registerServiceWorker();
 
     window.addEventListener('unhandledrejection', (e) => {
         if (api.isAbort(e.reason)) e.preventDefault();

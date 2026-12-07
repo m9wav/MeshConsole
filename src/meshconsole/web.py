@@ -44,7 +44,7 @@ from functools import wraps
 from flask import Flask, render_template, jsonify, Response, request, session
 from flask.sessions import SecureCookieSessionInterface
 
-from meshconsole.database import decode_raw_packet, is_dm_packet as _db_is_dm_packet
+from meshconsole.database import decode_raw_packet, is_dm_packet as _db_is_dm_packet, _TEXT_PORTS as _DM_TEXT_PORTS
 from meshconsole.errors import MeshtasticToolError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.models import BackendType
 
@@ -63,6 +63,8 @@ CONTENT_SECURITY_POLICY = (
 DEFAULT_PASSWORDS = {'changeme', 'change-me', 'password'}
 ENV_SECRET_KEY = 'MESHCONSOLE_SECRET_KEY'
 SECRET_KEY_FILENAME = '.meshconsole_secret'
+AUTH_FILENAME = '.meshconsole_auth'      # operator password set in the browser (scrypt hash)
+PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH = 8, 128
 
 # Longest text accepted for transmission, in UTF-8 bytes.
 MAX_MESSAGE_BYTES = {'meshtastic': 228, 'meshcore': 200}
@@ -73,8 +75,28 @@ _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 # Routes that stay reachable when public_read is off.
 _ALWAYS_OPEN = frozenset({
     'index', 'static', 'pwa_manifest', 'pwa_icon', 'pwa_service_worker',
-    'login', 'logout', 'auth_status', 'api_health',
+    'login', 'logout', 'auth_status', 'auth_setup', 'api_health',
 })
+
+# Addresses first-run setup accepts: this machine, RFC 1918 / unique-local
+# networks and link-local.  Spelled out rather than ``ip.is_private``, which
+# also covers documentation and benchmarking ranges.
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16',
+    '::1/128', 'fc00::/7', 'fe80::/10',
+))
+
+
+def is_local_address(addr) -> bool:
+    """True for loopback, private-network and link-local client addresses."""
+    try:
+        ip = ipaddress.ip_address(str(addr or '').split('%', 1)[0].strip())
+    except ValueError:
+        return False
+    mapped = getattr(ip, 'ipv4_mapped', None)
+    if mapped is not None:
+        ip = mapped
+    return any(ip.version == net.version and ip in net for net in _LOCAL_NETWORKS)
 
 _FALLBACK_SERVICE_WORKER = """// MeshConsole: no cached shell in this build.
 self.addEventListener('install', () => self.skipWaiting());
@@ -131,6 +153,12 @@ class ResponseCache:
             self._store.move_to_end(key)
             while len(self._store) > self._max:
                 self._store.popitem(last=False)
+
+    def drop_prefix(self, prefix: str) -> None:
+        """Forget every entry whose key starts with ``prefix``."""
+        with self._lock:
+            for key in [k for k in self._store if str(k).startswith(prefix)]:
+                del self._store[key]
 
 
 # Kept under its old private name for anything that imported it.
@@ -252,6 +280,61 @@ def check_password(password: str, hashed: str) -> bool:
 def is_valid_password_hash(stored: str) -> bool:
     parts = (stored or '').strip().split('$')
     return len(parts) == 6 and parts[0] == 'scrypt'
+
+
+def _data_dir(orchestrator):
+    """Directory of the database file, where private state files live; or None."""
+    db_file = getattr(getattr(orchestrator, 'db_handler', None), 'db_file', None)
+    if isinstance(db_file, str) and db_file and db_file != ':memory:' and not db_file.startswith('file:'):
+        return os.path.dirname(os.path.abspath(db_file))
+    return None
+
+
+def stored_password_path(db_file):
+    """Where the browser-set operator password hash lives for a database file."""
+    if not isinstance(db_file, str) or not db_file or db_file == ':memory:' or db_file.startswith('file:'):
+        return None
+    return os.path.join(os.path.dirname(os.path.abspath(db_file)), AUTH_FILENAME)
+
+
+def read_stored_password_hash(path) -> str:
+    """The stored scrypt hash, or '' when there is none (or it is unusable)."""
+    if not path:
+        return ''
+    try:
+        with open(path, 'r', encoding='ascii') as f:
+            value = f.read().strip()
+    except FileNotFoundError:
+        return ''
+    except (OSError, UnicodeError) as e:
+        logger.warning(f"Cannot read the stored operator password {path}: {e}")
+        return ''
+    if not is_valid_password_hash(value):
+        logger.error(f"{path} does not hold a valid password hash; ignoring it.")
+        return ''
+    return value
+
+
+def write_stored_password_hash(path, hashed: str) -> None:
+    """Atomically write the hash to a 0600 file.  Raises OSError on failure."""
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='ascii') as f:
+            f.write(hashed + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _load_secret_key(config, orchestrator) -> str:
@@ -430,32 +513,76 @@ def create_app(orchestrator):
     )
 
     # ── Access model ──────────────────────────────────────────
+    #
+    # Where the operator password comes from, in order:
+    #   1. [Security] auth_password_hash / a real auth_password in the config
+    #   2. the hash stored by first-run setup in the browser (AUTH_FILENAME)
+    #   3. nothing: read-only, transmit disabled (unless explicitly opened up)
     password_plain = cfg('Security', 'auth_password')
-    password_hash = cfg('Security', 'auth_password_hash')
+    config_hash = cfg('Security', 'auth_password_hash')
     default_password = password_plain.lower() in DEFAULT_PASSWORDS
     if default_password:
         password_plain = ''
-    if password_hash and not is_valid_password_hash(password_hash):
+    if config_hash and not is_valid_password_hash(config_hash):
         logger.error("[Security] auth_password_hash is not a valid scrypt hash "
                      "(create one with 'meshconsole hash-password'); ignoring it.")
-        password_hash = ''
-    auth_configured = bool(password_plain or password_hash)
+        config_hash = ''
+    config_password = bool(password_plain or config_hash)
+    data_dir = _data_dir(orchestrator)
+    auth_file = os.path.join(data_dir, AUTH_FILENAME) if data_dir else None
+    first_run_setup = cfg_bool('Security', 'first_run_setup', False)
     allow_open_send = cfg_bool('Security', 'allow_unauthenticated_send', False)
-    # No password, and the operator explicitly accepted that: everyone is trusted.
-    open_access = (not auth_configured) and allow_open_send
-    transmit_enabled = auth_configured or open_access
     public_read = cfg_bool('Security', 'public_read', True)
 
-    if open_access:
+    class _Access:
+        """The live password state; first-run setup changes it without a restart."""
+        lock = threading.Lock()
+        plain = password_plain
+        hash = config_hash
+        stored = False          # True when the active password is the browser-set one
+
+        @property
+        def configured(self):
+            return bool(self.plain or self.hash)
+
+        @property
+        def open(self):
+            # No password, and the operator explicitly accepted that: everyone is trusted.
+            return (not self.configured) and allow_open_send
+
+        @property
+        def transmit_enabled(self):
+            return self.configured or self.open
+
+        def stamp(self):
+            """Changes whenever the password does, so older sessions stop working."""
+            material = (self.hash or self.plain or '').encode('utf-8')
+            key = app.secret_key if isinstance(app.secret_key, bytes) else str(app.secret_key).encode('utf-8')
+            return hmac.new(key, material, hashlib.sha256).hexdigest()[:24]
+
+    access = _Access()
+    if not config_password:
+        stored_hash = read_stored_password_hash(auth_file)
+        if stored_hash:
+            access.hash, access.stored = stored_hash, True
+
+    if access.open:
         logger.warning(
             "SECURITY: no password is set and allow_unauthenticated_send = true — "
             "ANYONE who can reach this web UI can transmit on your radios and read direct messages.")
-    elif not auth_configured:
+    elif not access.configured:
         logger.warning(
             "SECURITY: %s. Sending messages, traceroutes, channel changes, exports and "
-            "direct-message views are DISABLED until [Security] auth_password (or "
-            "auth_password_hash) is set to a real password.",
-            "auth_password is still the default" if default_password else "no auth_password is configured")
+            "direct-message views are DISABLED until %s.",
+            "auth_password is still the default" if default_password else "no auth_password is configured",
+            "an operator password is chosen in the browser (first-run setup is enabled)"
+            if first_run_setup and auth_file else
+            "[Security] auth_password (or auth_password_hash) is set to a real password")
+    if first_run_setup and not access.configured:
+        logger.warning(
+            "First-run setup is enabled: the first browser on the local network to open "
+            "MeshConsole chooses the operator password. Do not expose this server to the "
+            "internet in this state.")
 
     login_limiter = AttemptLimiter(max_attempts=5, window_seconds=300)
     transmit_bucket = TokenBucket(capacity=max(1, cfg_int('Security', 'transmit_per_minute', 10)),
@@ -464,10 +591,37 @@ def create_app(orchestrator):
     def client_ip() -> str:
         return request.remote_addr or 'unknown'
 
+    def client_is_local() -> bool:
+        """Is this request from the machine itself or its local network?
+
+        With no trusted proxy configured, a request that carries forwarding
+        headers came through a proxy we know nothing about; its real origin is
+        unknown, so it is not treated as local.
+        """
+        if not trusted_proxies and (request.headers.get('X-Forwarded-For')
+                                    or request.headers.get('Forwarded')
+                                    or request.headers.get('X-Real-IP')):
+            return False
+        return is_local_address(request.remote_addr)
+
+    def setup_available() -> bool:
+        return bool(first_run_setup and auth_file and not access.configured and client_is_local())
+
+    def start_session():
+        session.clear()
+        session.permanent = True
+        session['authenticated'] = True
+        session['auth_at'] = time.time()
+        session['pw'] = access.stamp()
+        session['sid'] = secrets.token_hex(8)
+
     def is_authenticated() -> bool:
-        if open_access:
+        if access.open:
             return True
-        if not auth_configured or not session.get('authenticated'):
+        if not access.configured or not session.get('authenticated'):
+            return False
+        if not hmac.compare_digest(str(session.get('pw', '')), access.stamp()):
+            session.clear()          # the password changed since this session began
             return False
         try:
             started = float(session.get('auth_at', 0))
@@ -479,11 +633,12 @@ def create_app(orchestrator):
         return True
 
     def _auth_refusal():
-        if not auth_configured:
+        if not access.configured:
+            how = ('Choose an operator password in the browser to enable it.' if setup_available() else
+                   'Set [Security] auth_password in config.ini and restart MeshConsole.')
             return jsonify({
                 'success': False,
-                'error': ('This feature is disabled because no password has been set. '
-                          'Set [Security] auth_password in config.ini and restart MeshConsole.'),
+                'error': f'This feature is disabled because no password has been set. {how}',
                 'transmit_enabled': False,
             }), 403
         return jsonify({'success': False, 'error': 'Authentication required', 'auth_required': True}), 401
@@ -525,6 +680,11 @@ def create_app(orchestrator):
             logger.error("cors_enabled = true but Flask-CORS is not installed")
 
     cache = ResponseCache(max_entries=96)
+
+    def messages_generation():
+        """Part of every chat cache key: changes when a message is stored, so a
+        cached answer can never hide a message that has just arrived."""
+        return getattr(db, 'messages_generation', 0)
 
     # ── Request helpers ───────────────────────────────────────
 
@@ -801,33 +961,28 @@ def create_app(orchestrator):
 
     @app.route('/auth/login', methods=['POST'])
     def login():
-        if not auth_configured:
+        if not access.configured:
+            can_setup = setup_available()
             return jsonify({
                 'success': False,
-                'error': ('No password has been set on this MeshConsole. '
-                          'Set [Security] auth_password in config.ini and restart.'),
+                'error': ('No password has been set on this MeshConsole. ' + (
+                    'Choose one in the browser to finish setting it up.' if can_setup else
+                    'Set [Security] auth_password in config.ini and restart.')),
+                'auth_configured': False,
+                'setup_available': can_setup,
             }), 403
 
         ip = client_ip()
-        wait = login_limiter.retry_after(ip)
-        if wait:
-            resp = jsonify({'success': False,
-                            'error': f'Too many failed attempts — try again in {wait}s',
-                            'retry_after': wait})
-            resp.status_code = 429
-            resp.headers['Retry-After'] = str(wait)
-            return resp
+        limited = _too_many_attempts(ip)
+        if limited:
+            return limited
 
         password = json_body().get('password')
         if not isinstance(password, str) or not password or len(password) > 1024:
             login_limiter.record(ip)
             return jsonify({'success': False, 'error': 'Invalid password'}), 401
 
-        ok = False
-        if password_hash:
-            ok = verify_password_hash(password, password_hash)
-        if not ok and password_plain:
-            ok = hmac.compare_digest(password.encode('utf-8'), password_plain.encode('utf-8'))
+        ok = password_matches(password)
 
         if not ok:
             login_limiter.record(ip)
@@ -835,12 +990,118 @@ def create_app(orchestrator):
             return jsonify({'success': False, 'error': 'Invalid password'}), 401
 
         login_limiter.reset(ip)
-        session.clear()
-        session.permanent = True
-        session['authenticated'] = True
-        session['auth_at'] = time.time()
+        start_session()
         logger.info(f"Login from {ip}")
         return jsonify({'success': True, 'message': 'Authentication successful'})
+
+    def password_matches(password: str) -> bool:
+        ok = False
+        if access.hash:
+            ok = verify_password_hash(password, access.hash)
+        if not ok and access.plain:
+            ok = hmac.compare_digest(password.encode('utf-8'), access.plain.encode('utf-8'))
+        return ok
+
+    def _too_many_attempts(ip):
+        wait = login_limiter.retry_after(ip)
+        if not wait:
+            return None
+        resp = jsonify({'success': False,
+                        'error': f'Too many failed attempts — try again in {wait}s',
+                        'retry_after': wait})
+        resp.status_code = 429
+        resp.headers['Retry-After'] = str(wait)
+        return resp
+
+    def _new_password(data, key):
+        """A new operator password from the request body, or (None, error)."""
+        value = data.get(key)
+        if not isinstance(value, str):
+            return None, 'Choose a password'
+        if len(value) < PASSWORD_MIN_LENGTH:
+            return None, f'Use at least {PASSWORD_MIN_LENGTH} characters'
+        if len(value) > PASSWORD_MAX_LENGTH:
+            return None, f'Use at most {PASSWORD_MAX_LENGTH} characters'
+        if value.strip().lower() in DEFAULT_PASSWORDS:
+            return None, 'Choose a less obvious password'
+        return value, None
+
+    @app.route('/auth/setup', methods=['POST'])
+    def auth_setup():
+        """First-run setup: choose the operator password from the browser.
+
+        Only when ``[Security] first_run_setup`` is on, no password exists yet
+        and the caller is on the local network.
+        """
+        # No password is being guessed here, so a refused request is never a
+        # strike against the caller's address: spamming this route must not be
+        # a way to lock the operator out of /auth/login.
+        ip = client_ip()
+        data = json_body()
+        with access.lock:
+            if access.configured:
+                return jsonify({'success': False,
+                                'error': 'An operator password is already set'}), 409
+            if not (first_run_setup and auth_file):
+                return jsonify({'success': False,
+                                'error': 'First-run setup is not enabled on this server'}), 403
+            if not client_is_local():
+                logger.warning(f"Refused first-run setup from non-local address {ip}")
+                return jsonify({'success': False,
+                                'error': 'First-run setup is only available from the local network'}), 403
+            password, problem = _new_password(data, 'password')
+            if problem:
+                return jsonify({'success': False, 'error': problem}), 400
+            hashed = hash_password(password)
+            try:
+                write_stored_password_hash(auth_file, hashed)
+            except OSError as e:
+                return server_error('Saving the operator password', e)
+            access.hash, access.stored = hashed, True
+        start_session()
+        logger.warning(f"Operator password set through first-run setup from {ip}")
+        return jsonify({'success': True, 'authenticated': True,
+                        'message': 'Operator password set'})
+
+    @app.route('/auth/change-password', methods=['POST'])
+    def auth_change_password():
+        """Replace the browser-set operator password (not one from config.ini)."""
+        if access.open or not is_authenticated():
+            return _auth_refusal() if not access.open else (jsonify({
+                'success': False, 'error': 'No operator password is in use'}), 403)
+        if not (access.stored and auth_file):
+            return jsonify({
+                'success': False,
+                'error': 'The operator password is set in config.ini; change it there.'}), 403
+        # Wrong guesses of the current password count against this signed-in
+        # session, not its address: they never block anyone's /auth/login.
+        ip = client_ip()
+        guess_key = f"session:{session.get('sid') or ip}"
+        limited = _too_many_attempts(guess_key)
+        if limited:
+            return limited
+        data = json_body()
+        current = data.get('current')
+        if not isinstance(current, str) or not current or len(current) > 1024 \
+                or not password_matches(current):
+            login_limiter.record(guess_key)
+            return jsonify({'success': False, 'error': 'The current password is not right',
+                            'field': 'current'}), 401
+        password, problem = _new_password(data, 'new')
+        if problem:
+            return jsonify({'success': False, 'error': problem, 'field': 'new'}), 400
+        hashed = hash_password(password)
+        with access.lock:
+            try:
+                write_stored_password_hash(auth_file, hashed)
+            except OSError as e:
+                return server_error('Saving the operator password', e)
+            access.hash, access.stored = hashed, True
+        login_limiter.reset(guess_key)
+        start_session()      # new stamp: this browser stays in, every other session is out
+        logger.warning(f"Operator password changed from {ip}")
+        return jsonify({'success': True, 'authenticated': True,
+                        'message': 'Operator password changed; other sessions were signed out'})
 
     @app.route('/auth/logout', methods=['POST'])
     def logout():
@@ -851,11 +1112,15 @@ def create_app(orchestrator):
     def auth_status():
         return jsonify({
             # False only when the operator runs with no password on purpose.
-            'auth_required': not open_access,
+            'auth_required': not access.open,
             'authenticated': is_authenticated(),
-            'auth_configured': auth_configured,
-            'transmit_enabled': transmit_enabled,
+            'auth_configured': access.configured,
+            'transmit_enabled': access.transmit_enabled,
             'public_read': public_read,
+            # First-run setup: no password anywhere yet, and this client is local.
+            'setup_available': setup_available(),
+            # The active password is the browser-set one, so it can be changed here.
+            'password_changeable': bool(access.stored and auth_file),
         })
 
     # ── Health ────────────────────────────────────────────────
@@ -1095,6 +1360,34 @@ def create_app(orchestrator):
 
     # ── Nodes ─────────────────────────────────────────────────
 
+    def _recently_heard(backend=None, hours=25) -> dict:
+        """``{node_id: newest packet timestamp}`` for senders heard lately.
+
+        Bounded to a recent window so it reads only that slice of the
+        timestamp index, however large the packet log is; the window covers
+        the 24 hours within which the UI calls a node online or quiet.
+        """
+        sql = 'SELECT from_id, MAX(timestamp) FROM packets WHERE timestamp >= ?'
+        params = [(datetime.now() - timedelta(hours=hours)).isoformat()]
+        if backend:
+            sql += ' AND backend = ?'
+            params.append(backend)
+        sql += ' GROUP BY from_id'
+        try:
+            reader = getattr(db, '_reader', None)
+            if reader:
+                with reader() as cur:
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
+            else:
+                with db.lock:
+                    db.cursor.execute(sql, params)
+                    rows = db.cursor.fetchall()
+        except Exception as e:
+            logger.debug(f"Last-heard lookup failed: {e}")
+            return {}
+        return {r[0]: r[1] for r in rows if r[0] and r[1]}
+
     @app.route('/nodes')
     def get_nodes():
         backend_filter = backend_arg()
@@ -1166,6 +1459,14 @@ def create_app(orchestrator):
                             existing['longName'] = unified.display_name
                 except Exception as e:
                     logger.debug(f"Error fetching nodes from {b.backend_type.value}: {e}")
+
+            # "Last heard" means any packet, not only the last announcement: a
+            # node that reports telemetry every few minutes but announces itself
+            # every few hours is online, not quiet.
+            for node_id, heard in _recently_heard(backend_filter).items():
+                node = nodes_by_id.get(node_id)
+                if node is not None and heard > (node.get('lastSeen') or ''):
+                    node['lastSeen'] = heard
 
             local_ids = set(_local_ids())
             valid_nodes = []
@@ -1273,9 +1574,13 @@ def create_app(orchestrator):
             if summary.get('last_seen') is None and live is None:
                 return jsonify({'success': False, 'error': 'Unknown node'}), 404
 
+            # resolve_node_name falls back to the bare id (or the key prefix for
+            # MeshCore) when it knows nothing: that is not a name.
+            placeholders = {node_id, node_id[3:] if node_id.startswith('mc:') else node_id}
             resolved = orchestrator.resolve_node_name(node_id)
-            name = resolved if resolved and resolved != node_id else (
-                info.get('name') or (live.display_name if live else '') or node_id)
+            name = next((c for c in (resolved, info.get('name'),
+                                     live.display_name if live else '')
+                         if c and c not in placeholders), node_id)
             short_name = (orchestrator.node_short_name_map.get(node_id, '')
                           or info.get('short_name') or (live.short_name if live else '') or '')
 
@@ -1383,11 +1688,45 @@ def create_app(orchestrator):
                     backend_name = b.backend_type.value
                     break
         message = body_message(data, backend_name)
+        hint_name = body_str(data, 'channel_name', required=False, max_len=64)
         try:
-            orchestrator.send_channel_message(channel_idx, message, device_id=device_id)
+            backend = orchestrator.send_channel_message(channel_idx, message, device_id=device_id)
         except Exception as e:
             return transmit_error('Sending the channel message', e)
-        cache.set('channels-list', None)   # show the new activity promptly
+
+        # Record it in the channel's history once it is away, like a DM, so the
+        # thread shows what was sent (radios do not echo their own messages).
+        try:
+            if backend is None and device_id:
+                backend = next((b for b in orchestrator.backends if b.device_id == device_id), None)
+            sent_backend = backend_name
+            channel_name = None
+            if backend is not None:
+                btype = getattr(backend, 'backend_type', None)
+                sent_backend = getattr(btype, 'value', None) or backend_name
+                try:
+                    for ch in backend.get_channels():
+                        if ch.get('index') == channel_idx and ch.get('name'):
+                            channel_name = str(ch['name'])
+                            break
+                except Exception:
+                    channel_name = None
+            channel_name = channel_name or hint_name
+            if channel_name:
+                db.log_message(
+                    timestamp=datetime.now().isoformat(),
+                    from_id=(getattr(backend, 'local_node_id', None)
+                             or getattr(orchestrator, 'local_node_id', None) or 'self'),
+                    to_id=f'channel:{channel_name}',
+                    port_name='TEXT_MESSAGE' if sent_backend == 'meshcore' else 'TEXT_MESSAGE_APP',
+                    message=message,
+                    backend=sent_backend,
+                    device_id=device_id or getattr(backend, 'device_id', '') or '',
+                )
+                cache.drop_prefix('ch-msgs:')
+        except Exception as e:
+            logger.error(f"Sent channel message could not be recorded: {e}")
+        cache.drop_prefix('channels-list')   # show the new activity promptly
         return jsonify({'success': True, 'message': 'Channel message sent'})
 
     @app.route('/set-channel', methods=['POST'])
@@ -1401,7 +1740,7 @@ def create_app(orchestrator):
             orchestrator.set_channel(channel_idx, channel_name, device_id=device_id)
         except Exception as e:
             return transmit_error('Changing the channel', e)
-        cache.set('channels-list', None)
+        cache.drop_prefix('channels-list')
         return jsonify({'success': True})
 
     @app.route('/meshcore/flood-advert', methods=['POST'])
@@ -1460,7 +1799,8 @@ def create_app(orchestrator):
     @app.route('/channels')
     def get_channels():
         """Channels known to the radios, with their latest activity."""
-        cached = cache.get('channels-list', ttl=10)
+        channels_key = f'channels-list:{messages_generation()}'
+        cached = cache.get(channels_key, ttl=10)
         if cached:
             return json_response(cached)
         try:
@@ -1529,7 +1869,7 @@ def create_app(orchestrator):
                 c['last_sender_name'] = name_map.get(sid, sid)
 
             body = dumps({'channels': channel_list})
-            cache.set('channels-list', body)
+            cache.set(channels_key, body)
             return json_response(body)
         except Exception as e:
             return server_error('Reading channels', e, channels=[])
@@ -1543,7 +1883,8 @@ def create_app(orchestrator):
         search = str_arg('search', 128) or None
         backend = backend_arg()
 
-        cache_key = f"ch-msgs:{channel_name}:{limit}:{hours}:{search or ''}:{backend or ''}"
+        cache_key = (f"ch-msgs:{messages_generation()}:{channel_name}:{limit}:{hours}:"
+                     f"{search or ''}:{backend or ''}")
         cached = cache.get(cache_key, ttl=15)
         if cached:
             return json_response(cached)
@@ -1557,7 +1898,7 @@ def create_app(orchestrator):
             local_ids = set(_local_ids())
             for m in messages:
                 m['from_name'] = name_map.get(m['from_id'], m['from_id'])
-                m['is_self'] = m['from_id'] in local_ids
+                m['is_self'] = m['from_id'] in local_ids or m['from_id'] == 'self'
             body = dumps({'channel_name': channel_name, 'messages': messages})
             cache.set(cache_key, body)
             return json_response(body)
@@ -2080,7 +2421,8 @@ def create_app(orchestrator):
 
             packets = []
             for ts, from_id, to_id, port_name, backend, raw, rowid in rows:
-                if not authed and _db_is_dm_packet({'port_name': port_name, 'to_id': to_id}):
+                addressing = {'port_name': port_name, 'to_id': to_id}
+                if not authed and is_dm(addressing):
                     continue
                 hops = []
                 from_coord = None
@@ -2105,6 +2447,18 @@ def create_app(orchestrator):
                     if sender:
                         from_coord = (sender['lat'], sender['lon'])
 
+                # Message text only for the ports the DM rule knows about, so a
+                # signed-out client gets it for nothing but a message that rule
+                # positively classes as public (broadcast or channel).
+                text = None
+                if port_name in _DM_TEXT_PORTS and (authed or not is_dm(addressing)):
+                    rp = decode_raw_packet(raw)
+                    if isinstance(rp, dict):
+                        decoded = rp.get('decoded') if isinstance(rp.get('decoded'), dict) else {}
+                        candidate = rp.get('text') or decoded.get('text')
+                        if isinstance(candidate, str) and candidate:
+                            text = candidate[:240]
+
                 packets.append({
                     'id': rowid,
                     'ts': ts,
@@ -2116,6 +2470,8 @@ def create_app(orchestrator):
                     'from_lat': from_coord[0] if from_coord else None,
                     'from_lon': from_coord[1] if from_coord else None,
                 })
+                if text:
+                    packets[-1]['text'] = text
 
             body = dumps({
                 'start': start_s,

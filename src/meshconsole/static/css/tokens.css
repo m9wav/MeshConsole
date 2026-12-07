@@ -111,6 +111,7 @@
 
     --grid-line: rgba(255, 255, 255, 0.045);
     --map-filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.88) saturate(0.55);
+    --map-bg: #1c1c1a;         /* land colour of the filtered tiles: hides seams between them */
 }
 
 /* ── Light ─────────────────────────────────────────────────────────────── */
@@ -161,6 +162,7 @@
 
     --grid-line: rgba(16, 24, 40, 0.06);
     --map-filter: none;
+    --map-bg: #e9e6e3;
 }
 
 @media (prefers-reduced-motion: reduce) {

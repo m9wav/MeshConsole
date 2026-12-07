@@ -35,6 +35,7 @@ const drafts = new Map();                 // convKey -> unsent composer text
 const outbox = new Map();                 // convKey -> [{ id, text, state, error, deviceId, at }]
 let outboxSeq = 0;
 let lastListLoad = 0;
+let bgTimer = 0;                         // pending badge refresh while the view is hidden
 let lastThreadLoad = 0;
 let hidden = false;
 let mobileMq;
@@ -119,7 +120,7 @@ function sendDevices() {
         const ch = findChannel(active.name, active.backend);
         return ch ? (ch.devices || []).map((d) => (typeof d === 'object' ? { id: d.id, name: d.name || d.id } : { id: d, name: d })) : [];
     }
-    if (active.kind === 'dm') return connectedDevices(dmBackend(active.id)).map((d) => ({ id: d.device_id, name: d.name || d.device_id }));
+    if (active.kind === 'dm') return connectedDevices(dmBackend(active.id)).map((d) => ({ id: d.device_id, name: ctx.packets.deviceLabel(d) }));
     return [];
 }
 
@@ -133,13 +134,20 @@ function byteLimit() {
 
 let transmitOff = '';                     // non-empty: why sending is disabled
 
-async function checkTransmit() {
-    try {
-        const s = await ctx.api.get('/auth/status', { stream: 'chat-auth' });
-        const off = s && s.transmit_enabled === false
-            ? 'Sending is switched off on this server until an operator password is configured.' : '';
-        if (off !== transmitOff && !(off && transmitOff)) { transmitOff = off; if (root) renderComposer(); }
-    } catch (e) { /* older servers do not report it; a refused send will */ }
+/** What a signed-out visitor has to do before reading/sending `what`. */
+function lockedHint(what) {
+    const mode = ctx.access();
+    if (mode === 'setup') return `Choose an operator password to read and send ${what}.`;
+    if (mode === 'off') return `They stay hidden until an operator password is set on this server.`;
+    return `Sign in as the operator to read and send ${what}.`;
+}
+
+function checkTransmit() {
+    const a = ctx.store.get('auth') || {};
+    const off = !(a.known && a.transmit_enabled === false) ? ''
+        : a.setup_available ? 'Choose an operator password to start sending from this station.'
+        : 'Sending is switched off on this server until an operator password is set ([Security] auth_password in config.ini).';
+    if (off !== transmitOff) { transmitOff = off; if (root) renderComposer(); }
 }
 
 /* ── unread bookkeeping ────────────────────────────────────────────────── */
@@ -282,8 +290,8 @@ function renderList() {
     let dmHtml;
     if (convsState === 'locked') {
         dmHtml = html`<div class="cm-locked">${ctx.icon('lock')}
-            <p>Direct messages are private. Sign in as the operator to read and send them.</p>
-            <button class="btn btn-sm" type="button" data-sign-in>${ctx.icon('log-in')} Sign in</button></div>`;
+            <p>Direct messages are private. ${lockedHint('them')}</p>
+            ${ctx.accessButton('btn btn-sm')}</div>`;
     } else if ((convsState === 'loading' || convsState === 'idle') && !convs.length) {
         dmHtml = listSkeleton(2);
     } else if (convsState === 'error' && !convs.length) {
@@ -599,8 +607,8 @@ function renderLockedThread() {
     if (!thread) return;
     thread.locked = true;
     threadState(ctx.html`<div class="state">${ctx.icon('lock')}<h3>Direct messages are private</h3>
-        <p>Sign in as the operator to read and send direct messages.</p>
-        <button class="btn btn-primary" type="button" data-sign-in>${ctx.icon('log-in')} Sign in</button></div>`);
+        <p>${lockedHint('direct messages')}</p>
+        ${ctx.accessButton('btn btn-primary')}</div>`);
     renderComposer();
 }
 
@@ -790,7 +798,8 @@ function renderComposer() {
     els.composer.hidden = false;
 
     if (transmitOff) {
-        ctx.setHTML(els.composer, html`<div class="cm-compose-note">${ctx.icon('lock')}<span>${transmitOff}</span></div>`);
+        ctx.setHTML(els.composer, html`<div class="cm-compose-note">${ctx.icon('lock')}<span>${transmitOff}</span>
+            ${ctx.access() === 'setup' ? ctx.accessButton('btn btn-sm') : ''}</div>`);
         return;
     }
     if (!canOperate()) {
@@ -1173,6 +1182,15 @@ export default {
         }, 700);
     },
 
+    /** A text packet arrived while another view is showing: keep the nav badge current. */
+    onBackgroundPacket(evt) {
+        if (!root || !hidden || bgTimer || !evt || !/TEXT/i.test(String(evt.port_name || ''))) return;
+        bgTimer = setTimeout(() => {
+            bgTimer = 0;
+            if (root && hidden) loadList({ quiet: true });
+        }, Math.max(800, 5000 - (Date.now() - lastListLoad)));
+    },
+
     onHide() {
         hidden = true;
         if (els.input && activeKey) {
@@ -1184,6 +1202,8 @@ export default {
         if (thread && thread.pickerOff) thread.pickerOff();
         cleanups.forEach((c) => { try { c(); } catch (e) { /* already gone */ } });
         cleanups = [];
+        clearTimeout(bgTimer);
+        bgTimer = 0;
         ['chat-channels', 'chat-convs', 'chat-thread', 'chat-auth'].forEach((s) => ctx.api.cancel(s));
         root = null;
         els = {};

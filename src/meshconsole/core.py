@@ -973,10 +973,15 @@ class MeshtasticTool:
         backend.send_message(destination_id, message)
         return backend
 
-    def send_channel_message(self, channel_idx: int, message: str, device_id: str | None = None) -> None:
-        """Send a channel message.  Raises if it could not be sent."""
+    def send_channel_message(self, channel_idx: int, message: str, device_id: str | None = None):
+        """Send a channel message.  Raises if it could not be sent.
+
+        Returns the backend that transmitted it (so the caller can record the
+        message against the right radio and channel).
+        """
         backend = self._pick_backend(device_id=device_id, capability='send_channel_message')
         backend.send_channel_message(channel_idx, message)
+        return backend
 
     def get_channels(self, device_id: str | None = None) -> list[dict]:
         """Get channels from a specific device (or the first connected one)."""

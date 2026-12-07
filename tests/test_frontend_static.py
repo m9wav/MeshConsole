@@ -1,0 +1,229 @@
+"""
+Static guards for the no-build frontend.
+
+The web UI ships as plain files (native ES modules, no bundler), so nothing
+checks at build time that a referenced file exists or that the strict
+Content-Security-Policy can hold.  These tests do, without a browser:
+
+* ``templates/index.html`` carries no inline event handlers and no inline
+  script bodies (``script-src 'self'`` would block them anyway, silently);
+* HTML only ever reaches the DOM through ``static/js/lib/dom.js``;
+* every file ``index.html`` references, every relative ES-module import, every
+  ``/static/...`` path in a script and every ``url()`` / ``@import`` in a
+  stylesheet resolves to a file that is really there;
+* ``static/sw.js`` still has the version placeholder the server stamps.
+"""
+
+import os
+import re
+from html.parser import HTMLParser
+
+import pytest
+
+PKG = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'src', 'meshconsole'))
+STATIC = os.path.join(PKG, 'static')
+JS = os.path.join(STATIC, 'js')
+CSS = os.path.join(STATIC, 'css')
+INDEX = os.path.join(PKG, 'templates', 'index.html')
+DOM_JS = os.path.join(JS, 'lib', 'dom.js')
+
+
+def _read(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        return f.read()
+
+
+def _files(root, ext):
+    found = []
+    for folder, _dirs, names in os.walk(root):
+        found.extend(os.path.join(folder, n) for n in names if n.endswith(ext))
+    return sorted(found)
+
+
+def _rel(path):
+    return os.path.relpath(path, PKG)
+
+
+def _strip_js_comments(source):
+    """Drop block comments and whole-line ``//`` comments (enough to keep
+    documentation examples from being read as code)."""
+    source = re.sub(r'/\*.*?\*/', '', source, flags=re.S)
+    return re.sub(r'^\s*//.*$', '', source, flags=re.M)
+
+
+# The app icons are drawn by a route in web.py rather than shipped as files.
+_GENERATED = re.compile(r'/static/icon-(?:192|512)\.png')
+
+
+def _static_file_exists(url):
+    """Does a ``/static/...`` URL resolve to a shipped file (or a generated icon)?"""
+    path = url.split('?', 1)[0].split('#', 1)[0]
+    if _GENERATED.fullmatch(path):
+        return "'/static/icon-<int:size>.png'" in _read(os.path.join(PKG, 'web.py'))
+    return os.path.isfile(os.path.join(STATIC, *path[len('/static/'):].split('/')))
+
+
+JS_FILES = _files(JS, '.js')
+CSS_FILES = _files(CSS, '.css')
+
+
+# ── index.html ────────────────────────────────────────────────────
+
+class _Page(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.handlers = []          # (tag, attribute) for every on*= attribute
+        self.scripts = []           # [attrs dict, body text] per <script>
+        self.refs = []              # (tag, attribute, value) for href / src
+        self.js_urls = []
+        self._in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if re.fullmatch(r'on[a-z]+', name or ''):
+                self.handlers.append((tag, name))
+            if name in ('href', 'src') and value:
+                self.refs.append((tag, name, value))
+                if value.strip().lower().startswith('javascript:'):
+                    self.js_urls.append((tag, value))
+        if tag == 'script':
+            self.scripts.append([dict(attrs), ''])
+            self._in_script = True
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self._in_script = False
+
+    def handle_data(self, data):
+        if self._in_script and self.scripts:
+            self.scripts[-1][1] += data
+
+
+@pytest.fixture(scope='module')
+def page():
+    parser = _Page()
+    parser.feed(_read(INDEX))
+    return parser
+
+
+class TestIndexTemplate:
+    def test_no_inline_event_handlers(self, page):
+        assert page.handlers == [], f"inline event handlers in index.html: {page.handlers}"
+        # belt and braces: the raw text has no on<event>= attribute either
+        assert re.findall(r'\son[a-z]+\s*=', _read(INDEX)) == []
+
+    def test_no_inline_script_bodies(self, page):
+        assert page.scripts, "index.html loads no scripts at all"
+        for attrs, body in page.scripts:
+            assert attrs.get('src'), f"<script> without src: {body[:60]!r}"
+            assert body.strip() == '', f"inline script body next to {attrs.get('src')}: {body[:60]!r}"
+
+    def test_no_javascript_urls(self, page):
+        assert page.js_urls == []
+
+    def test_every_referenced_file_exists(self, page):
+        static_refs = [value for _tag, _name, value in page.refs if value.startswith('/static/')]
+        assert len(static_refs) >= 10, "expected the stylesheet and script references"
+        missing = [value for value in static_refs if not _static_file_exists(value)]
+        assert missing == [], f"index.html references files that do not exist: {missing}"
+
+    def test_references_are_local(self, page):
+        """The CSP allows only same-origin scripts and styles."""
+        for tag, _name, value in page.refs:
+            if tag in ('script', 'link'):
+                assert value.startswith('/'), f"<{tag}> loads from another origin: {value}"
+
+    def test_scripts_and_styles_carry_the_version(self, page):
+        """A release must not be served a previous release's cached assets."""
+        for tag, _name, value in page.refs:
+            if value.startswith('/static/') and value.split('?')[0].endswith(('.js', '.css')):
+                assert '?v={{ version }}' in value, f"{value} is not cache-busted with the version"
+
+
+# ── JavaScript modules ────────────────────────────────────────────
+
+_IMPORT_FORMS = (
+    re.compile(r'''\bimport\s+(?:[\w*${}\s,]+?\s+from\s+)?(['"])([^'"\n]+)\1'''),     # import x from '…' / import '…'
+    re.compile(r'''\bexport\s+(?:\*|\{[^}]*\})\s+from\s+(['"])([^'"\n]+)\1'''),        # export … from '…'
+    re.compile(r'''\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)'''),                         # import('…')
+)
+
+
+def _imports(path):
+    source = _strip_js_comments(_read(path))
+    return sorted({m.group(2) for form in _IMPORT_FORMS for m in form.finditer(source)})
+
+
+class TestModules:
+    def test_there_are_modules_to_check(self):
+        names = {_rel(p) for p in JS_FILES}
+        assert os.path.join('static', 'js', 'app.js') in names
+        assert os.path.join('static', 'js', 'lib', 'dom.js') in names, \
+            "static/js/lib is missing (is it caught by an ignore rule?)"
+        assert sum(len(_imports(p)) for p in JS_FILES) > 40
+
+    @pytest.mark.parametrize('path', JS_FILES, ids=_rel)
+    def test_relative_imports_resolve(self, path):
+        for spec in _imports(path):
+            assert spec.startswith(('./', '../')), \
+                f"{_rel(path)} imports {spec!r}: without a bundler only relative paths can resolve"
+            target = os.path.normpath(os.path.join(os.path.dirname(path), spec.split('?', 1)[0]))
+            assert os.path.isfile(target), f"{_rel(path)} imports {spec!r}, which does not exist"
+            assert target.startswith(STATIC + os.sep), f"{_rel(path)} imports from outside static/: {spec!r}"
+
+    @pytest.mark.parametrize('path', JS_FILES, ids=_rel)
+    def test_static_paths_in_scripts_exist(self, path):
+        for value in re.findall(r'''['"`](/static/[^'"`?#\s$]+)''', _read(path)):
+            assert _static_file_exists(value), f"{_rel(path)} refers to {value}, which does not exist"
+
+    @pytest.mark.parametrize('path', [p for p in JS_FILES if p != DOM_JS], ids=_rel)
+    def test_html_reaches_the_dom_only_through_dom_js(self, path):
+        source = _strip_js_comments(_read(path))
+        for sink in (r'\.innerHTML\s*\+?=(?!=)', r'\.outerHTML\s*\+?=(?!=)',
+                     r'\binsertAdjacentHTML\s*\(', r'\bdocument\.write(?:ln)?\s*\('):
+            hit = re.search(sink, source)
+            assert hit is None, (f"{_rel(path)} writes HTML directly ({hit.group(0)!r}); "
+                                 f"use html`` + setHTML from lib/dom.js so everything is escaped")
+
+    def test_dom_js_is_where_inner_html_lives(self):
+        assert re.search(r'\.innerHTML\s*=', _read(DOM_JS))
+
+    @pytest.mark.parametrize('path', JS_FILES, ids=_rel)
+    def test_no_dynamic_code(self, path):
+        """``script-src 'self'`` has no 'unsafe-eval'."""
+        source = _strip_js_comments(_read(path))
+        assert re.search(r'\beval\s*\(|\bnew\s+Function\s*\(', source) is None
+
+
+# ── Stylesheets ───────────────────────────────────────────────────
+
+class TestStylesheets:
+    @pytest.mark.parametrize('path', CSS_FILES, ids=_rel)
+    def test_urls_and_imports_resolve(self, path):
+        source = re.sub(r'/\*.*?\*/', '', _read(path), flags=re.S)
+        targets = re.findall(r'''url\(\s*['"]?([^'")\s]+)['"]?\s*\)''', source)
+        targets += re.findall(r'''@import\s+['"]([^'"]+)['"]''', source)
+        for target in targets:
+            if target.startswith(('data:', '#')):
+                continue
+            assert not re.match(r'(?:[a-z]+:)?//', target), f"{_rel(path)} loads {target} from another origin"
+            clean = target.split('?', 1)[0].split('#', 1)[0]
+            resolved = (os.path.join(STATIC, *clean[len('/static/'):].split('/')) if clean.startswith('/static/')
+                        else os.path.normpath(os.path.join(os.path.dirname(path), clean)))
+            assert os.path.isfile(resolved), f"{_rel(path)} refers to {target}, which does not exist"
+
+
+# ── Service worker ────────────────────────────────────────────────
+
+class TestServiceWorker:
+    def test_version_placeholder_is_present(self):
+        source = _read(os.path.join(STATIC, 'sw.js'))
+        assert '__VERSION__' in source, "static/sw.js lost the placeholder the server replaces with the version"
+
+    def test_caches_only_the_shell(self):
+        """The worker must never answer API, JSON or stream requests itself."""
+        source = _strip_js_comments(_read(os.path.join(STATIC, 'sw.js')))
+        assert 'self.location.origin' in source           # cross-origin (map tiles) is left alone
+        assert "'/static/'" in source
+        for live in ('/packets', '/stream', '/api/', '/nodes', '/auth/'):
+            assert live not in source, f"sw.js mentions the live route {live}"

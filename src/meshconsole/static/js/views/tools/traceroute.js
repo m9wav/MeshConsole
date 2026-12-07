@@ -118,7 +118,7 @@ export function createTraceroute(ctx) {
         const devs = devices();
         els.sourceField.hidden = devs.length < 2;
         const cur = els.source.value;
-        setHTML(els.source, html`<option value="">Automatic</option>${devs.map((d) => html`<option value="${d.device_id}" ${d.connected ? '' : 'disabled'}>${d.name || d.device_id}${d.connected ? '' : ' (offline)'} · ${d.type === 'meshcore' ? 'MeshCore' : 'Meshtastic'}</option>`)}`);
+        setHTML(els.source, html`<option value="">Automatic</option>${devs.map((d) => html`<option value="${d.device_id}" ${d.connected ? '' : 'disabled'}>${ctx.packets.deviceLabel(d)}${d.connected ? '' : ' (offline)'} · ${d.type === 'meshcore' ? 'MeshCore' : 'Meshtastic'}</option>`)}`);
         if (devs.some((d) => d.device_id === cur && d.connected)) els.source.value = cur;
     }
 

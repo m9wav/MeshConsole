@@ -54,7 +54,7 @@ function loadPrefs() {
 }
 
 /** App-wide store. Keys:
- *   auth    {required, authenticated, known}
+ *   auth    {required, authenticated, known, configured, transmit_enabled, public_read}
  *   status  /status payload (+ fetchedAt)
  *   devices [{device_id,type,connected,name,local_node_id}]
  *   stream  'connecting' | 'live' | 'reconnecting' | 'polling' | 'paused' | 'offline'
@@ -63,7 +63,7 @@ function loadPrefs() {
  *   nodesVersion  bumps when the node directory reloads
  */
 export const store = createStore({
-    auth: { required: false, authenticated: false, known: false },
+    auth: { required: true, authenticated: false, known: false, configured: true, transmit_enabled: true, public_read: true, setup_available: false, password_changeable: false },
     status: null,
     devices: [],
     stream: 'connecting',

@@ -107,7 +107,7 @@
 
 /* leaflet.css loads after components.css and resets this to #ddd */
 .cin-map.leaflet-container {
-    background: var(--surface-inset);
+    background: var(--map-bg, var(--surface-inset));
 }
 
 .cin-layer {
