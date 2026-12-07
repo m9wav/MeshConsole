@@ -67,6 +67,8 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.hatch.build.targets.sdist]
+# 2.4 is understood by every current index, installer and upload tool.
+core-metadata-version = "2.4"
 include = [
     "/src/meshconsole",
     "/tests",
@@ -77,6 +79,7 @@ include = [
 ]
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["src/meshconsole"]
 
 [tool.hatch.build]
