@@ -835,6 +835,7 @@ def create_app(orchestrator):
     _gzip_types = {'application/json', 'text/html', 'application/javascript', 'text/javascript',
                    'text/css', 'text/plain', 'application/manifest+json', 'image/svg+xml'}
     _gzip_memo: 'OrderedDict[str, tuple]' = OrderedDict()
+    _static_gzip: 'dict[str, tuple]' = {}       # path -> (file version, gzip bytes)
     _gzip_lock = threading.Lock()
 
     @app.after_request
@@ -857,6 +858,39 @@ def create_app(orchestrator):
                 resp.headers['Cache-Control'] = 'no-cache'
         elif resp.mimetype == 'application/json' and 'Cache-Control' not in resp.headers:
             resp.headers['Cache-Control'] = 'no-store'
+
+        # Compression for our own scripts and styles.  They are sent as files
+        # (not buffered), so they get their own path: the compressed bytes are
+        # remembered per file version and the file is only read when it changed.
+        if (request.endpoint == 'static' and resp.status_code == 200
+                and resp.mimetype in _gzip_types
+                and 'Content-Encoding' not in resp.headers
+                and 'gzip' in request.headers.get('Accept-Encoding', '').lower()):
+            version = resp.headers.get('ETag') or resp.headers.get('Last-Modified') or ''
+            key = request.path
+            with _gzip_lock:
+                memo = _static_gzip.get(key)
+            if memo and version and memo[0] == version:
+                compressed = memo[1]
+                closer = getattr(resp.response, 'close', None)
+                if closer:
+                    closer()                      # release the unread file
+            else:
+                resp.direct_passthrough = False
+                data = resp.get_data()
+                if len(data) < 1024:
+                    return resp
+                compressed = gzip.compress(data, compresslevel=6)
+                if version:
+                    with _gzip_lock:
+                        _static_gzip[key] = (version, compressed)
+                        while len(_static_gzip) > 256:
+                            _static_gzip.pop(next(iter(_static_gzip)))
+            resp.direct_passthrough = False
+            resp.set_data(compressed)
+            resp.headers['Content-Encoding'] = 'gzip'
+            resp.headers.add('Vary', 'Accept-Encoding')
+            return resp
 
         # Compression: the JSON feeds are large and repetitive.
         if (resp.status_code != 200

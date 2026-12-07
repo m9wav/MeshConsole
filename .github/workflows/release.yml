@@ -1,7 +1,10 @@
 name: Release
 
-# Pushing a tag like v4.0.0 builds the Python distributions and the Raspberry Pi
-# appliance image and publishes them as a GitHub release.
+# Pushing a tag like v4.0.0 publishes a GitHub release with the Python
+# distributions, then builds the Raspberry Pi appliance image and adds it to
+# the same release.  The image is a separate job so that a problem building it
+# can never hold back the release itself; run the workflow by hand with a tag
+# to (re)build the assets for an existing release.
 
 on:
   push:
@@ -15,11 +18,12 @@ on:
 permissions:
   contents: write
 
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
 jobs:
   release:
     runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,13 +41,8 @@ jobs:
       - name: Build sdist and wheel
         run: |
           python -m build
+          python -m twine check dist/*
           test "v$(python -c 'import meshconsole; print(meshconsole.__version__)')" = "$TAG"
-
-      - name: Enable arm64 emulation
-        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
-
-      - name: Build Raspberry Pi image
-        run: pi-image/build.sh
 
       - name: Release notes from CHANGELOG
         run: |
@@ -57,9 +56,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/*.whl dist/*.tar.gz pi-image/out/*.img.xz pi-image/out/*.sha256)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --title "MeshConsole $TAG" --notes-file notes.md --verify-tag
+            gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+              --title "MeshConsole $TAG" --notes-file notes.md --verify-tag
           fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+          retention-days: 7
+
+  pi-image:
+    needs: release
+    # A native arm64 runner: the image's root filesystem is customised by
+    # running commands inside it, which needs no emulation here.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+
+      - name: Build Raspberry Pi image
+        run: pi-image/build.sh
+
+      - name: Add the image to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" pi-image/out/*.img.xz pi-image/out/*.sha256 --clobber

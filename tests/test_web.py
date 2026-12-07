@@ -356,6 +356,42 @@ class TestShellAndHeaders:
         assert 'immutable' in client.get('/static/font.woff2').headers['Cache-Control']
         assert client.get('/static/../web.py').status_code == 404
 
+    def test_static_scripts_and_styles_are_compressed(self, tmp_db, tmp_path):
+        import gzip as _gzip
+        _, app, client = make(tmp_db)
+        app.static_folder = str(tmp_path)
+        (tmp_path / 'js').mkdir()
+        source = 'export const answer = 42;\n' * 400
+        script = tmp_path / 'js' / 'big.js'
+        script.write_text(source)
+        (tmp_path / 'js' / 'tiny.js').write_text('export const x = 1;')
+        (tmp_path / 'font.woff2').write_bytes(b'wOF2' * 2000)
+        gz = {'Accept-Encoding': 'gzip, br'}
+
+        plain = client.get('/static/js/big.js')
+        assert 'Content-Encoding' not in plain.headers and plain.get_data(as_text=True) == source
+
+        for _ in range(2):                              # second pass is served from memory
+            packed = client.get('/static/js/big.js', headers=gz)
+            assert packed.headers['Content-Encoding'] == 'gzip'
+            assert 'Accept-Encoding' in packed.headers['Vary']
+            assert packed.headers['Cache-Control'] == 'no-cache'
+            assert int(packed.headers['Content-Length']) == len(packed.data) < len(source) // 10
+            assert _gzip.decompress(packed.data).decode() == source
+
+        # revalidation still short-circuits, and an edited file is not served stale
+        etag = packed.headers['ETag']
+        assert client.get('/static/js/big.js', headers={**gz, 'If-None-Match': etag}).status_code == 304
+        script.write_text(source + 'export const more = 1;\n')
+        import os as _os
+        _os.utime(script, (1_900_000_000, 1_900_000_000))
+        fresh = client.get('/static/js/big.js', headers=gz)
+        assert _gzip.decompress(fresh.data).decode().endswith('export const more = 1;\n')
+
+        # small files and already-compressed formats are left alone
+        assert 'Content-Encoding' not in client.get('/static/js/tiny.js', headers=gz).headers
+        assert 'Content-Encoding' not in client.get('/static/font.woff2', headers=gz).headers
+
     def test_service_worker_fallback_and_substitution(self, tmp_db, tmp_path, monkeypatch):
         _, _, client = make(tmp_db)
         resp = client.get('/service-worker.js')
