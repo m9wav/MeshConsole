@@ -762,16 +762,36 @@ class MeshtasticTool:
         the UI is reachable even with no device attached, then supervises
         the backends on the calling thread.
         """
+        stop_requested = []
+
         def stop_listening(signum, frame):
-            print("\nScript terminated by user.")
-            logger.info("Script terminated.")
-            self.cleanup()
-            sys.exit(0)
+            # A handler runs in the middle of whatever the main thread was
+            # doing (often writing a log line), and a service manager may
+            # deliver the signal twice.  So it does no work of its own: the
+            # first signal unwinds the main thread, like Ctrl+C, and any later
+            # one is ignored while the shutdown below runs.
+            if stop_requested:
+                return
+            stop_requested.append(signum)
+            raise KeyboardInterrupt
 
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, stop_listening)
             signal.signal(signal.SIGTERM, stop_listening)
 
+        try:
+            self._listen()
+        except KeyboardInterrupt:
+            if not stop_requested:              # a plain Ctrl+C with no handler installed
+                stop_requested.append(signal.SIGINT)
+        if stop_requested:
+            if stop_requested[0] == signal.SIGINT:
+                print("\nScript terminated by user.")
+            logger.info("Script terminated.")
+        self.cleanup()
+
+    def _listen(self):
+        """The body of start_listening: returns when the supervisor stops."""
         if self.web_enabled:
             web_thread = threading.Thread(target=self.start_web_server, name="web-server")
             web_thread.daemon = True

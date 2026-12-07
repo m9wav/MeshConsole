@@ -752,3 +752,71 @@ class TestOwnStationName:
         b._device_name = ''
         local = b.local_node_id
         assert tool.resolve_node_names_bulk([local], db_fallback=False)[local] == local
+
+
+# ── Stop signals ─────────────────────────────────────────────────
+
+class TestStopSignals:
+    """`systemctl stop` can deliver SIGTERM twice, and the handler runs in the
+    middle of whatever the main thread was doing; it must do no work itself."""
+
+    @pytest.fixture
+    def handlers(self):
+        import signal
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        yield signal
+        for sig, handler in saved.items():
+            signal.signal(sig, handler)
+
+    def test_first_signal_unwinds_and_a_second_is_ignored(self, tool, handlers, monkeypatch, caplog):
+        signal = handlers
+        cleanups, seen = [], {}
+
+        def listening():
+            seen['handler'] = signal.getsignal(signal.SIGTERM)
+            seen['handler'](signal.SIGTERM, None)                        # the first TERM
+            raise AssertionError("the first signal should have unwound the main thread")
+
+        real_cleanup = tool.cleanup
+
+        def cleanup():
+            cleanups.append(1)
+            if len(cleanups) == 1:
+                assert seen['handler'](signal.SIGTERM, None) is None     # a second TERM, mid-shutdown
+            real_cleanup()
+
+        monkeypatch.setattr(tool, '_listen', listening)
+        monkeypatch.setattr(tool, 'cleanup', cleanup)
+        with caplog.at_level('INFO', logger='meshconsole.core'):
+            tool.start_listening()                                       # returns; nothing escapes
+        assert cleanups == [1]                                           # (the fixture tidies up once more later)
+        assert [r.message for r in caplog.records].count('Script terminated.') == 1
+
+    def test_handler_itself_does_no_work(self, tool, handlers, monkeypatch):
+        signal = handlers
+        seen = {}
+
+        def listening():
+            seen['handler'] = signal.getsignal(signal.SIGTERM)
+            return                                                       # supervisor stopped by itself
+
+        monkeypatch.setattr(tool, '_listen', listening)
+        calls = []
+        monkeypatch.setattr(tool, 'cleanup', lambda: calls.append('cleanup'))
+        tool.start_listening()
+        assert calls == ['cleanup']                                      # an ordinary return still tidies up
+        with pytest.raises(KeyboardInterrupt):
+            seen['handler'](signal.SIGTERM, None)
+        assert calls == ['cleanup']                                      # the handler did not run the shutdown
+        assert seen['handler'](signal.SIGTERM, None) is None             # and stays quiet afterwards
+
+    def test_ctrl_c_stops_cleanly(self, tool, handlers, monkeypatch, capsys):
+        def listening():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(tool, '_listen', listening)
+        calls = []
+        monkeypatch.setattr(tool, 'cleanup', lambda: calls.append('cleanup'))
+        tool.start_listening()
+        assert calls == ['cleanup']
+        assert 'terminated by user' in capsys.readouterr().out
