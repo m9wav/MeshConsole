@@ -112,7 +112,7 @@ meshconsole hash-password                                  # make an auth_passwo
 meshconsole reset-password                                 # forget a password chosen in the browser
 ```
 
-`--config /path/to/config.ini` (or the `MESHCONSOLE_CONFIG` environment variable) points any command at a specific configuration file.
+To use a configuration file somewhere else, put `--config` before the command, as in `meshconsole --config /etc/meshconsole/config.ini serve`, or set the `MESHCONSOLE_CONFIG` environment variable.
 
 ## The dashboard
 
