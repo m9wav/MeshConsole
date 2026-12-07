@@ -1,0 +1,194 @@
+# Output of pi-image/tests/integration/hwsim-vm.sh on 2026-12-07 (Apple silicon host, QEMU/HVF):
+# Debian 13 arm64 guest, kernel 6.12.118, NetworkManager 1.52.1, three mac80211_hwsim radios.
+# Timers shortened for the test: grace 15 s, loss 20 s, retry every 40 s (image: 45 s, 120 s, 300 s).
+
+== 0. Clean start: the home router 'HomeNet' is on, the appliance knows no Wi-Fi network
+        nmcli tool, version 1.52.1
+        6.12.118+deb13-arm64
+
+== 1. Offline at boot: the setup hotspot comes up after the grace period (15 s here), not before
+  PASS  no hotspot during the grace period (state 'starting')
+  PASS  state 'hotspot' reached after 10 s
+        Started meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        watching wlan1; setup hotspot "MeshConsole-Setup" starts if there is no network after 15s
+        no network 16s after start
+        unblock set for type wifi
+        setup hotspot "MeshConsole-Setup" is up on wlan1 (WPA2); portal http://10.42.0.1/
+        	ssid MeshConsole-Setup
+        	type AP
+        	channel 6 (2437 MHz), width: 20 MHz, center1: 2437 MHz
+  PASS  radio is an access point called MeshConsole-Setup on channel 6
+        table ip meshconsole_netsetup {
+        	chain prerouting {
+        		type nat hook prerouting priority dstnat; policy accept;
+        		iifname "wlan1" tcp dport 80 redirect to :8099
+        		iifname "wlan1" tcp dport 8080 redirect to :80
+        	}
+        }
+  PASS  nft redirects port 80 to the portal and 8080 to the dashboard
+        LISTEN 0      5          10.42.0.1:8099 0.0.0.0:*
+  PASS  portal listens on 10.42.0.1 only
+  PASS  portal refuses connections on the appliance's other address
+  PASS  hotspot profile is not stored on disk
+
+== 2. A phone joins MeshConsole-Setup (WPA2 password 'meshconsole') and gets a DHCP lease
+        phone: associated with MeshConsole-Setup
+        LEASE ip=10.42.0.34 mask=24 router=10.42.0.1 dns=10.42.0.1
+  PASS  lease is in 10.42.0.0/24 with router and DNS 10.42.0.1
+  PASS  a wrong hotspot password is refused
+
+== 3. DNS on the hotspot resolves every name to 10.42.0.1
+        captive.apple.com -> 10.42.0.1 
+  PASS  captive.apple.com resolves to 10.42.0.1
+        connectivitycheck.gstatic.com -> 10.42.0.1 
+  PASS  connectivitycheck.gstatic.com resolves to 10.42.0.1
+        www.msftconnecttest.com -> 10.42.0.1 
+  PASS  www.msftconnecttest.com resolves to 10.42.0.1
+        example.org -> 10.42.0.1 
+  PASS  example.org resolves to 10.42.0.1
+        no-such-name.invalid -> 10.42.0.1 
+  PASS  no-such-name.invalid resolves to 10.42.0.1
+
+== 4. Captive-portal probes are redirected to the setup page
+        http://captive.apple.com/hotspot-detect.html -> 302 http://10.42.0.1/
+  PASS  http://captive.apple.com/hotspot-detect.html redirects to http://10.42.0.1/
+        http://connectivitycheck.gstatic.com/generate_204 -> 302 http://10.42.0.1/
+  PASS  http://connectivitycheck.gstatic.com/generate_204 redirects to http://10.42.0.1/
+        http://www.msftconnecttest.com/connecttest.txt -> 302 http://10.42.0.1/
+  PASS  http://www.msftconnecttest.com/connecttest.txt redirects to http://10.42.0.1/
+        http://detectportal.firefox.com/success.txt -> 302 http://10.42.0.1/
+  PASS  http://detectportal.firefox.com/success.txt redirects to http://10.42.0.1/
+        http://example.org/anything -> 302 http://10.42.0.1/
+  PASS  http://example.org/anything redirects to http://10.42.0.1/
+        http://1.1.1.1/ -> 302 http://10.42.0.1/
+  PASS  http://1.1.1.1/ redirects to http://10.42.0.1/
+  PASS  HTTPS is refused at once rather than hanging
+
+== 5. The setup page lists the home network; the dashboard stays reachable on :8080
+        <h1>Connect MeshConsole to Wi-Fi</h1>
+        value="ssid:HomeNet"
+        <option value="GB" selected>United Kingdom
+        Use MeshConsole without Wi-Fi → http://10.42.0.1:8080/
+  PASS  page heading
+  PASS  page lists HomeNet
+  PASS  page does not list the hotspot itself
+  PASS  country pre-selected from the browser language (GB)
+  PASS  dashboard answers on http://10.42.0.1:8080/
+  PASS  iw sees one associated client
+
+== 6. Only POST acts, and bad input is refused
+  PASS  GET /connect does nothing
+  PASS  a 5-character password is refused with 400
+  PASS  still in hotspot mode
+
+== 7. WRONG password: the hotspot comes back within a minute and the page says why
+        <h1>Connecting to HomeNet…</h1>
+  PASS  hotspot went away while trying
+  PASS  state 'hotspot' reached after 14 s
+        hotspot back 18 s after submitting
+        joining "HomeNet"
+        could not join "HomeNet" (auth); bringing the setup hotspot back
+        setup hotspot "MeshConsole-Setup" is up on wlan1 (WPA2); portal http://10.42.0.1/
+        last_error: Couldn't join HomeNet — check the password and try again
+  PASS  error recorded in the status file
+  PASS  the half-made profile was deleted
+        phone: associated with MeshConsole-Setup
+        LEASE ip=10.42.0.34 mask=24 router=10.42.0.1 dns=10.42.0.1
+        captive probe now redirects to: http://10.42.0.1/?cc=GB
+        <div class="alert" role="alert">Couldn&#x27;t join HomeNet — check the password and try again</div>
+  PASS  page shows "Couldn't join HomeNet — check the password and try again"
+  PASS  HomeNet is pre-selected for the retry
+  PASS  the country is pre-selected for the retry
+
+== 8. RIGHT password: the appliance joins HomeNet; hotspot, portal and nft rules disappear
+         Connecting to HomeNet… 
+         This setup network ( MeshConsole-Setup ) disappears. That is expected.  Connect your phone or computer to  HomeNet  again.  Open  http://hwsim.local/  
+  PASS  state 'online' reached after 9 s
+        joining "HomeNet"
+        joined "HomeNet"
+        GENERAL.DEVICE:wlan1
+        GENERAL.STATE:100 (connected)
+        GENERAL.CONNECTION:HomeNet
+        IP4.ADDRESS[1]:192.168.77.82/24
+  PASS  wlan1 is on HomeNet with an address from the home router
+  PASS  hotspot profile, nft table and portal port are gone; radio is a client again
+        {"state": "online", "ssid": "HomeNet", "since": "2026-12-07T13:51:26+0000", "last_error": null, "interface": "wlan1", "hotspot": {"ssid": "MeshConsole-Setup", "portal": "http://10.42.0.1/", "dashboard": "http://10.42.0.1:8080/"}}
+  PASS  status file says online on HomeNet with no error
+  PASS  one saved profile for HomeNet, stored root-only
+  PASS  country saved (GB)
+        global
+        country GB: DFS-ETSI
+  PASS  kernel regulatory domain is GB
+  PASS  no password in the journal
+
+== 9. The home router dies: after the loss delay (20 s here) the hotspot returns
+  PASS  state 'hotspot' reached after 47 s
+        network lost; the setup hotspot starts in 20s unless it returns
+        no network for 20s
+        setup hotspot "MeshConsole-Setup" is up on wlan1 (WPA2); portal http://10.42.0.1/
+
+== 10. While a phone is on the hotspot, it is never paused to retry
+        phone: associated with MeshConsole-Setup
+        LEASE ip=10.42.0.34 mask=24 router=10.42.0.1 dns=10.42.0.1
+  PASS  no pause in 90 s with a client associated (retry interval 40 s)
+  PASS  phone still has the portal
+
+== 11. The phone leaves, the router comes back: the appliance heals with no user action
+        setup hotspot is idle; pausing it to retry 1 saved Wi-Fi network(s)
+        setup hotspot "MeshConsole-Setup" is up on wlan1 (WPA2); portal http://10.42.0.1/
+  PASS  with the router still off the idle hotspot was paused for a retry
+  PASS  the retry found nothing and the hotspot is back
+  PASS  state 'online' reached after 22 s
+        setup hotspot is idle; pausing it to retry 1 saved Wi-Fi network(s)
+        back on the network
+  PASS  back on HomeNet with an address
+  PASS  hotspot profile, nft table and portal port are gone again
+
+== 12. SIGTERM (systemctl stop) while the hotspot is up removes the nft table and the hotspot
+  PASS  state 'hotspot' reached after 49 s
+  PASS  nft table, hotspot profile and portal are gone after stop
+  PASS  status file says stopped
+        meshconsole-netsetup.service: Deactivated successfully.
+        Stopped meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        meshconsole-netsetup.service: Consumed 3.013s CPU time, 16.8M memory peak.
+
+== 13. Ethernet appears while the hotspot is up: the hotspot stops
+  PASS  state 'hotspot' reached after 27 s
+  PASS  state 'online' reached after 2 s
+        meshconsole-netsetup.service: Deactivated successfully.
+        Stopped meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        meshconsole-netsetup.service: Consumed 3.013s CPU time, 16.8M memory peak.
+        Started meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        watching wlan1; setup hotspot "MeshConsole-Setup" starts if there is no network after 15s
+        no network 16s after start
+        setup hotspot "MeshConsole-Setup" is up on wlan1 (WPA2); portal http://10.42.0.1/
+        another connection is up (Ethernet?); setup hotspot stopped
+        veth-app:ethernet:connected:itest-wired
+        wlan1:wifi:disconnected:
+        p2p-dev-wlan1:wifi-p2p:disconnected:
+  PASS  hotspot, portal and nft rules gone
+
+== 14. Pre-seeded Wi-Fi: the first-boot script's keyfile is accepted by NetworkManager and joins by itself
+        WIFI_SSID=Café; "Net" \ 5G #1=x
+        WIFI_PASSWORD=p\ss;w#rd "q" =x% z
+        meshconsole-firstboot: Wi-Fi network "Café; "Net" \ 5G #1=x" pre-set (NetworkManager joins it by itself)
+        meshconsole-firstboot: first-boot setup finished
+  PASS  state 'online' reached after 6 s
+        another connection is up (Ethernet?); setup hotspot stopped
+        stopping
+        Stopping meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal)...
+        meshconsole-netsetup.service: Deactivated successfully.
+        Stopped meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        Started meshconsole-netsetup.service - MeshConsole guided Wi-Fi setup (setup hotspot and captive portal).
+        watching wlan1; setup hotspot "MeshConsole-Setup" starts if there is no network after 15s
+        network is up
+        NetworkManager reads SSID: Café; "Net" \\ 5G #1=x
+        associated with:           Caf\xc3\xa9; "Net" \x5c 5G #1=x
+  PASS  NetworkManager joined the pre-seeded network with no hotspot
+  PASS  password round-trips through the keyfile exactly
+  PASS  the setup hotspot never started
+  PASS  passwords blanked in the settings file
+
+== Cleanup
+
+RESULT: 64 passed, 0 failed

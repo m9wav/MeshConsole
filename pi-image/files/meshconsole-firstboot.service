@@ -1,8 +1,11 @@
 [Unit]
-Description=MeshConsole first-boot setup
-After=local-fs.target
-Before=meshconsole.service
-ConditionPathExists=!/etc/meshconsole/.firstboot-done
+Description=MeshConsole boot-time setup (settings from the boot partition)
+# After cloud-init has applied anything chosen in Raspberry Pi Imager (users,
+# hostname), and before everything that reads what this writes.
+After=local-fs.target cloud-init-local.service cloud-init-network.service regenerate_ssh_host_keys.service
+Before=NetworkManager.service wpa_supplicant.service avahi-daemon.service ssh.service sshswitch.service
+Before=meshconsole.service meshconsole-netsetup.service getty@tty1.service
+RequiresMountsFor=/boot/firmware
 
 [Service]
 Type=oneshot

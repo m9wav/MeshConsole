@@ -1,0 +1,12 @@
+#!/bin/sh
+# "meshconsole" on the appliance: the command-line tool with the appliance's
+# configuration, run as the service user so files it touches keep the right
+# owner.  Examples:  sudo meshconsole nodes
+#                    sudo meshconsole reset-password
+MESHCONSOLE_CONFIG="${MESHCONSOLE_CONFIG:-/etc/meshconsole/config.ini}"
+export MESHCONSOLE_CONFIG
+if [ "$(id -u)" = 0 ]; then
+    cd /var/lib/meshconsole 2>/dev/null || cd /
+    exec runuser -u meshconsole -- /opt/meshconsole/venv/bin/meshconsole "$@"
+fi
+exec /opt/meshconsole/venv/bin/meshconsole "$@"

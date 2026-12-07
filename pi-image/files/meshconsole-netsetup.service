@@ -1,0 +1,31 @@
+[Unit]
+Description=MeshConsole guided Wi-Fi setup (setup hotspot and captive portal)
+Documentation=https://github.com/m9wav/MeshConsole/tree/main/pi-image
+After=NetworkManager.service meshconsole-firstboot.service
+Wants=NetworkManager.service
+# Create this file to switch the setup hotspot off for good.
+ConditionPathExists=!/etc/meshconsole/netsetup.disabled
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/meshconsole-netsetup
+Restart=on-failure
+RestartSec=10
+# SIGTERM goes to the daemon only; it removes the hotspot and its firewall
+# rules itself before exiting.
+KillMode=mixed
+TimeoutStopSec=60
+StateDirectory=meshconsole-netsetup
+StateDirectoryMode=0700
+Environment=PYTHONUNBUFFERED=1
+
+# Runs as root because it drives NetworkManager, nftables and rfkill, and
+# stores the Wi-Fi country on the boot partition.  Keep it away from the rest.
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

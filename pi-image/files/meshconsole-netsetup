@@ -1,0 +1,1461 @@
+#!/usr/bin/python3
+"""meshconsole-netsetup: guided Wi-Fi setup for the MeshConsole appliance.
+
+When the Pi has no network, this daemon turns its Wi-Fi radio into a setup
+hotspot ("MeshConsole-Setup") with a captive portal.  Joining it from a phone
+pops up a page listing the nearby Wi-Fi networks; pick one, type the password,
+and the Pi joins it.  If that fails the hotspot comes back with an error.
+
+It keeps watching afterwards: if the network is lost for a couple of minutes
+the hotspot returns, and while the hotspot is up with nobody connected it is
+paused every few minutes so NetworkManager can retry the saved networks.
+
+Everything is done through NetworkManager (nmcli), nftables (nft), iw and
+rfkill.  Every external command goes through run(), as an argument list and
+never through a shell.  Python standard library only; runs as root.
+
+Diagnostics:  meshconsole-netsetup --status   (prints /run/meshconsole-netsetup.json)
+              journalctl -u meshconsole-netsetup
+"""
+
+import html
+import ipaddress
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOTSPOT_CON = "meshconsole-setup"       # NetworkManager profile name of the hotspot
+HOTSPOT_ADDR = "10.42.0.1"
+HOTSPOT_NET = "10.42.0.0/24"
+NFT_TABLE = "meshconsole_netsetup"
+DEFAULT_HOTSPOT_SSID = "MeshConsole-Setup"
+DEFAULT_HOTSPOT_PSK = "meshconsole"
+FIELD_DASHBOARD_PORT = 8080              # where the dashboard is reachable on the hotspot
+WIFI_TYPE = "802-11-wireless"
+
+# Paths the operating systems fetch to find out whether they are behind a
+# captive portal.  Answering with a redirect makes them open the portal.
+PROBE_PATHS = frozenset((
+    "/hotspot-detect.html", "/library/test/success.html",            # Apple
+    "/generate_204", "/gen_204",                                      # Android / Chrome
+    "/connecttest.txt", "/redirect", "/ncsi.txt",                     # Windows
+    "/success.txt", "/canonical.html",                                # Firefox
+    "/check_network_status.txt", "/connectivity-check.html",          # GNOME / Ubuntu / others
+))
+
+COUNTRIES = (
+    ("AR", "Argentina"), ("AU", "Australia"), ("AT", "Austria"), ("BE", "Belgium"),
+    ("BR", "Brazil"), ("BG", "Bulgaria"), ("CA", "Canada"), ("CL", "Chile"),
+    ("CN", "China"), ("CO", "Colombia"), ("HR", "Croatia"), ("CY", "Cyprus"),
+    ("CZ", "Czechia"), ("DK", "Denmark"), ("EG", "Egypt"), ("EE", "Estonia"),
+    ("FI", "Finland"), ("FR", "France"), ("DE", "Germany"), ("GR", "Greece"),
+    ("HK", "Hong Kong"), ("HU", "Hungary"), ("IS", "Iceland"), ("IN", "India"),
+    ("ID", "Indonesia"), ("IE", "Ireland"), ("IL", "Israel"), ("IT", "Italy"),
+    ("JP", "Japan"), ("KE", "Kenya"), ("LV", "Latvia"), ("LT", "Lithuania"),
+    ("LU", "Luxembourg"), ("MY", "Malaysia"), ("MT", "Malta"), ("MX", "Mexico"),
+    ("MA", "Morocco"), ("NL", "Netherlands"), ("NZ", "New Zealand"), ("NG", "Nigeria"),
+    ("NO", "Norway"), ("PK", "Pakistan"), ("PE", "Peru"), ("PH", "Philippines"),
+    ("PL", "Poland"), ("PT", "Portugal"), ("RO", "Romania"), ("RU", "Russia"),
+    ("SA", "Saudi Arabia"), ("RS", "Serbia"), ("SG", "Singapore"), ("SK", "Slovakia"),
+    ("SI", "Slovenia"), ("ZA", "South Africa"), ("KR", "South Korea"), ("ES", "Spain"),
+    ("SE", "Sweden"), ("CH", "Switzerland"), ("TW", "Taiwan"), ("TH", "Thailand"),
+    ("TR", "Türkiye"), ("UA", "Ukraine"), ("AE", "United Arab Emirates"),
+    ("GB", "United Kingdom"), ("US", "United States"), ("UY", "Uruguay"), ("VN", "Vietnam"),
+)
+COUNTRY_CODES = frozenset(code for code, _ in COUNTRIES)
+
+
+def log(message):
+    """One concise line to the journal (stdout)."""
+    print(message, flush=True)
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+def read_keyvalue_file(path):
+    """KEY=VALUE lines; '#' comments and blank lines ignored.  Missing file = {}."""
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\r\n")
+                if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+def valid_ssid(ssid):
+    """An SSID is 1 to 32 bytes; refuse control characters."""
+    if not isinstance(ssid, str) or not ssid:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in ssid):
+        return False
+    try:
+        return 1 <= len(ssid.encode("utf-8")) <= 32
+    except UnicodeError:
+        return False
+
+
+def valid_psk(psk):
+    """A WPA password: 8 to 63 characters (or 64 hex digits)."""
+    if not isinstance(psk, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in psk):
+        return False
+    if len(psk) == 64 and re.fullmatch(r"[0-9A-Fa-f]{64}", psk):
+        return True
+    return 8 <= len(psk) <= 63
+
+
+def valid_country(code):
+    return isinstance(code, str) and re.fullmatch(r"[A-Z]{2}", code) is not None
+
+
+class Config:
+    """Tunables.  The environment overrides exist for testing."""
+
+    def __init__(self, env=None):
+        env = os.environ if env is None else env
+
+        def num(name, default):
+            try:
+                return float(env["MESHCONSOLE_NETSETUP_" + name])
+            except (KeyError, ValueError):
+                return float(default)
+
+        self.grace = num("GRACE", 45)                 # after start: wait for NetworkManager
+        self.loss = num("LOSS", 120)                  # offline this long -> hotspot
+        self.retry = num("RETRY", 300)                # hotspot idle this long -> retry saved Wi-Fi
+        self.retry_window = num("RETRY_WINDOW", 45)   # how long a retry may take
+        self.join_timeout = num("JOIN_TIMEOUT", 60)
+        self.join_delay = num("JOIN_DELAY", 3)        # let the browser receive the reply first
+        self.poll = num("POLL", 5)
+        self.nm_wait = num("NM_WAIT", 90)
+        self.wifi_wait = num("WIFI_WAIT", 30)         # how long a Wi-Fi device may take to appear
+        self.portal_idle = num("PORTAL_IDLE", 120)    # a portal request this recent = a user is there
+        self.portal_port = int(num("PORTAL_PORT", 8099))
+        self.conf_file = env.get("MESHCONSOLE_NETSETUP_CONF", "/etc/meshconsole/netsetup.conf")
+        self.status_file = env.get("MESHCONSOLE_NETSETUP_STATUS", "/run/meshconsole-netsetup.json")
+        self.state_dir = (env.get("MESHCONSOLE_NETSETUP_STATE_DIR") or env.get("STATE_DIRECTORY")
+                          or "/var/lib/meshconsole-netsetup")
+        self.app_config = env.get("MESHCONSOLE_NETSETUP_APP_CONFIG", "/etc/meshconsole/config.ini")
+        self.raspi_config = env.get("MESHCONSOLE_NETSETUP_RASPI_CONFIG", "/usr/bin/raspi-config")
+
+        conf = read_keyvalue_file(self.conf_file)
+        self.hotspot_ssid = DEFAULT_HOTSPOT_SSID
+        self.hotspot_psk = DEFAULT_HOTSPOT_PSK
+        self.conf_country = ""
+        ssid = conf.get("HOTSPOT_SSID", "")
+        if ssid:
+            if valid_ssid(ssid):
+                self.hotspot_ssid = ssid
+            else:
+                log("HOTSPOT_SSID in %s is not a valid network name; using %s"
+                    % (self.conf_file, DEFAULT_HOTSPOT_SSID))
+        if "HOTSPOT_PASSWORD" in conf:
+            psk = conf["HOTSPOT_PASSWORD"]
+            if psk == "" or valid_psk(psk):
+                self.hotspot_psk = psk          # empty = open network
+            else:
+                log("HOTSPOT_PASSWORD in %s must be 8 to 63 characters; using the default"
+                    % self.conf_file)
+        country = conf.get("WIFI_COUNTRY", "").upper()
+        if valid_country(country):
+            self.conf_country = country
+
+    def dashboard_port(self):
+        """The port MeshConsole itself listens on ([Web] port in its config)."""
+        try:
+            import configparser
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read(self.app_config, encoding="utf-8")
+            port = parser.getint("Web", "port", fallback=80)
+            return port if 1 <= port <= 65535 else 80
+        except Exception:
+            return 80
+
+
+# ── Running commands ──────────────────────────────────────────────────────────
+
+class Result:
+    __slots__ = ("rc", "out", "err")
+
+    def __init__(self, rc, out="", err=""):
+        self.rc, self.out, self.err = rc, out or "", err or ""
+
+    @property
+    def ok(self):
+        return self.rc == 0
+
+
+_SECRET_FOLLOWS = frozenset(("password", "802-11-wireless-security.psk", "wifi-sec.psk"))
+
+
+def redact(argv):
+    """The command line with any password argument blanked, for log lines."""
+    shown, hide = [], False
+    for arg in argv:
+        shown.append("***" if hide else str(arg))
+        hide = arg in _SECRET_FOLLOWS
+    return " ".join(shown)
+
+
+def run(argv, timeout=30, stdin=None):
+    """Start one external command.  The only place this program does so.
+
+    Arguments are passed as a list (no shell).  Tests replace the commands by
+    putting fakes first on PATH, or in the directory named by
+    MESHCONSOLE_NETSETUP_BIN, or by handing Net() another runner.
+    """
+    env = dict(os.environ, LC_ALL="C")
+    extra = os.environ.get("MESHCONSOLE_NETSETUP_BIN")
+    if extra:
+        env["PATH"] = extra + os.pathsep + env.get("PATH", "")
+    try:
+        done = subprocess.run([str(a) for a in argv], input=stdin, capture_output=True, text=True,
+                              errors="replace", timeout=timeout, env=env)
+        return Result(done.returncode, done.stdout, done.stderr)
+    except FileNotFoundError:
+        return Result(127, "", "%s: command not found" % argv[0])
+    except subprocess.TimeoutExpired:
+        return Result(124, "", "%s: timed out after %ss" % (argv[0], timeout))
+    except OSError as exc:
+        return Result(126, "", "%s: %s" % (argv[0], exc))
+
+
+# ── Parsing ───────────────────────────────────────────────────────────────────
+
+def split_terse(line):
+    """Split a line of `nmcli -t` output: ':' separates fields, '\\' escapes."""
+    fields, current, i = [], [], 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            current.append(line[i + 1])
+            i += 2
+            continue
+        if ch == ":":
+            fields.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+        i += 1
+    fields.append("".join(current))
+    return fields
+
+
+def _keyvalue_terse(line):
+    """'KEY:value' from multi-line `nmcli -t` output -> (key, value)."""
+    key, _, value = line.partition(":")
+    return key.strip(), "".join(split_terse(value)) if "\\" in value else value
+
+
+def tidy_networks(found):
+    """De-duplicate by SSID (strongest wins), drop hidden and enterprise, sort."""
+    best = {}
+    for net in found:
+        ssid = net.get("ssid") or ""
+        if not valid_ssid(ssid) or "�" in ssid:
+            continue
+        security = (net.get("security") or "").strip()
+        if "802.1X" in security.upper():
+            continue                                   # needs a login this page cannot offer
+        entry = {"ssid": ssid, "signal": max(0, min(100, int(net.get("signal") or 0))),
+                 "secure": security not in ("", "--"), "security": security}
+        if ssid not in best or entry["signal"] > best[ssid]["signal"]:
+            best[ssid] = entry
+    return sorted(best.values(), key=lambda n: (-n["signal"], n["ssid"].lower()))
+
+
+def parse_nmcli_wifi_list(text):
+    """Output of `nmcli -t -f SSID,SIGNAL,SECURITY device wifi list`."""
+    found = []
+    for line in text.splitlines():
+        fields = split_terse(line)
+        if len(fields) < 3:
+            continue
+        try:
+            signal_pct = int(fields[1])
+        except ValueError:
+            continue
+        found.append({"ssid": fields[0], "signal": signal_pct, "security": fields[2]})
+    return tidy_networks(found)
+
+
+def _iw_unescape(text):
+    """iw prints SSID bytes it does not trust as \\xNN; turn that back into text."""
+    raw = bytearray()
+    i = 0
+    while i < len(text):
+        match = re.match(r"\\x([0-9a-fA-F]{2})", text[i:])
+        if match:
+            raw.append(int(match.group(1), 16))
+            i += 4
+        else:
+            raw.extend(text[i].encode("utf-8"))
+            i += 1
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_iw_scan(text):
+    """Output of `iw dev <if> scan`."""
+    found, current = [], None
+
+    def finish(bss):
+        if bss is None:
+            return
+        if bss["rsn"] or bss["wpa"]:
+            if bss["eap"]:
+                security = "802.1X"
+            elif bss["sae"] and not bss["psk"]:
+                security = "WPA3"
+            else:
+                security = "WPA2" if bss["rsn"] else "WPA1"
+        else:
+            security = "WEP" if bss["privacy"] else ""
+        dbm = bss["dbm"]
+        found.append({"ssid": bss["ssid"], "security": security,
+                      "signal": 0 if dbm is None else int(max(0, min(100, 2 * (dbm + 100))))})
+
+    for line in text.splitlines():
+        if line.startswith("BSS "):
+            finish(current)
+            current = {"ssid": "", "dbm": None, "privacy": False, "rsn": False, "wpa": False,
+                       "psk": False, "sae": False, "eap": False}
+            continue
+        if current is None:
+            continue
+        stripped = line.strip()
+        if re.match(r"^\tSSID: ", line) or line == "\tSSID:":
+            current["ssid"] = _iw_unescape(line[len("\tSSID: "):])
+        elif stripped.startswith("signal:"):
+            match = re.search(r"(-?\d+(?:\.\d+)?)\s*dBm", stripped)
+            if match:
+                current["dbm"] = float(match.group(1))
+        elif stripped.startswith("capability:"):
+            current["privacy"] = "Privacy" in stripped
+        elif stripped.startswith("RSN:"):
+            current["rsn"] = True
+        elif stripped.startswith("WPA:"):
+            current["wpa"] = True
+        elif stripped.startswith("* Authentication suites:"):
+            suites = stripped.split(":", 1)[1]
+            current["psk"] = current["psk"] or "PSK" in suites
+            current["sae"] = current["sae"] or "SAE" in suites
+            current["eap"] = current["eap"] or "802.1X" in suites
+    finish(current)
+    return tidy_networks(found)
+
+
+# ── The system: NetworkManager, nftables, iw, rfkill ──────────────────────────
+
+class Net:
+    def __init__(self, cfg, runner=None, sleep=time.sleep):
+        self.cfg = cfg
+        self._runner = runner
+        self.sleep = sleep
+
+    def run(self, argv, timeout=30, stdin=None):
+        runner = self._runner or run
+        return runner(argv, timeout=timeout, stdin=stdin)
+
+    # NetworkManager state
+    def nm_running(self):
+        result = self.run(["nmcli", "-t", "-f", "RUNNING", "general"], timeout=10)
+        return result.ok and result.out.strip() == "running"
+
+    def devices(self):
+        """Every NetworkManager device: name, type, state number, profile, IPv4 addresses."""
+        result = self.run(["nmcli", "-t", "-f",
+                           "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS",
+                           "device", "show"], timeout=15)
+        found, current = [], None
+        for line in result.out.splitlines():
+            if not line.strip():
+                continue
+            key, value = _keyvalue_terse(line)
+            if key == "GENERAL.DEVICE":
+                current = {"device": value, "type": "", "state": 0, "external": False,
+                           "connection": "", "ip4": []}
+                found.append(current)
+            elif current is None:
+                continue
+            elif key == "GENERAL.TYPE":
+                current["type"] = value
+            elif key == "GENERAL.STATE":
+                match = re.match(r"\s*(\d+)", value)
+                current["state"] = int(match.group(1)) if match else 0
+                current["external"] = "externally" in value
+            elif key == "GENERAL.CONNECTION":
+                current["connection"] = "" if value == "--" else value
+            elif key.startswith("IP4.ADDRESS") and value and value != "--":
+                current["ip4"].append(value)
+        return found
+
+    def wifi_device(self, devices=None):
+        for dev in self.devices() if devices is None else devices:
+            if dev["type"] == "wifi" and re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", dev["device"]):
+                return dev["device"]
+        return None
+
+    @staticmethod
+    def online(devices):
+        """Some device other than the hotspot is connected and has an IPv4 address."""
+        for dev in devices:
+            if dev["type"] in ("loopback", "wifi-p2p") or dev["external"]:
+                continue
+            if dev["state"] != 100 or dev["connection"] == HOTSPOT_CON:
+                continue
+            if any(not addr.startswith("169.254.") for addr in dev["ip4"]):
+                return True
+        return False
+
+    @staticmethod
+    def hotspot_active(devices):
+        return any(dev["connection"] == HOTSPOT_CON and dev["state"] == 100 for dev in devices)
+
+    @staticmethod
+    def current_wifi(devices):
+        for dev in devices:
+            if dev["type"] == "wifi" and dev["state"] == 100 and dev["connection"] != HOTSPOT_CON:
+                return dev["connection"]
+        return ""
+
+    # Radio
+    def unblock_wifi(self):
+        """Raspberry Pi OS keeps Wi-Fi rfkill-blocked until a country is set."""
+        self.run(["rfkill", "unblock", "wifi"], timeout=10)
+        self.run(["nmcli", "radio", "wifi", "on"], timeout=10)
+
+    def regulatory_country(self):
+        """The country the kernel currently applies ('' when none / world)."""
+        result = self.run(["iw", "reg", "get"], timeout=10)
+        match = re.search(r"^country ([A-Z0-9]{2}):", result.out, re.M)
+        code = match.group(1) if match else ""
+        return code if valid_country(code) else ""
+
+    def set_country(self, code, persist=True):
+        if not valid_country(code):
+            return False
+        if persist and os.path.exists(self.cfg.raspi_config):
+            # Raspberry Pi OS: also stores it on the kernel command line and unblocks rfkill
+            if self.run([self.cfg.raspi_config, "nonint", "do_wifi_country", code], timeout=40).ok:
+                return True
+        return self.run(["iw", "reg", "set", code], timeout=10).ok
+
+    # Scanning
+    def scan(self, iface):
+        """A fresh list of networks; None when NetworkManager would not scan."""
+        result = self.run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+                           "ifname", iface, "--rescan", "yes"], timeout=45)
+        if not result.ok:
+            return None
+        return parse_nmcli_wifi_list(result.out)
+
+    def scan_while_ap(self, iface):
+        """Refresh the list while the radio is an access point.  Best effort: whether
+        a scan is possible then depends on the Wi-Fi chip.  Ask NetworkManager first,
+        then the driver directly."""
+        networks = self.scan(iface)
+        if networks:
+            return networks
+        result = self.run(["iw", "dev", iface, "scan", "ap-force"], timeout=25)
+        if not result.ok:
+            return None
+        return parse_iw_scan(result.out)
+
+    def discover(self, iface, ssid, wait=8):
+        """Look for one network by name (finds hidden ones too).  Returns its scan
+        entry, or None when it did not answer."""
+        self.run(["nmcli", "device", "wifi", "rescan", "ifname", iface, "ssid", ssid], timeout=15)
+        waited = 0
+        while True:
+            result = self.run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+                               "ifname", iface, "--rescan", "no"], timeout=15)
+            for net in parse_nmcli_wifi_list(result.out) if result.ok else []:
+                if net["ssid"] == ssid:
+                    return net
+            if waited >= wait:
+                return None
+            self.sleep(1)
+            waited += 1
+
+    def station_count(self, iface):
+        """How many clients are associated to the hotspot; None when unknown."""
+        result = self.run(["iw", "dev", iface, "station", "dump"], timeout=10)
+        if not result.ok:
+            return None
+        return sum(1 for line in result.out.splitlines() if line.startswith("Station "))
+
+    # Profiles
+    def connections(self):
+        result = self.run(["nmcli", "-t", "-f", "UUID,TYPE,NAME", "connection", "show"], timeout=15)
+        found = []
+        for line in result.out.splitlines():
+            fields = split_terse(line)
+            if len(fields) >= 3:
+                found.append({"uuid": fields[0], "type": fields[1], "name": ":".join(fields[2:])})
+        return found
+
+    def saved_wifi(self, connections=None):
+        """Saved Wi-Fi networks (not the hotspot): uuid, name, ssid, hidden."""
+        found = []
+        for con in self.connections() if connections is None else connections:
+            if con["type"] != WIFI_TYPE or con["name"] == HOTSPOT_CON:
+                continue
+            result = self.run(["nmcli", "-t", "-f",
+                               "802-11-wireless.ssid,802-11-wireless.mode,802-11-wireless.hidden",
+                               "connection", "show", "uuid", con["uuid"]], timeout=15)
+            if not result.ok:
+                continue
+            props = dict(_keyvalue_terse(line) for line in result.out.splitlines() if ":" in line)
+            if props.get("802-11-wireless.mode", "") not in ("", "--", "infrastructure"):
+                continue
+            found.append({"uuid": con["uuid"], "name": con["name"],
+                          "ssid": props.get("802-11-wireless.ssid", ""),
+                          "hidden": props.get("802-11-wireless.hidden", "") in ("yes", "true")})
+        return found
+
+    def delete_connection(self, con_uuid):
+        return self.run(["nmcli", "connection", "delete", "uuid", con_uuid], timeout=20).ok
+
+    # Hotspot
+    def hotspot_up(self, iface, ssid, psk):
+        self.run(["nmcli", "connection", "delete", "id", HOTSPOT_CON], timeout=20)   # stale copy
+        argv = ["nmcli", "connection", "add", "save", "no", "type", "wifi", "ifname", iface,
+                "con-name", HOTSPOT_CON, "autoconnect", "no", "ssid", ssid,
+                "802-11-wireless.mode", "ap",
+                "802-11-wireless.band", "bg",
+                "802-11-wireless.channel", "6",
+                "802-11-wireless.powersave", "2",
+                "ipv4.method", "shared",
+                "ipv4.addresses", HOTSPOT_ADDR + "/24",
+                "ipv6.method", "disabled"]
+        if psk:
+            # WPA2-PSK with CCMP only and management-frame protection off: the
+            # combination the Pi's brcmfmac radio serves reliably.
+            argv += ["802-11-wireless-security.key-mgmt", "wpa-psk",
+                     "802-11-wireless-security.proto", "rsn",
+                     "802-11-wireless-security.pairwise", "ccmp",
+                     "802-11-wireless-security.group", "ccmp",
+                     "802-11-wireless-security.pmf", "1",
+                     "802-11-wireless-security.psk", psk]
+        result = self.run(argv, timeout=20)
+        if not result.ok:
+            log("could not create the hotspot profile: %s" % result.err.strip())
+            return False
+        result = self.run(["nmcli", "--wait", "30", "connection", "up", "id", HOTSPOT_CON,
+                           "ifname", iface], timeout=45)
+        if not result.ok:
+            log("could not start the hotspot: %s" % result.err.strip())
+            self.run(["nmcli", "connection", "delete", "id", HOTSPOT_CON], timeout=20)
+            return False
+        return True
+
+    def hotspot_down(self):
+        self.run(["nmcli", "connection", "down", "id", HOTSPOT_CON], timeout=20)
+        self.run(["nmcli", "connection", "delete", "id", HOTSPOT_CON], timeout=20)
+
+    # Captive-portal redirects
+    def nft_up(self, iface, portal_port, dashboard_port):
+        lines = ["table ip %s" % NFT_TABLE,
+                 "delete table ip %s" % NFT_TABLE,
+                 "table ip %s {" % NFT_TABLE,
+                 "  chain prerouting {",
+                 "    type nat hook prerouting priority dstnat; policy accept;",
+                 '    iifname "%s" tcp dport 80 redirect to :%d' % (iface, portal_port)]
+        if dashboard_port != FIELD_DASHBOARD_PORT:
+            lines.append('    iifname "%s" tcp dport %d redirect to :%d'
+                         % (iface, FIELD_DASHBOARD_PORT, dashboard_port))
+        lines += ["  }", "}", ""]
+        result = self.run(["nft", "-f", "-"], timeout=15, stdin="\n".join(lines))
+        if not result.ok:
+            log("could not add the captive-portal redirect: %s" % result.err.strip())
+        return result.ok
+
+    def nft_down(self):
+        self.run(["nft", "delete", "table", "ip", NFT_TABLE], timeout=15)
+
+    # Joining
+    def join(self, iface, ssid, psk, hidden, timeout, security=None):
+        """Join a network.  Returns (True, '') or (False, 'notfound' | 'auth' | 'failed').
+
+        A new profile is created and activated by UUID rather than with
+        `nmcli device wifi connect`: that command gives up at once when the
+        network is not in NetworkManager's scan list yet (always the case for
+        hidden networks, often right after the hotspot stops), and it would
+        overwrite an older saved profile for the same network.
+        `security` is the scan's description of the network when known.
+        """
+        before = self.connections()
+        taken = {con["name"] for con in before}
+        name = ssid
+        while name in taken or name == HOTSPOT_CON:
+            name = "%s (%s)" % (ssid, uuid.uuid4().hex[:4])
+        argv = ["nmcli", "connection", "add", "type", "wifi", "ifname", iface, "con-name", name,
+                "autoconnect", "yes", "ssid", ssid]
+        if hidden:
+            argv += ["802-11-wireless.hidden", "yes"]
+        if psk:
+            words = (security or "").upper().split()
+            wpa3_only = "WPA3" in words and "WPA2" not in words and "WPA1" not in words
+            argv += ["802-11-wireless-security.key-mgmt", "sae" if wpa3_only else "wpa-psk",
+                     "802-11-wireless-security.psk", psk]
+        result = self.run(argv, timeout=20)
+        match = re.search(r"\(([0-9a-fA-F-]{36})\)", result.out)
+        if not result.ok or not match:
+            known = {con["uuid"] for con in before}
+            for con in self.connections():
+                if con["uuid"] not in known and con["type"] == WIFI_TYPE and con["name"] == name:
+                    self.delete_connection(con["uuid"])
+            log("could not create a profile for the network: %s" % result.err.strip())
+            return False, "failed"
+        con_uuid = match.group(1)
+        result = self.run(["nmcli", "--wait", str(int(timeout)), "connection", "up", "uuid", con_uuid,
+                           "ifname", iface], timeout=timeout + 20)
+        if result.ok:
+            for old in self.saved_wifi():
+                if old["ssid"] == ssid and old["uuid"] != con_uuid:
+                    self.delete_connection(old["uuid"])            # one profile per network
+            return True, ""
+        self.delete_connection(con_uuid)                           # the half-made profile
+        text = (result.err + " " + result.out).lower()
+        if "could not be found" in text or "no network with ssid" in text:
+            return False, "notfound"
+        if "secrets were required" in text or "password" in text:
+            return False, "auth"
+        return False, "failed"
+
+    def connect_saved(self, iface, timeout):
+        """Let NetworkManager pick the best saved network for the Wi-Fi device."""
+        return self.run(["nmcli", "--wait", str(int(timeout)), "device", "connect", iface],
+                        timeout=timeout + 15).ok
+
+
+# ── Portal pages ──────────────────────────────────────────────────────────────
+
+PAGE_CSS = """
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#0b0f14;color:#e7ebf2;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+main{max-width:30rem;margin:0 auto;padding:1.25rem 1rem 3rem}
+.brand{display:flex;align-items:center;gap:.5rem;font-weight:600;letter-spacing:.02em;color:#a9b3c3;font-size:.875rem;margin:.25rem 0 1.25rem}
+.brand i{width:.625rem;height:.625rem;border-radius:50%;background:#f2b33d;box-shadow:0 0 0 4px rgba(242,179,61,.14)}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 .5rem}
+p{margin:0 0 1rem}
+.lede{color:#a9b3c3}
+a{color:#f2b33d}
+.alert{border:1px solid #7f1d1d;background:#2a1215;color:#fecaca;border-radius:.625rem;padding:.75rem .875rem;margin:0 0 1rem}
+fieldset{border:0;margin:0 0 1.25rem;padding:0}
+legend,.label{display:block;font-size:.8125rem;font-weight:600;color:#a9b3c3;text-transform:uppercase;letter-spacing:.06em;margin:0 0 .5rem;padding:0}
+.nets{border:1px solid #232b38;border-radius:.75rem;overflow:hidden;background:#11151c}
+.net{display:flex;align-items:center;gap:.75rem;min-height:3.25rem;padding:.5rem .875rem;border-top:1px solid #191f29;cursor:pointer}
+.net:first-child{border-top:0}
+.net input{width:1.25rem;height:1.25rem;margin:0;accent-color:#f2b33d;flex:none}
+.net .name{flex:1;min-width:0;overflow-wrap:anywhere}
+.net .meta{display:flex;align-items:center;gap:.5rem;color:#8a96a8;font-size:.8125rem;flex:none}
+.lock{width:.875rem;height:.875rem;fill:#8a96a8}
+.bars{display:inline-flex;align-items:flex-end;gap:2px;height:.875rem}
+.bars b{width:3px;background:#344052;border-radius:1px}
+.bars b:nth-child(1){height:25%}.bars b:nth-child(2){height:50%}.bars b:nth-child(3){height:75%}.bars b:nth-child(4){height:100%}
+.bars.s1 b:nth-child(-n+1),.bars.s2 b:nth-child(-n+2),.bars.s3 b:nth-child(-n+3),.bars.s4 b{background:#f2b33d}
+.other{padding:.625rem .875rem .875rem;border-top:1px solid #191f29}
+input[type=text],input[type=password],select{width:100%;min-height:3rem;padding:.625rem .75rem;font:inherit;color:#e7ebf2;background:#171c25;border:1px solid #344052;border-radius:.625rem}
+input:focus,select:focus,button:focus{outline:2px solid #f2b33d;outline-offset:2px}
+.field{margin:0 0 1.25rem}
+.pw{display:flex;gap:.5rem}
+.pw input{flex:1;min-width:0}
+.pw button{flex:none;min-width:4.5rem}
+button{font:inherit;min-height:3rem;border-radius:.625rem;border:1px solid #344052;background:#171c25;color:#e7ebf2;padding:0 1rem;cursor:pointer}
+button.primary{width:100%;border:0;background:#f2b33d;color:#1a1203;font-weight:700;font-size:1.0625rem;min-height:3.25rem}
+button.plain{min-height:0;border:0;background:none;color:#f2b33d;padding:0;text-decoration:underline}
+.hint{color:#8a96a8;font-size:.8125rem;margin:.375rem 0 0}
+.empty{padding:.875rem;color:#a9b3c3}
+.more{margin-top:1.5rem;display:grid;gap:.75rem;font-size:.9375rem}
+ol{padding-left:1.25rem;margin:0 0 1rem}
+li{margin:0 0 .625rem}
+.box{border:1px solid #232b38;background:#11151c;border-radius:.75rem;padding:.875rem;color:#a9b3c3}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e7ebf2}
+[hidden]{display:none!important}
+"""
+
+PAGE_JS = """
+(function(){
+var pw=document.getElementById('pw'),t=document.getElementById('pwt');
+if(pw&&t){t.hidden=false;t.onclick=function(){var s=pw.type==='password';pw.type=s?'text':'password';t.textContent=s?'Hide':'Show';};}
+var o=document.getElementById('other'),r=document.getElementById('net-other');
+if(o&&r){o.onfocus=function(){r.checked=true;};o.oninput=function(){r.checked=true;};}
+})();
+"""
+
+LOCK_SVG = ('<svg class="lock" viewBox="0 0 16 16" role="img" aria-label="Password needed">'
+            '<path d="M8 1a4 4 0 0 0-4 4v2H3v8h10V7h-1V5a4 4 0 0 0-4-4zm-2 4a2 2 0 1 1 4 0v2H6V5z"/></svg>')
+
+
+def esc(text):
+    return html.escape("" if text is None else str(text), quote=True)
+
+
+def _document(title, body, script=""):
+    return ("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>%s</title><style>%s</style></head><body><main>"
+            "<div class=\"brand\"><i></i>MeshConsole</div>%s</main>%s</body></html>\n"
+            % (esc(title), PAGE_CSS, body, "<script>%s</script>" % script if script else ""))
+
+
+def _bars(signal_pct):
+    level = 4 if signal_pct >= 75 else 3 if signal_pct >= 50 else 2 if signal_pct >= 25 else 1
+    return ('<span class="bars s%d" role="img" aria-label="Signal %d%%"><b></b><b></b><b></b><b></b></span>'
+            % (level, signal_pct))
+
+
+def _age(seconds):
+    if seconds is None:
+        return ""
+    if seconds < 90:
+        return "List updated just now."
+    return "List updated %d minutes ago." % int(round(seconds / 60.0))
+
+
+def country_from_accept_language(header):
+    """'en-GB,en;q=0.9' -> 'GB' when the region is a country we list."""
+    for part in (header or "").split(","):
+        tag = part.split(";")[0].strip()
+        pieces = re.split(r"[-_]", tag)
+        for piece in pieces[1:]:
+            if len(piece) == 2 and piece.isalpha() and piece.upper() in COUNTRY_CODES:
+                return piece.upper()
+    return ""
+
+
+def choose_country(query_cc="", accept_language="", saved=""):
+    """Which country to pre-select: ?cc=, then the browser's region, then the saved one."""
+    code = (query_cc or "").strip().upper()
+    if valid_country(code) and (code in COUNTRY_CODES or code == saved):
+        return code
+    code = country_from_accept_language(accept_language)
+    if code:
+        return code
+    return saved if valid_country(saved or "") else ""
+
+
+def render_page(networks, country="", error="", hotspot_ssid=DEFAULT_HOTSPOT_SSID, selected="",
+                other_ssid="", password="", reveal=False, scan_age=None,
+                dashboard_url="http://%s:%d/" % (HOTSPOT_ADDR, FIELD_DASHBOARD_PORT)):
+    """The setup page.  Everything that came from outside is HTML-escaped here."""
+    rows = []
+    listed = {net["ssid"] for net in networks}
+    for net in networks:
+        checked = " checked" if selected == net["ssid"] else ""
+        rows.append(
+            '<label class="net"><input type="radio" name="net" value="ssid:%s" required%s>'
+            '<span class="name">%s</span><span class="meta">%s%s</span></label>'
+            % (esc(net["ssid"]), checked, esc(net["ssid"]),
+               LOCK_SVG if net.get("secure") else "", _bars(int(net.get("signal", 0)))))
+    other_checked = " checked" if (selected and selected not in listed) or (other_ssid and not selected) else ""
+    other_value = other_ssid or (selected if selected and selected not in listed else "")
+    if not rows:
+        rows.append('<div class="empty">No networks found yet. Choose “Other network…” and type '
+                    'its name, or tap Rescan.</div>')
+    rows.append(
+        '<label class="net"><input type="radio" name="net" value="other" id="net-other" required%s>'
+        '<span class="name">Other network…</span></label>'
+        '<div class="other"><input type="text" name="other_ssid" id="other" value="%s" maxlength="32" '
+        'placeholder="Network name" aria-label="Network name" autocapitalize="none" autocorrect="off" '
+        'autocomplete="off" spellcheck="false"></div>' % (other_checked, esc(other_value)))
+
+    options = ['<option value=""%s>Choose your country…</option>' % ("" if country else " selected")]
+    known = dict(COUNTRIES)
+    if country and country not in known and valid_country(country):
+        options.append('<option value="%s" selected>%s</option>' % (esc(country), esc(country)))
+    for code, name in COUNTRIES:
+        options.append('<option value="%s"%s>%s</option>'
+                       % (code, " selected" if code == country else "", esc(name)))
+
+    banner = '<div class="alert" role="alert">%s</div>' % esc(error) if error else ""
+    body = (
+        "<h1>Connect MeshConsole to Wi-Fi</h1>"
+        "<p class=\"lede\">Choose your Wi-Fi network and type its password. MeshConsole will join "
+        "it, and this setup network will switch off.</p>"
+        "%(banner)s"
+        "<form method=\"post\" action=\"/connect\" autocomplete=\"off\">"
+        "<fieldset><legend>Nearby networks</legend><div class=\"nets\">%(rows)s</div>"
+        "<p class=\"hint\">%(age)s <a href=\"/?rescan=1%(ccq)s\">Rescan</a></p></fieldset>"
+        "<div class=\"field\"><label class=\"label\" for=\"pw\">Wi-Fi password</label>"
+        "<div class=\"pw\"><input id=\"pw\" name=\"password\" type=\"%(pwtype)s\" value=\"%(password)s\" "
+        "maxlength=\"64\" autocapitalize=\"none\" autocorrect=\"off\" autocomplete=\"off\" spellcheck=\"false\">"
+        "<button type=\"button\" id=\"pwt\" hidden>Show</button></div>"
+        "<noscript><p class=\"hint\"><button class=\"plain\" type=\"submit\" name=\"reveal\" value=\"%(revealnext)s\" "
+        "formnovalidate>%(reveallabel)s</button></p></noscript>"
+        "<p class=\"hint\">Leave empty if the network has no password.</p></div>"
+        "<div class=\"field\"><label class=\"label\" for=\"cc\">Country</label>"
+        "<select id=\"cc\" name=\"country\" required>%(options)s</select>"
+        "<p class=\"hint\">Wi-Fi channels and power limits differ by country, so MeshConsole "
+        "needs to know where it is.</p></div>"
+        "<button class=\"primary\" type=\"submit\">Connect</button>"
+        "</form>"
+        "<div class=\"more\"><a href=\"%(dash)s\">Use MeshConsole without Wi-Fi → %(dash)s</a></div>"
+    ) % {
+        "banner": banner, "rows": "".join(rows), "age": esc(_age(scan_age)),
+        "ccq": "&amp;cc=" + esc(country) if country else "",
+        "pwtype": "text" if reveal else "password", "password": esc(password),
+        "revealnext": "0" if reveal else "1",
+        "reveallabel": "Hide the password" if reveal else "Show the password as I type",
+        "options": "".join(options), "dash": esc(dashboard_url),
+    }
+    return _document("Connect MeshConsole to Wi-Fi", body, PAGE_JS)
+
+
+def render_connecting(ssid, hotspot_ssid=DEFAULT_HOTSPOT_SSID, address="http://meshconsole.local/"):
+    body = (
+        "<h1>Connecting to %(ssid)s…</h1>"
+        "<p class=\"lede\">MeshConsole is joining <strong>%(ssid)s</strong> now. Here is what happens next:</p>"
+        "<ol>"
+        "<li>This setup network (<strong>%(hotspot)s</strong>) disappears. That is expected.</li>"
+        "<li>Connect your phone or computer to <strong>%(ssid)s</strong> again.</li>"
+        "<li>Open <a href=\"%(address)s\">%(address)s</a></li>"
+        "</ol>"
+        "<div class=\"box\">If <strong>%(hotspot)s</strong> reappears within about a minute, the "
+        "password was wrong or the network is out of range. Join <strong>%(hotspot)s</strong> "
+        "again and retry.</div>"
+    ) % {"ssid": esc(ssid), "hotspot": esc(hotspot_ssid), "address": esc(address)}
+    return _document("Connecting MeshConsole", body)
+
+
+def render_redirect(target):
+    body = "<h1>MeshConsole Wi-Fi setup</h1><p><a href=\"%s\">Open the setup page</a></p>" % esc(target)
+    return _document("MeshConsole Wi-Fi setup", body)
+
+
+def error_text(kind, ssid):
+    if kind == "notfound":
+        return ("Couldn't find a network called %s — check the name and that it is in range, "
+                "then try again" % ssid)
+    return "Couldn't join %s — check the password and try again" % ssid
+
+
+def validate_form(fields, networks, saved_country=""):
+    """Check a submitted form.  Returns (request, error): exactly one is set."""
+    choice = fields.get("net", "")
+    other = fields.get("other_ssid", "").strip()
+    password = fields.get("password", "")
+    country = fields.get("country", "").strip().upper()
+    known = {net["ssid"]: net for net in networks}
+
+    if choice.startswith("ssid:"):
+        ssid, hidden = choice[5:], False
+    elif choice == "other" or (not choice and other):
+        ssid, hidden = other, True
+    else:
+        return None, "Choose a network from the list, or “Other network…” and type its name."
+    if not ssid:
+        return None, "Type the name of the network."
+    if not valid_ssid(ssid):
+        return None, "A network name is 1 to 32 characters."
+    if ssid in known:
+        hidden = False
+        if known[ssid]["secure"] and not password:
+            return None, "%s needs a password." % ssid
+        if not known[ssid]["secure"]:
+            password = ""                              # an open network takes none
+    if password and not valid_psk(password):
+        return None, "Wi-Fi passwords are 8 to 63 characters. Check it and try again."
+    if not valid_country(country) or not (country in COUNTRY_CODES or country == saved_country):
+        return None, "Choose the country you are in."
+    return {"ssid": ssid, "password": password, "hidden": hidden, "country": country}, ""
+
+
+class PortalState:
+    """What the web pages and the main loop share."""
+
+    def __init__(self, hotspot_ssid=DEFAULT_HOTSPOT_SSID, clock=time.monotonic):
+        self.lock = threading.Lock()
+        self.clock = clock
+        self.hotspot_ssid = hotspot_ssid
+        self.networks = []
+        self.scanned_at = None
+        self.country = ""              # saved / active country
+        self.last_error = ""           # sentence shown on the page
+        self.last_ssid = ""            # the network of the last attempt
+        self.last_seen = None          # when the portal last served a request
+        self.pending = None            # join request waiting for the main loop
+        self.wake = threading.Event()
+        self.dashboard_port = 80
+        self.hostname = "meshconsole"
+
+    def submit(self, request):
+        with self.lock:
+            if self.pending is None:
+                self.pending = request
+        self.wake.set()
+
+    def take(self):
+        with self.lock:
+            request, self.pending = self.pending, None
+        return request
+
+    def set_networks(self, networks):
+        self.networks = list(networks)
+        self.scanned_at = self.clock()
+
+    def scan_age(self):
+        return None if self.scanned_at is None else max(0.0, self.clock() - self.scanned_at)
+
+    def address(self):
+        port = "" if self.dashboard_port == 80 else ":%d" % self.dashboard_port
+        return "http://%s.local%s/" % (self.hostname, port)
+
+
+class PortalHandler(BaseHTTPRequestHandler):
+    server_version = "MeshConsole-Setup"
+    sys_version = ""
+    timeout = 15
+    MAX_BODY = 8192
+
+    def log_message(self, fmt, *args):      # requests are not logged: no form data in the journal
+        pass
+
+    # helpers
+    @property
+    def portal(self):
+        return self.server.portal
+
+    def _send(self, status, body, content_type="text/html; charset=utf-8", headers=()):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _redirect(self, target, status=302):
+        self._send(status, render_redirect(target), headers=(("Location", target),))
+
+    def _allowed_client(self):
+        try:
+            return ipaddress.ip_address(self.client_address[0]) in self.portal.allowed
+        except ValueError:
+            return False
+
+    def _own_host(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in self.portal.own_hosts
+
+    def _page(self, status=200, error=None, query_cc="", selected=None, other_ssid="",
+              password="", reveal=False):
+        state = self.portal.state
+        country = choose_country(query_cc, self.headers.get("Accept-Language", ""), state.country)
+        if error is None:
+            error = state.last_error
+        if selected is None:
+            selected = state.last_ssid if state.last_error else ""
+        self._send(status, render_page(
+            state.networks, country=country, error=error, hotspot_ssid=state.hotspot_ssid,
+            selected=selected, other_ssid=other_ssid, password=password, reveal=reveal,
+            scan_age=state.scan_age(),
+            dashboard_url="http://%s:%d/" % (self.portal.address, FIELD_DASHBOARD_PORT)))
+
+    def _preamble(self):
+        """Checks every request passes first.  True when a reply was already sent."""
+        if not self._allowed_client():
+            self._send(403, "Forbidden\n", "text/plain; charset=utf-8")
+            return True
+        self.portal.state.last_seen = self.portal.state.clock()
+        return False
+
+    # methods
+    def do_GET(self):
+        if self._preamble():
+            return
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        path = url.path or "/"
+        if not self._own_host() or path in PROBE_PATHS:
+            return self._redirect(self.portal.url())
+        cc = (query.get("cc") or [""])[0]
+        if path == "/":
+            if (query.get("rescan") or [""])[0]:
+                self.portal.rescan()
+                target = "/"
+                if valid_country(cc.upper()):
+                    target += "?cc=" + cc.upper()
+                return self._redirect(target, 303)
+            return self._page(query_cc=cc)
+        if path == "/favicon.ico":
+            return self._send(404, "", "text/plain; charset=utf-8")
+        return self._redirect("/", 303 if path == "/connect" else 302)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if self._preamble():
+            return
+        if not self._own_host():
+            return self._redirect(self.portal.url())
+        origin = self.headers.get("Origin")
+        if origin and origin.lower() not in self.portal.own_origins:
+            return self._send(403, "Forbidden\n", "text/plain; charset=utf-8")
+        if urllib.parse.urlsplit(self.path).path != "/connect":
+            return self._redirect("/", 303)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > self.MAX_BODY:
+            return self._send(413, "Too large\n", "text/plain; charset=utf-8")
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        fields = {key: values[-1] for key, values in
+                  urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+        state = self.portal.state
+        choice = fields.get("net", "")
+        selected = choice[5:] if choice.startswith("ssid:") else ""
+        other = fields.get("other_ssid", "").strip() if not selected else ""
+        if "reveal" in fields:                         # no-JavaScript show/hide of the password
+            return self._page(error="", query_cc=fields.get("country", ""), selected=selected,
+                              other_ssid=other, password=fields.get("password", ""),
+                              reveal=fields.get("reveal") == "1")
+        request, error = validate_form(fields, state.networks, state.country)
+        if request is None:
+            return self._page(status=400, error=error, query_cc=fields.get("country", ""),
+                              selected=selected, other_ssid=other)
+        state.submit(request)
+        self._send(200, render_connecting(request["ssid"], state.hotspot_ssid, state.address()))
+
+
+class Portal:
+    """The setup web server; it only exists while the hotspot is up."""
+
+    def __init__(self, state, port, address=HOTSPOT_ADDR, allowed=HOTSPOT_NET, rescan=None):
+        self.state = state
+        self.port = port
+        self.address = address
+        self.allowed = ipaddress.ip_network(allowed)
+        self._rescan = rescan
+        self._rescan_lock = threading.Lock()
+        self.httpd = None
+        self.thread = None
+        self._set_hosts()
+
+    def _set_hosts(self):
+        self.own_hosts = frozenset((self.address, "%s:80" % self.address,
+                                    "%s:%d" % (self.address, self.port)))
+        self.own_origins = frozenset("http://" + host for host in self.own_hosts)
+
+    def url(self):
+        """Where captive-portal probes are sent; carries the last chosen country."""
+        country = self.state.country
+        return "http://%s/%s" % (self.address, "?cc=" + country if self.state.last_error and country else "")
+
+    def rescan(self):
+        if self._rescan is None or not self._rescan_lock.acquire(blocking=False):
+            return
+        try:
+            self._rescan()
+        finally:
+            self._rescan_lock.release()
+
+    def start(self):
+        if self.httpd is not None:
+            return True
+        try:
+            httpd = ThreadingHTTPServer((self.address, self.port), PortalHandler)
+        except OSError as exc:
+            log("could not start the setup page on %s:%d: %s" % (self.address, self.port, exc))
+            return False
+        httpd.daemon_threads = True
+        httpd.portal = self
+        self.port = httpd.server_address[1]
+        self._set_hosts()
+        self.httpd = httpd
+        self.thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.2},
+                                       name="portal", daemon=True)
+        self.thread.start()
+        return True
+
+    def stop(self):
+        httpd, self.httpd = self.httpd, None
+        if httpd is None:
+            return
+        httpd.shutdown()
+        httpd.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+            self.thread = None
+
+
+# ── The daemon ────────────────────────────────────────────────────────────────
+
+class Shutdown(Exception):
+    """Raised in the main thread by SIGTERM / SIGINT."""
+
+
+class Daemon:
+    """starting -> online <-> hotspot, with 'joining' and 'retrying' in between."""
+
+    HOTSPOT_RESTART = 30        # after a failed hotspot start, wait this long
+
+    def __init__(self, cfg, net=None, clock=time.monotonic, sleep=time.sleep, portal=None):
+        self.cfg = cfg
+        self.net = net or Net(cfg, sleep=sleep)
+        self.clock = clock
+        self.sleep = sleep
+        self.pstate = PortalState(cfg.hotspot_ssid, clock)
+        self.portal = portal or Portal(self.pstate, cfg.portal_port, rescan=self.rescan_while_ap)
+        self.iface = None
+        self.state = "starting"
+        self.since = time.time()
+        self.t0 = clock()
+        self.offline_since = None
+        self.hotspot_running = False
+        self.hotspot_tried = None
+        self.last_retry = None
+        self.target_ssid = ""
+
+    # bookkeeping
+    def set_state(self, state):
+        if state != self.state:
+            self.state = state
+            self.since = time.time()
+        self.write_status()
+
+    def write_status(self, devices=None):
+        if self.state == "hotspot":
+            ssid = self.cfg.hotspot_ssid
+        elif self.state in ("joining", "retrying"):
+            ssid = self.target_ssid
+        elif devices is not None:
+            ssid = self.net.current_wifi(devices)
+        else:
+            ssid = ""
+        status = {
+            "state": self.state,
+            "ssid": ssid,
+            "since": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(self.since)),
+            "last_error": self.pstate.last_error or None,
+            "interface": self.iface,
+            "hotspot": {"ssid": self.cfg.hotspot_ssid, "portal": "http://%s/" % HOTSPOT_ADDR,
+                        "dashboard": "http://%s:%d/" % (HOTSPOT_ADDR, FIELD_DASHBOARD_PORT)},
+        }
+        try:
+            tmp = self.cfg.status_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(status, fh)
+                fh.write("\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.cfg.status_file)
+        except OSError:
+            pass
+
+    def _country_file(self):
+        return os.path.join(self.cfg.state_dir, "country")
+
+    def saved_country(self):
+        try:
+            with open(self._country_file(), "r", encoding="ascii") as fh:
+                code = fh.read().strip().upper()
+            if valid_country(code):
+                return code
+        except (OSError, UnicodeError):
+            pass
+        return self.cfg.conf_country
+
+    def save_country(self, code):
+        try:
+            os.makedirs(self.cfg.state_dir, mode=0o700, exist_ok=True)
+            with open(self._country_file(), "w", encoding="ascii") as fh:
+                fh.write(code + "\n")
+        except OSError as exc:
+            log("could not remember the Wi-Fi country: %s" % exc)
+
+    # start-up
+    def startup(self):
+        """Wait for NetworkManager and a Wi-Fi device.  False = nothing to do here."""
+        deadline = self.clock() + self.cfg.nm_wait
+        while not self.net.nm_running():
+            if self.clock() >= deadline:
+                log("NetworkManager is not running; Wi-Fi setup is not available")
+                return False
+            self.sleep(2)
+        deadline = self.clock() + self.cfg.wifi_wait
+        while True:
+            self.iface = self.net.wifi_device()
+            if self.iface or self.clock() >= deadline:
+                break
+            self.sleep(2)
+        if not self.iface:
+            self.state = "no-wifi"
+            self.write_status()
+            return False
+        self.net.unblock_wifi()
+        country = self.saved_country()
+        if country:
+            self.net.set_country(country, persist=False)
+        self.pstate.country = country or self.net.regulatory_country()
+        self.pstate.dashboard_port = self.cfg.dashboard_port()
+        self.pstate.hostname = socket.gethostname().split(".")[0] or "meshconsole"
+        self.t0 = self.clock()
+        self.write_status()
+        log("watching %s; setup hotspot \"%s\" starts if there is no network after %ds"
+            % (self.iface, self.cfg.hotspot_ssid, self.cfg.grace))
+        return True
+
+    # scanning
+    def _others(self, networks):
+        """A scan result without our own hotspot."""
+        if networks is None:
+            return None
+        return [net for net in networks if net["ssid"] != self.cfg.hotspot_ssid]
+
+    def scan(self):
+        networks = self._others(self.net.scan(self.iface))
+        if not networks:
+            self.sleep(2)               # the first scan after a mode change is often empty
+            again = self._others(self.net.scan(self.iface))
+            networks = again if again is not None else networks
+        if networks is not None:
+            self.pstate.set_networks(networks)
+        return networks
+
+    def rescan_while_ap(self):
+        """The page's Rescan link: best effort, the hotspot stays up."""
+        if not self.hotspot_running or not self.iface:
+            return
+        networks = self._others(self.net.scan_while_ap(self.iface))
+        if networks:
+            self.pstate.set_networks(networks)
+
+    # hotspot
+    def start_hotspot(self):
+        self.hotspot_tried = self.clock()
+        self.net.unblock_wifi()
+        if not self.net.hotspot_up(self.iface, self.cfg.hotspot_ssid, self.cfg.hotspot_psk):
+            self.hotspot_running = False
+            self.set_state("hotspot")
+            return False
+        self.net.nft_up(self.iface, self.cfg.portal_port, self.pstate.dashboard_port)
+        self.portal.start()
+        self.hotspot_running = True
+        self.last_retry = self.clock()
+        self.pstate.last_seen = None
+        self.set_state("hotspot")
+        log("setup hotspot \"%s\" is up on %s (%s); portal http://%s/"
+            % (self.cfg.hotspot_ssid, self.iface,
+               "WPA2" if self.cfg.hotspot_psk else "open", HOTSPOT_ADDR))
+        return True
+
+    def stop_hotspot(self):
+        self.portal.stop()
+        self.net.nft_down()
+        self.net.hotspot_down()
+        self.hotspot_running = False
+
+    def enter_hotspot(self):
+        self.scan()                     # NetworkManager cannot scan once the radio is an AP
+        self.start_hotspot()
+
+    def go_online(self, why, devices=None):
+        self.offline_since = None
+        self.pstate.last_error = ""
+        self.pstate.last_ssid = ""
+        self.state = "online"
+        self.since = time.time()
+        self.write_status(devices if devices is not None else self.net.devices())
+        log(why)
+
+    def wait_online(self, seconds):
+        deadline = self.clock() + seconds
+        while True:
+            devices = self.net.devices()
+            if self.net.online(devices):
+                return devices
+            if self.clock() >= deadline:
+                return None
+            self.sleep(1)
+
+    # joining a network chosen on the portal
+    def join(self, request):
+        ssid = request["ssid"]
+        self.target_ssid = ssid
+        self.set_state("joining")
+        log("joining \"%s\"%s" % (ssid, " (hidden)" if request.get("hidden") else ""))
+        self.sleep(self.cfg.join_delay)
+        self.stop_hotspot()
+        country = request.get("country") or ""
+        if country:
+            if self.net.set_country(country):
+                self.save_country(country)
+            self.pstate.country = country
+        password = request.get("password") or ""
+        hidden = bool(request.get("hidden"))
+        known = {net["ssid"]: net for net in self.pstate.networks}
+        found = known.get(ssid) or self.net.discover(self.iface, ssid)
+        security = found["security"] if found else None
+        if found and not found["secure"]:
+            password = ""                              # an open network takes no password
+        ok, kind = self.net.join(self.iface, ssid, password, hidden, self.cfg.join_timeout, security)
+        devices = self.wait_online(20) if ok else None
+        if devices is not None:
+            self.go_online("joined \"%s\"" % ssid, devices)
+            return True
+        self.pstate.last_error = error_text(kind or "failed", ssid)
+        self.pstate.last_ssid = ssid
+        log("could not join \"%s\" (%s); bringing the setup hotspot back"
+            % (ssid, kind or "no address"))
+        self.enter_hotspot()
+        return False
+
+    # periodic retry of saved networks while the hotspot is idle
+    def maybe_retry(self, now):
+        saved = self.net.saved_wifi()
+        if not saved:
+            self.last_retry = now
+            return
+        clients = self.net.station_count(self.iface)
+        seen = self.pstate.last_seen
+        busy = bool(clients) or (seen is not None and now - seen < self.cfg.portal_idle)
+        if busy:
+            # somebody is using the hotspot: never pull it away, look again shortly
+            self.last_retry = now - self.cfg.retry + min(60.0, self.cfg.retry / 5.0)
+            return
+        log("setup hotspot is idle; pausing it to retry %d saved Wi-Fi network(s)" % len(saved))
+        self.stop_hotspot()
+        self.target_ssid = ", ".join(sorted({p["ssid"] for p in saved if p["ssid"]}))
+        self.set_state("retrying")
+        networks = self.scan() or []
+        visible = {net["ssid"] for net in networks}
+        if any(p["ssid"] in visible or p["hidden"] for p in saved):
+            self.net.connect_saved(self.iface, self.cfg.retry_window)
+            devices = self.wait_online(10)
+        else:
+            devices = self.net.devices()
+            devices = devices if self.net.online(devices) else None
+        if devices is not None:
+            self.go_online("back on the network", devices)
+        else:
+            self.start_hotspot()
+
+    # one turn of the main loop; returns how long to wait before the next
+    def step(self):
+        now = self.clock()
+        if self.state == "starting":
+            devices = self.net.devices()
+            if self.net.online(devices):
+                self.go_online("network is up", devices)
+            elif now - self.t0 >= self.cfg.grace:
+                log("no network %ds after start" % int(now - self.t0))
+                self.enter_hotspot()
+            return min(self.cfg.poll, 2.0)
+
+        if self.state == "online":
+            devices = self.net.devices()
+            if self.net.online(devices):
+                if self.offline_since is not None:
+                    log("network is back")
+                    self.offline_since = None
+                self.write_status(devices)
+            elif self.offline_since is None:
+                self.offline_since = now
+                log("network lost; the setup hotspot starts in %ds unless it returns"
+                    % int(self.cfg.loss))
+            elif now - self.offline_since >= self.cfg.loss:
+                log("no network for %ds" % int(now - self.offline_since))
+                self.enter_hotspot()
+            return self.cfg.poll
+
+        # hotspot
+        request = self.pstate.take()
+        if request is not None and self.hotspot_running:
+            self.join(request)
+            return 0.5
+        devices = self.net.devices()
+        if self.net.online(devices):
+            self.stop_hotspot()
+            self.go_online("another connection is up (Ethernet?); setup hotspot stopped", devices)
+            return self.cfg.poll
+        if not self.hotspot_running:
+            if self.hotspot_tried is None or now - self.hotspot_tried >= self.HOTSPOT_RESTART:
+                self.enter_hotspot()
+            return self.cfg.poll
+        if not self.net.hotspot_active(devices):
+            log("the setup hotspot went away; starting it again")
+            self.stop_hotspot()
+            self.start_hotspot()
+            return self.cfg.poll
+        if now - self.last_retry >= self.cfg.retry:
+            self.maybe_retry(now)
+        return min(self.cfg.poll, 2.0)
+
+    def cleanup(self):
+        """Leave nothing behind: no portal, no nft table, no hotspot profile."""
+        try:
+            self.portal.stop()
+        except Exception:
+            pass
+        if self.iface:
+            self.net.nft_down()
+            self.net.hotspot_down()
+        self.hotspot_running = False
+        self.state = "stopped"
+        self.since = time.time()
+        self.write_status()
+
+    def run(self):
+        """Run until SIGTERM.  Returns the exit status."""
+        def on_signal(signum, frame):
+            raise Shutdown()
+
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGINT, on_signal)
+        try:
+            if not self.startup():
+                return 0
+            while True:
+                wait = self.step()
+                self.pstate.wake.wait(wait)
+                self.pstate.wake.clear()
+        except Shutdown:
+            log("stopping")
+            return 0
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            self.cleanup()
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    cfg = Config()
+    if argv and argv[0] == "--status":
+        try:
+            with open(cfg.status_file, "r", encoding="utf-8") as fh:
+                sys.stdout.write(fh.read())
+            return 0
+        except OSError:
+            print("meshconsole-netsetup is not running (no %s)" % cfg.status_file)
+            return 1
+    if argv:
+        print(__doc__.strip())
+        return 0 if argv[0] in ("-h", "--help") else 2
+    return Daemon(cfg).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

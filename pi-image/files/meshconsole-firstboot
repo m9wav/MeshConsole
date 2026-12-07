@@ -1,68 +1,350 @@
 #!/bin/bash
-# MeshConsole appliance first-boot setup.
+# MeshConsole appliance boot-time setup.  Runs once per boot, before
+# NetworkManager, the SSH server and MeshConsole itself start.
 #
-#  * applies optional settings from /boot/firmware/meshconsole.txt
-#    (WEB_PASSWORD, WEB_PORT, RETENTION_DAYS)
-#  * otherwise generates a unique web password for this unit
-#  * leaves the password where the owner can read it: on the SD card's boot
-#    partition (meshconsole-password.txt) and on the HDMI/serial console.
+# The first time the Pi starts it applies the optional settings in
+# /boot/firmware/meshconsole.txt (every one of them may be missing or empty):
+#
+#   WIFI_SSID, WIFI_PASSWORD, WIFI_COUNTRY   join this Wi-Fi network straight away
+#   SSH_PASSWORD                             switch SSH on for the user "pi"
+#   WEB_PASSWORD, WEB_PORT, RETENTION_DAYS   MeshConsole's own settings
+#   HOTSPOT_SSID, HOTSPOT_PASSWORD           rename / re-key the Wi-Fi setup hotspot
+#   HOSTNAME                                 http://<hostname>.local/
+#
+# Passwords are erased from that file afterwards.  Two things also work on any
+# later boot, for someone who only has the SD card: SSH_PASSWORD (switch SSH on
+# after all) and an empty file called "reset-password" on the boot partition
+# (the way back in when the dashboard password has been forgotten).
 set -euo pipefail
 
-CONF=/etc/meshconsole/config.ini
-SETTINGS=/boot/firmware/meshconsole.txt
-PWFILE=/boot/firmware/meshconsole-password.txt
+ROOT="${MESHCONSOLE_FIRSTBOOT_ROOT:-}"          # the tests point this at a scratch tree
+BOOT="$ROOT/boot/firmware"
+SETTINGS="$BOOT/meshconsole.txt"
+CONF="$ROOT/etc/meshconsole/config.ini"
+NETSETUP_CONF="$ROOT/etc/meshconsole/netsetup.conf"
+DONE="$ROOT/etc/meshconsole/.firstboot-done"
+NM_PROFILE="$ROOT/etc/NetworkManager/system-connections/meshconsole-wifi.nmconnection"
+NM_STATE="$ROOT/var/lib/NetworkManager/NetworkManager.state"
+ISSUE="$ROOT/etc/issue.d/meshconsole.issue"
+SECRETS=(WIFI_PASSWORD SSH_PASSWORD WEB_PASSWORD HOTSPOT_PASSWORD)
+BOM=$'\xef\xbb\xbf'
 
-setting() {  # setting KEY -> value from meshconsole.txt ('' if unset/commented)
+say() { echo "meshconsole-firstboot: $*"; }
+
+# ── Reading meshconsole.txt ───────────────────────────────────────────────────
+# Editors on Windows add a byte-order mark and CR line endings; ignore both.
+settings_text() {
     [[ -f "$SETTINGS" ]] || return 0
-    tr -d '\r' < "$SETTINGS" | sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/p" | tail -n1 | sed -E 's/[[:space:]]+$//'
+    LC_ALL=C sed -e "1s/^$BOM//" -e 's/\r$//' "$SETTINGS"
 }
 
-set_ini() {  # set_ini KEY VALUE  (first occurrence of "KEY = ..." in the file)
+has_setting() {  # has_setting KEY -> true when the line is there and not commented out
+    settings_text | LC_ALL=C grep -Eq "^[[:space:]]*$1[[:space:]]*="
+}
+
+setting() {  # setting KEY -> its value ('' when missing, empty or commented out)
+    settings_text | LC_ALL=C sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/p" \
+        | tail -n1 | LC_ALL=C sed -E 's/[[:space:]]+$//'
+}
+
+secrets_present() {
+    local key
+    for key in "${SECRETS[@]}"; do
+        if [[ -n "$(setting "$key")" ]]; then return 0; fi
+    done
+    return 1
+}
+
+blank_secrets() {  # erase every password from the file (it lives on a FAT partition)
+    [[ -f "$SETTINGS" ]] || return 0
+    secrets_present || return 0
+    local key
+    for key in "${SECRETS[@]}"; do
+        LC_ALL=C sed -i -E "s/^(($BOM)?[[:space:]]*$key[[:space:]]*=).*/\1/" "$SETTINGS" 2>/dev/null || true
+    done
+}
+
+# ── MeshConsole's config.ini ──────────────────────────────────────────────────
+set_ini() {  # set_ini KEY VALUE  (the first "KEY = ..." line in config.ini)
     local key="$1" val="$2" esc
+    # MeshConsole reads the file with interpolation off, so "%" needs no escaping;
+    # only sed's own special characters do.
     esc=$(printf '%s' "$val" | sed -e 's/[\\&|]/\\&/g')
     sed -i -E "0,/^$key[[:space:]]*=.*/s|^$key[[:space:]]*=.*|$key = $esc|" "$CONF"
 }
 
-password="$(setting WEB_PASSWORD)"
-generated=0
-if [[ -z "$password" ]]; then
-    password="$(tr -dc 'a-hjkmnp-z2-9' < /dev/urandom | head -c 16 || true)"
-    generated=1
-fi
-# configparser treats % specially; double it
-set_ini auth_password "${password//%/%%}"
+ini_value() {  # ini_value SECTION KEY
+    [[ -f "$CONF" ]] || return 0
+    awk -v section="[$1]" -v key="$2" '
+        /^[[:space:]]*\[/ { current = $0; gsub(/[[:space:]]/, "", current) }
+        current == section {
+            line = $0
+            if (match(line, /^[[:space:]]*[^=[:space:]]+[[:space:]]*=/)) {
+                name = substr(line, 1, RLENGTH - 1); gsub(/[[:space:]]/, "", name)
+                if (name == key) { sub(/^[^=]*=[[:space:]]*/, "", line); sub(/[[:space:]]+$/, "", line); print line; exit }
+            }
+        }' "$CONF"
+}
 
-port="$(setting WEB_PORT)"
-if [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )); then
-    set_ini port "$port"
-fi
+apply_web() {
+    [[ -f "$CONF" ]] || return 0
+    local password port days
+    password="$(setting WEB_PASSWORD)"
+    if [[ -n "$password" ]]; then
+        set_ini auth_password "$password"
+        say "dashboard password taken from meshconsole.txt"
+    fi
+    port="$(setting WEB_PORT)"
+    if [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )); then
+        set_ini port "$port"
+    fi
+    days="$(setting RETENTION_DAYS)"
+    if [[ "$days" =~ ^[0-9]+$ ]]; then
+        set_ini max_age_days "$days"
+    fi
+    chown root:meshconsole "$CONF" 2>/dev/null || true
+    chmod 0640 "$CONF"
+}
 
-days="$(setting RETENTION_DAYS)"
-if [[ "$days" =~ ^[0-9]+$ ]]; then
-    set_ini max_age_days "$days"
-fi
+# ── Forgotten dashboard password (every boot) ─────────────────────────────────
+reset_web_password() {
+    local flag found="" db dir
+    for flag in "$BOOT/reset-password" "$BOOT/reset-password.txt"; do
+        if [[ -e "$flag" ]]; then
+            found=1
+            rm -f "$flag" 2>/dev/null || true
+        fi
+    done
+    if [[ -z "$found" || ! -f "$CONF" ]]; then return 0; fi
+    set_ini auth_password ""
+    sed -i -E 's/^auth_password_hash[[:space:]]*=.*/auth_password_hash =/' "$CONF"
+    sed -i -E 's/^first_run_setup[[:space:]]*=.*/first_run_setup = true/' "$CONF"
+    db="$(ini_value Database file)"
+    dir="$(dirname "${db:-/var/lib/meshconsole/meshconsole.db}")"
+    if [[ "$dir" != /* ]]; then dir="/var/lib/meshconsole"; fi
+    rm -f "$ROOT$dir/.meshconsole_auth"          # the password chosen in the browser
+    say "dashboard password reset: the next visitor from the local network chooses a new one"
+}
 
-chown root:meshconsole "$CONF"
-chmod 0640 "$CONF"
+# ── Wi-Fi ─────────────────────────────────────────────────────────────────────
+valid_ssid() {  # 1 to 32 bytes
+    local n
+    n=$(printf '%s' "$1" | LC_ALL=C wc -c)
+    (( n >= 1 && n <= 32 ))
+}
 
-if (( generated )); then
+valid_wifi_password() {  # empty (open network), 8 to 63 characters, or 64 hex digits
+    if [[ -z "$1" || "$1" =~ ^[0-9A-Fa-f]{64}$ ]]; then return 0; fi
+    (( ${#1} >= 8 && ${#1} <= 63 ))
+}
+
+ssid_bytes() {  # NetworkManager's byte-list form "77;121;...;": exact for any character
+    printf '%s' "$1" | LC_ALL=C od -An -v -tu1 | tr -s ' \n' ';' | sed -e 's/^;//'
+}
+
+keyfile_escape() {  # a string value in a NetworkManager keyfile
+    local value="$1"
+    value="${value//\\/\\\\}"
+    if [[ "$value" == " "* ]]; then value="\\s${value:1}"; fi
+    printf '%s' "$value"
+}
+
+remember() {  # remember KEY VALUE in the Wi-Fi setup daemon's root-only settings file
+    local key="$1" value="$2" old_umask
+    old_umask="$(umask)"; umask 077
+    mkdir -p "$(dirname "$NETSETUP_CONF")"
+    touch "$NETSETUP_CONF"
+    sed -i -e "/^$key=/d" "$NETSETUP_CONF"
+    printf '%s=%s\n' "$key" "$value" >> "$NETSETUP_CONF"
+    chmod 0600 "$NETSETUP_CONF"
+    umask "$old_umask"
+}
+
+set_wifi_country() {
+    local country="$1"
+    if command -v raspi-config >/dev/null 2>&1; then
+        # Raspberry Pi OS: stores the country on the kernel command line and
+        # lifts the rfkill block that Wi-Fi starts with.
+        raspi-config nonint do_wifi_country "$country" >/dev/null 2>&1 \
+            || say "raspi-config could not set the Wi-Fi country $country"
+    else
+        iw reg set "$country" >/dev/null 2>&1 || true
+    fi
+    remember WIFI_COUNTRY "$country"
+}
+
+apply_wifi() {
+    local ssid password country old_umask
+    ssid="$(setting WIFI_SSID)"
+    password="$(setting WIFI_PASSWORD)"
+    country="$(setting WIFI_COUNTRY | tr '[:lower:]' '[:upper:]')"
+    if [[ -n "$country" ]]; then
+        if [[ "$country" =~ ^[A-Z]{2}$ ]]; then
+            set_wifi_country "$country"
+        else
+            say "WIFI_COUNTRY must be a two-letter code such as GB or US; ignored"
+        fi
+    fi
+    if [[ -z "$ssid" ]]; then return 0; fi
+    if ! valid_ssid "$ssid"; then
+        say "WIFI_SSID is longer than a network name can be (32 bytes); Wi-Fi not pre-set"
+        return 0
+    fi
+    if ! valid_wifi_password "$password"; then
+        say "WIFI_PASSWORD must be 8 to 63 characters; Wi-Fi not pre-set (use the setup hotspot)"
+        return 0
+    fi
+    old_umask="$(umask)"; umask 077
+    mkdir -p "$(dirname "$NM_PROFILE")"
     {
-        echo "MeshConsole web password for this unit: $password"
+        echo "[connection]"
+        echo "id=meshconsole-wifi"
+        echo "uuid=$(cat /proc/sys/kernel/random/uuid)"
+        echo "type=wifi"
+        echo "autoconnect=true"
         echo
-        echo "Open http://$(hostname).local/ and sign in to send messages or run traceroutes."
-        echo "Change it in /etc/meshconsole/config.ini ([Security] auth_password), then delete this file."
-    } > "$PWFILE" 2>/dev/null || true
-    msg="MeshConsole: web password is '$password' (also saved as meshconsole-password.txt on the SD card's boot partition)"
-else
-    rm -f "$PWFILE" 2>/dev/null || true
-    msg="MeshConsole: web password taken from meshconsole.txt"
+        echo "[wifi]"
+        echo "mode=infrastructure"
+        echo "ssid=$(ssid_bytes "$ssid")"
+        echo
+        if [[ -n "$password" ]]; then
+            echo "[wifi-security]"
+            echo "key-mgmt=wpa-psk"
+            echo "psk=$(keyfile_escape "$password")"
+            echo
+        fi
+        echo "[ipv4]"
+        echo "method=auto"
+        echo
+        echo "[ipv6]"
+        echo "addr-gen-mode=default"
+        echo "method=auto"
+    } > "$NM_PROFILE.tmp"
+    chmod 0600 "$NM_PROFILE.tmp"            # NetworkManager ignores profiles others can read
+    mv -f "$NM_PROFILE.tmp" "$NM_PROFILE"
+    umask "$old_umask"
+    # Raspberry Pi OS ships with Wi-Fi switched off until a country is chosen.
+    if [[ -f "$NM_STATE" ]]; then
+        sed -i -e 's/^WirelessEnabled=.*/WirelessEnabled=true/' "$NM_STATE"
+    fi
+    rfkill unblock wifi >/dev/null 2>&1 || true
+    say "Wi-Fi network \"$ssid\" pre-set (NetworkManager joins it by itself)"
+}
+
+apply_hotspot() {
+    local ssid password
+    ssid="$(setting HOTSPOT_SSID)"
+    if [[ -n "$ssid" ]]; then
+        if valid_ssid "$ssid"; then
+            remember HOTSPOT_SSID "$ssid"
+        else
+            say "HOTSPOT_SSID is longer than a network name can be (32 bytes); ignored"
+        fi
+    fi
+    if has_setting HOTSPOT_PASSWORD; then
+        password="$(setting HOTSPOT_PASSWORD)"
+        if [[ -z "$password" ]] || (( ${#password} >= 8 && ${#password} <= 63 )); then
+            remember HOTSPOT_PASSWORD "$password"      # empty = an open setup network
+        else
+            say "HOTSPOT_PASSWORD must be 8 to 63 characters; keeping the default"
+        fi
+    fi
+}
+
+# ── SSH ───────────────────────────────────────────────────────────────────────
+# The image has a user "pi" with no password and no login shell, so nobody can
+# log in.  With SSH_PASSWORD that user gets the password, a shell and (being in
+# the "sudo" group) sudo, and the SSH server is switched on.  This runs after
+# cloud-init has dealt with users, so if a user was created with Raspberry Pi
+# Imager (which renames "pi"), that user gets the password instead.
+apply_ssh() {
+    local password user
+    password="$(setting SSH_PASSWORD)"
+    if [[ -z "$password" ]]; then return 0; fi
+    user="pi"
+    if ! getent passwd "$user" >/dev/null 2>&1; then
+        user="$(getent passwd 1000 | cut -d: -f1 || true)"
+    fi
+    if [[ -z "$user" ]]; then
+        say "SSH_PASSWORD: there is no user account to give it to; SSH not enabled"
+        return 0
+    fi
+    if ! printf '%s:%s\n' "$user" "$password" | chpasswd -c SHA512; then
+        say "could not set the password for \"$user\"; SSH not enabled"
+        return 0
+    fi
+    usermod -s /bin/bash "$user" >/dev/null 2>&1 || true
+    usermod -a -G sudo "$user" 2>/dev/null || true
+    rm -f "$ROOT/etc/ssh/sshd_config.d/rename_user.conf"     # the "no valid user yet" banner
+    ssh-keygen -A >/dev/null 2>&1 || true                       # host keys, if still missing
+    systemctl enable ssh.service >/dev/null 2>&1 || true
+    systemctl start --no-block ssh.service >/dev/null 2>&1 || true
+    say "SSH enabled; log in as user \"$user\""
+}
+
+# ── Hostname ──────────────────────────────────────────────────────────────────
+apply_hostname() {
+    local name
+    name="$(setting HOSTNAME | tr '[:upper:]' '[:lower:]')"
+    if [[ -z "$name" ]]; then return 0; fi
+    if ! [[ "$name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        say "HOSTNAME may only contain letters, digits and hyphens; ignored"
+        return 0
+    fi
+    # A hostname chosen in Raspberry Pi Imager is applied by cloud-init; it wins.
+    if [[ -f "$BOOT/user-data" ]] && grep -Eq '^[[:space:]]*(hostname|fqdn)[[:space:]]*:' "$BOOT/user-data"; then
+        say "the hostname was set with Raspberry Pi Imager; HOSTNAME in meshconsole.txt ignored"
+        return 0
+    fi
+    echo "$name" > "$ROOT/etc/hostname"
+    if grep -Eq '^127\.0\.1\.1[[:space:]]' "$ROOT/etc/hosts" 2>/dev/null; then
+        sed -i -E "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$name/" "$ROOT/etc/hosts"
+    else
+        printf '127.0.1.1\t%s\n' "$name" >> "$ROOT/etc/hosts"
+    fi
+    hostname "$name" 2>/dev/null || true         # for this boot too, not only the next
+    say "hostname set to $name (http://$name.local/)"
+}
+
+# ── What an attached screen shows above the login prompt ──────────────────────
+write_issue() {
+    local port suffix="" ssid password hint
+    port="$(ini_value Web port)"
+    if [[ "$port" =~ ^[0-9]+$ ]] && (( port != 80 )); then suffix=":$port"; fi
+    ssid="$(sed -n 's/^HOTSPOT_SSID=//p' "$NETSETUP_CONF" 2>/dev/null | tail -n1)"
+    ssid="${ssid:-MeshConsole-Setup}"
+    ssid="${ssid//\\/\\\\}"                      # agetty treats "\" as an escape
+    if grep -q '^HOTSPOT_PASSWORD=' "$NETSETUP_CONF" 2>/dev/null; then
+        password="$(sed -n 's/^HOTSPOT_PASSWORD=//p' "$NETSETUP_CONF" | tail -n1)"
+        if [[ -n "$password" ]]; then hint="with the password you chose"; else hint="no password"; fi
+    else
+        hint="password: meshconsole"
+    fi
+    mkdir -p "$(dirname "$ISSUE")"
+    {
+        echo "MeshConsole dashboard:  http://\\n.local$suffix/   (or http://<the IP address above>$suffix/)"
+        echo "No network yet?  Join the Wi-Fi network \"$ssid\" ($hint) from a phone to set up Wi-Fi."
+        echo
+    } > "$ISSUE"
+    chmod 0644 "$ISSUE"
+}
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+mkdir -p "$(dirname "$DONE")"
+reset_web_password || say "could not reset the dashboard password"
+
+if [[ -e "$DONE" ]]; then
+    apply_ssh || say "could not enable SSH"         # SSH can be switched on later too
+    blank_secrets || true               # other passwords added later are not used; never keep them
+    exit 0
 fi
 
-# Blank the password line in the settings file so it does not linger on the FAT partition
-if [[ -f "$SETTINGS" ]]; then
-    sed -i -E 's/^([[:space:]]*WEB_PASSWORD[[:space:]]*=).*/\1/' "$SETTINGS" 2>/dev/null || true
-fi
-
-echo "$msg" > /dev/console 2>/dev/null || true
-echo "$msg"
-touch /etc/meshconsole/.firstboot-done
+apply_hostname || say "could not apply HOSTNAME"
+apply_wifi     || say "could not pre-set Wi-Fi"
+apply_hotspot  || say "could not apply the HOTSPOT settings"
+apply_ssh      || say "could not enable SSH"
+apply_web      || say "could not apply the dashboard settings"
+write_issue    || true
+touch "$DONE"
+blank_secrets  || true
+say "first-boot setup finished"

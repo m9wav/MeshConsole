@@ -1,10 +1,14 @@
 
   MeshConsole appliance — https://github.com/m9wav/MeshConsole
 
-    Web UI     http://meshconsole.local/
-    Config     /etc/meshconsole/config.ini
-    Data       /var/lib/meshconsole/
-    Service    sudo systemctl status|restart meshconsole
-    Logs       journalctl -u meshconsole -f
-    Upgrade    sudo /opt/meshconsole/venv/bin/pip install -U "meshconsole[all]" && sudo systemctl restart meshconsole
+    Dashboard   http://meshconsole.local/   (http://<hostname>.local/ if you renamed the Pi)
+    Config      /etc/meshconsole/config.ini      apply with: sudo systemctl restart meshconsole
+    Data        /var/lib/meshconsole/
+    Service     sudo systemctl status meshconsole
+    Logs        journalctl -u meshconsole -f
+    Wi-Fi       sudo nmcli device wifi connect "NAME" password "PASSWORD"
+                With no network the Pi starts the "MeshConsole-Setup" hotspot:
+                meshconsole-netsetup --status / journalctl -u meshconsole-netsetup
+    Password    sudo meshconsole reset-password && sudo systemctl restart meshconsole
+    Upgrade     sudo /opt/meshconsole/venv/bin/pip install -U "meshconsole[all]" && sudo systemctl restart meshconsole
 

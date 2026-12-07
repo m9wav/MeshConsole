@@ -1,18 +1,58 @@
-# MeshConsole appliance settings — read once, on the very first boot.
-# Edit this file on the SD card (it is on the FAT "bootfs" partition, so any
-# computer can open it) BEFORE the first boot.  Everything is optional.
+# MeshConsole settings.  Optional: MeshConsole works without touching this file.
+#
+# This file is read ONCE, the first time the Raspberry Pi starts.  To use it,
+# edit it before that first start: put the SD card in any computer and open
+# meshconsole.txt on the small drive called "bootfs".
+#
+# How to fill it in: type the value straight after the "=" sign, exactly as it
+# is: no quotes, nothing else on the line.  Leave a line empty to skip it.
+# Lines that start with # are notes and are ignored.
+# Passwords written here are erased from this file after the first start.
 
-# Password for sending messages / traceroutes from the web UI.
-# Leave empty to have a unique one generated; it will be written to
-# meshconsole-password.txt next to this file.
+# ---- Wi-Fi ------------------------------------------------------------------
+# Skip this part if you use a network cable, or if you would rather set Wi-Fi
+# up from your phone: when it has no network, MeshConsole creates its own Wi-Fi
+# network called "MeshConsole-Setup" (password: meshconsole).  Join it and
+# follow the page that opens.
+#
+# Name of your Wi-Fi network, exactly as your phone shows it (capitals matter):
+WIFI_SSID=
+# Its password (leave empty if the network has none):
+WIFI_PASSWORD=
+# The country you are in, as a two-letter code: GB, US, DE, FR, NL, AU, ...
+# Wi-Fi channels differ by country, so the Pi needs to know.
+WIFI_COUNTRY=
+
+# ---- Dashboard password -----------------------------------------------------
+# Leave empty, and the first person to open the dashboard is asked to choose
+# the password in the browser.  Or choose it here:
 WEB_PASSWORD=
 
-# Port for the web UI (default 80 → http://meshconsole.local/)
-#WEB_PORT=80
+# ---- Remote login (SSH), for people who want a command line -----------------
+# Leave empty, and nobody can log in to the Pi at all: SSH stays off and no
+# account has a password.  Write a password here to switch SSH on; you then
+# log in as the user "pi":   ssh pi@meshconsole.local
+# (This one line also works later on: fill it in and restart the Pi.)
+SSH_PASSWORD=
 
-# Days of packet history to keep (default 30, 0 = keep forever)
+# ---- Rarely needed ----------------------------------------------------------
+# Remove the # at the start of a line to use it.
+#
+# The Pi's name on your network.  The dashboard address becomes
+# http://<name>.local/   Letters, digits and hyphens only.
+#HOSTNAME=meshconsole
+#
+# Name and password of the Wi-Fi setup network.  The password needs 8
+# characters or more; "HOTSPOT_PASSWORD=" with nothing after it makes the
+# setup network open, with no password.
+#HOTSPOT_SSID=MeshConsole-Setup
+#HOTSPOT_PASSWORD=meshconsole
+#
+# Port of the dashboard (80 gives the plain address http://meshconsole.local/).
+#WEB_PORT=80
+#
+# Days of packet history to keep (0 = keep everything).  Chat is always kept.
 #RETENTION_DAYS=30
 
-# Wi-Fi, SSH, user account, hostname and timezone are standard Raspberry Pi OS
-# settings: set them in Raspberry Pi Imager's "OS customisation" when flashing,
-# or edit user-data / network-config on this partition (cloud-init).
+# Forgot the dashboard password later on?  Create an empty file called
+# reset-password on this drive and restart the Pi.
