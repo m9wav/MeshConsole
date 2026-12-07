@@ -227,3 +227,81 @@ def test_start_and_stop_thread():
     assert sup.running
     sup.stop()
     assert not sup.running
+
+
+# ── Flapping links ────────────────────────────────────────────────
+
+def _run_flapping(backend, sup, clock, seconds, up_for):
+    """Drive a backend whose link drops `up_for` seconds after every reconnect.
+
+    Returns the monotonic times at which reconnects happened.
+    """
+    times = []
+    seen = backend.reconnects
+    dropped_at = None
+    end = clock.now + seconds
+    while clock.now < end:
+        clock.now += sup.check_interval
+        if backend.up and dropped_at is not None and clock.now >= dropped_at:
+            backend.up = False
+            dropped_at = None
+        sup.tick()
+        if backend.reconnects != seen:
+            seen = backend.reconnects
+            times.append(clock.now)
+            dropped_at = clock.now + up_for
+    return times
+
+
+def test_flapping_meshcore_is_not_reconnected_more_than_every_two_minutes():
+    b = FakeBackend("meshcore:flappy", kind=BackendType.MESHCORE, strikes=6, min_interval=30.0)
+    b.min_stable_interval = 120.0
+    sup, clock, _ = make([b])
+    b.up = True
+    sup.mark_connected(b)
+    b.up = False                       # first drop after a clean boot connect
+
+    times = _run_flapping(b, sup, clock, seconds=3600, up_for=3)
+
+    gaps = [b_ - a for a, b_ in zip(times, times[1:])]
+    assert times, "the radio must still be retried"
+    assert min(gaps) >= 120.0
+    assert len(times) <= 30            # was 120 reconnects/hour before the floor
+    # persistent flapping escalates to the suspended back-off
+    assert max(gaps) >= sup.suspended_backoff
+
+
+def test_flap_escalation_resets_after_a_stable_spell():
+    b = FakeBackend(strikes=1, min_interval=5.0)
+    sup, clock, _ = make([b])
+    b.up = True
+    sup.mark_connected(b)
+    b.up = False
+    _run_flapping(b, sup, clock, seconds=120, up_for=1)
+    assert sup.state_of(b)['attempts'] >= 2
+
+    # now it stays up: after stable_after seconds the slate is clean
+    b.up = True
+    for _ in range(int(sup.stable_after / sup.check_interval) + 2):
+        clock.now += sup.check_interval
+        sup.tick()
+    st = sup.state_of(b)
+    assert st['attempts'] == 0 and not st['down']
+
+    # and a later, isolated drop is reconnected promptly again
+    before = b.reconnects
+    b.up = False
+    clock.now += sup.check_interval
+    sup.tick()
+    assert b.reconnects == before + 1
+
+
+def test_first_drop_after_boot_connect_reconnects_without_extra_delay():
+    b = FakeBackend(strikes=1, min_interval=5.0)
+    sup, clock, _ = make([b])
+    b.up = True
+    sup.mark_connected(b)
+    b.up = False
+    clock.now += sup.check_interval
+    sup.tick()
+    assert b.reconnects == 1

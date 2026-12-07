@@ -129,6 +129,25 @@ class MeshtasticBackend(MeshBackend):
         self._interface = value
         self._connected = value is not None
 
+    def _open_interface(self, factory, **kwargs):
+        """Create a meshtastic interface in two steps so a failed connect can be cleaned up.
+
+        The library's constructors open the port, start a reader thread and
+        then wait for the radio's config.  If that wait times out the
+        constructor raises and the caller never receives the object, so the
+        port lock and the thread leak and every later attempt fails with
+        "could not exclusively lock port".  Building with ``connectNow=False``
+        lets us keep a reference first; ``connect()``'s error path closes it.
+        """
+        iface = factory(connectNow=False, **kwargs)
+        self._interface = iface
+        if hasattr(iface, 'myConnect'):         # TCP: open the socket first
+            iface.myConnect()
+        iface.connect()
+        if not getattr(iface, 'noProto', False):
+            iface.waitForConfig()
+        return iface
+
     def connect(self) -> None:
         """Establish connection to the Meshtastic device via TCP or USB."""
         try:
@@ -143,13 +162,15 @@ class MeshtasticBackend(MeshBackend):
             if self._connection_type.lower() == 'usb':
                 if self._serial_port:
                     logger.info(f"Connecting via USB to {self._serial_port}...")
-                    self._interface = meshtastic.serial_interface.SerialInterface(devPath=self._serial_port)
+                    self._open_interface(meshtastic.serial_interface.SerialInterface,
+                                         devPath=self._serial_port)
                 else:
                     logger.info("Connecting via USB (auto-detect)...")
-                    self._interface = meshtastic.serial_interface.SerialInterface()
+                    self._open_interface(meshtastic.serial_interface.SerialInterface)
             else:
                 logger.info(f"Connecting via TCP to {self._device_ip}...")
-                self._interface = meshtastic.tcp_interface.TCPInterface(hostname=self._device_ip)
+                self._open_interface(meshtastic.tcp_interface.TCPInterface,
+                                     hostname=self._device_ip)
 
             self._connected = True
             self._name_misses.clear()

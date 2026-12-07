@@ -56,6 +56,10 @@ class MeshCoreBackend(MeshBackend):
     # of failed checks and are never reconnected more often than every 30 s.
     health_strikes_required = 6
     min_reconnect_interval = 30.0
+    # After a successful reconnect, leave the radio alone this long even if the
+    # link drops again: rapid serial reconnect cycles have corrupted the flash
+    # of some boards.
+    min_stable_interval = 120.0
     _CONNECT_GRACE = 120.0
 
     def __init__(

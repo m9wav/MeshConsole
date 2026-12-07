@@ -28,6 +28,8 @@ class _State:
     reconnecting: bool = False
     down: bool = False               # currently considered down (for edge logging)
     ever_up: bool = False
+    up_since: float | None = None    # monotonic time the current healthy spell began
+    recovering: bool = False         # last came up via a reconnect, not yet proved stable
     last_error: str = ''
     thread: threading.Thread | None = field(default=None, repr=False)
 
@@ -42,6 +44,12 @@ class BackendSupervisor:
     * Reconnect attempts back off exponentially from the backend's
       ``min_reconnect_interval`` up to ``max_backoff`` (120 s), and to
       ``suspended_backoff`` (300 s) after ``suspend_after`` failures in a row.
+    * A link that comes up and drops again before it has been healthy for
+      ``stable_after`` seconds counts as a failed attempt, so a flapping radio
+      escalates through the same back-off instead of being reconnected on
+      every drop.  After a successful reconnect the backend is additionally
+      left alone for its ``min_stable_interval`` (MeshCore: 120 s) — some
+      boards corrupt their flash under rapid serial reconnect cycles.
     * Each reconnect runs on its own thread, so a radio whose TCP connect
       hangs cannot delay the health checks of the others.
     * State changes are logged once, not on every sweep.
@@ -50,6 +58,7 @@ class BackendSupervisor:
     def __init__(self, get_backends: Callable[[], list[MeshBackend]], *,
                  check_interval: float = 5.0, max_backoff: float = 120.0,
                  suspend_after: int = 10, suspended_backoff: float = 300.0,
+                 stable_after: float = 120.0,
                  on_state_change: Callable[[MeshBackend, bool], None] | None = None,
                  on_reconnected: Callable[[MeshBackend], None] | None = None,
                  on_tick: Callable[[], None] | None = None,
@@ -60,6 +69,7 @@ class BackendSupervisor:
         self.max_backoff = max_backoff
         self.suspend_after = suspend_after
         self.suspended_backoff = suspended_backoff
+        self.stable_after = stable_after
         self._on_state_change = on_state_change
         self._on_reconnected = on_reconnected
         self._on_tick = on_tick
@@ -125,6 +135,8 @@ class BackendSupervisor:
         st.strikes = st.attempts = 0
         st.down = False
         st.ever_up = True
+        st.up_since = self._clock()
+        st.recovering = False
         st.last_error = ''
         st.next_attempt = 0.0
 
@@ -147,6 +159,12 @@ class BackendSupervisor:
         if attempts >= self.suspend_after:
             return max(base, self.suspended_backoff)
         return max(base, min(self.max_backoff, base * (2 ** max(0, attempts - 1))))
+
+    def _stable_floor(self, backend: MeshBackend) -> float:
+        """Seconds a backend is left alone after a successful (re)connect."""
+        return max(0.0, float(getattr(
+            backend, 'min_stable_interval',
+            getattr(backend, 'min_reconnect_interval', 5.0))))
 
     def _notify(self, backend: MeshBackend, up: bool) -> None:
         if self._on_state_change:
@@ -174,15 +192,22 @@ class BackendSupervisor:
                 logger.debug(f"health_check raised for {backend.device_id}: {e}")
                 healthy = False
 
+            now = self._clock()
             if healthy:
                 if st.down:
                     logger.info(f"Backend {backend.device_id} is back up")
                     st.down = False
                     self._notify(backend, True)
-                st.strikes = st.attempts = 0
-                st.next_attempt = 0.0
+                if st.up_since is None:
+                    st.up_since = now
+                st.strikes = 0
                 st.ever_up = True
                 st.last_error = ''
+                # Forget past failures only once the link has proved stable;
+                # the post-reconnect floor in next_attempt is left in place.
+                if now - st.up_since >= self.stable_after:
+                    st.attempts = 0
+                    st.recovering = False
                 continue
 
             st.strikes += 1
@@ -191,9 +216,19 @@ class BackendSupervisor:
                 continue
             if not st.down:
                 st.down = True
+                flapped = (st.recovering and st.up_since is not None
+                           and now - st.up_since < self.stable_after)
+                st.up_since = None
+                if flapped:
+                    # Came up and dropped again quickly: escalate the back-off.
+                    st.attempts += 1
+                    st.next_attempt = max(
+                        st.next_attempt, now + self._backoff(backend, st.attempts))
                 logger.warning(
                     f"Backend {backend.device_id} failed {st.strikes} health check(s); "
-                    f"will reconnect")
+                    f"will reconnect"
+                    + (f" in {int(max(0, st.next_attempt - now))}s"
+                       if st.next_attempt > now else ""))
                 self._notify(backend, False)
             if self._clock() < st.next_attempt:
                 continue
@@ -241,8 +276,14 @@ class BackendSupervisor:
                 f"(next attempt in {int(delay)}s)")
         else:
             logger.info(f"Reconnected {backend.device_id}")
-            st.strikes = st.attempts = 0
-            st.next_attempt = 0.0
+            now = self._clock()
+            st.strikes = 0
+            # attempts is cleared by tick() once the link has stayed healthy
+            # for stable_after seconds; until then leave the radio alone for
+            # at least its stable floor, even if it drops again straight away.
+            st.next_attempt = now + self._stable_floor(backend)
+            st.up_since = now
+            st.recovering = True
             st.last_error = ''
             st.ever_up = True
             if st.down:

@@ -287,6 +287,9 @@ class DatabaseHandler:
         self.lock = threading.Lock()
         self._closed = False
         self._is_memory = (db_file == ':memory:' or str(db_file).startswith('file::memory:'))
+        # Bumped whenever a message is stored; lets the web layer drop cached
+        # chat answers the moment there is something new to show.
+        self.messages_generation = 0
 
         # Read-connection pool
         self._read_pool: 'queue.LifoQueue[sqlite3.Connection]' = queue.LifoQueue()
@@ -513,13 +516,21 @@ class DatabaseHandler:
             with self.lock:
                 if self._closed:
                     break
+                self._building_index = True
                 try:
                     self.cursor.execute(sql)
                     self.conn.commit()
                     created.append(name)
                 except sqlite3.Error as e:
+                    if self._prune_stop.is_set():
+                        # Interrupted by shutdown: the build rolls back and is
+                        # simply retried on the next start.
+                        logger.info(f"Index build {name} interrupted by shutdown")
+                        break
                     logger.warning(f"Could not create index {name}: {e}")
                     continue
+                finally:
+                    self._building_index = False
             elapsed = time.time() - t0
             if elapsed > 1:
                 logger.info(f"Built index {name} in {elapsed:.1f}s")
@@ -1094,6 +1105,13 @@ class DatabaseHandler:
     def stop_prune_thread(self, timeout: float = 10):
         """Signal the background maintenance threads to exit and wait for them."""
         self._prune_stop.set()
+        # A background index build on a large database can hold the writer
+        # lock for a long time; interrupt it so shutdown is never blocked.
+        if getattr(self, '_building_index', False):
+            try:
+                self.conn.interrupt()
+            except sqlite3.Error:
+                pass
         me = threading.current_thread()
         for t in (self._prune_thread, self._maint_thread):
             if t is not None and t is not me and t.is_alive():
@@ -1126,6 +1144,7 @@ class DatabaseHandler:
                     (timestamp, from_id, to_id, port_name, message, backend, device_id or '')
                 )
                 self.conn.commit()
+                self.messages_generation += 1
                 logger.debug("Message logged to database.")
             except sqlite3.Error as e:
                 logger.error(f"Failed to log message to database: {e}")
