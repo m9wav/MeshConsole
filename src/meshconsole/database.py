@@ -1,9 +1,20 @@
 """
 MeshConsole Database Handler
 ----------------------------
-Thread-safe SQLite database operations for packet and message storage.
+Thread-safe SQLite storage for packets, messages, route adjacency and the
+materialised ``nodes_live`` table.
 
-Extracted from core.py MeshtasticTool monolith.
+Concurrency model (v4.0.0):
+
+* One **writer** connection (``self.conn`` / ``self.cursor``) guarded by
+  ``self.lock``.  Every write goes through it, one commit per statement.
+* A small pool of **read-only** connections for queries.  The database runs
+  in WAL mode, so readers never wait for the writer and never hold
+  ``self.lock`` — a slow web query can no longer stall packet ingest.
+  ``:memory:`` databases cannot be shared between connections, so they fall
+  back to the writer connection under the lock.
+* Retention runs in a background thread and deletes in small batches so the
+  writer lock is only ever held for a few milliseconds at a time.
 
 Author: M9WAV
 License: MIT
@@ -11,11 +22,15 @@ License: MIT
 
 import json
 import logging
+import os
+import queue
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import quote as _url_quote
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +41,87 @@ _ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
 try:
     import zstandard as _zstd
-    _ZSTD_COMPRESSOR = _zstd.ZstdCompressor(level=3)
-    _ZSTD_DECOMPRESSOR = _zstd.ZstdDecompressor()
     ZSTD_AVAILABLE = True
 except ImportError:
-    _ZSTD_COMPRESSOR = None
-    _ZSTD_DECOMPRESSOR = None
+    _zstd = None
     ZSTD_AVAILABLE = False
     logger.info("zstandard not installed — raw_packet storage stays uncompressed")
+
+# zstandard (de)compressor objects are NOT thread-safe: sharing one between
+# threads corrupts its internal context and segfaults the interpreter.  Each
+# thread therefore gets its own lazily-created pair.
+_zstd_local = threading.local()
+
+
+def _compressor():
+    c = getattr(_zstd_local, 'compressor', None)
+    if c is None:
+        c = _zstd_local.compressor = _zstd.ZstdCompressor(level=3)
+    return c
+
+
+def _decompressor():
+    d = getattr(_zstd_local, 'decompressor', None)
+    if d is None:
+        d = _zstd_local.decompressor = _zstd.ZstdDecompressor()
+    return d
+
+
+# Hard ceiling for any caller-supplied row limit.
+MAX_QUERY_LIMIT = 5000
+
+_TEXT_PORTS = ('TEXT_MESSAGE', 'TEXT_MESSAGE_APP')
+_NODEINFO_PORTS = ('NODEINFO', 'NODEINFO_APP')
+_POSITION_PORTS = ('POSITION', 'POSITION_APP')
+_TELEMETRY_PORTS = ('TELEMETRY', 'TELEMETRY_APP')
+_BROADCAST_IDS = ('', '^all', 'broadcast', 'all')
+
+# Ports whose newest row per sender is never pruned: the node list, the map
+# and name lookups are all derived from them.
+KEEP_LATEST_PORTS = _NODEINFO_PORTS + _POSITION_PORTS
+
+# SQL form of ``is_dm_packet`` (kept in sync with it).
+_DM_SQL = (
+    "(port_name IN ('TEXT_MESSAGE','TEXT_MESSAGE_APP') "
+    "AND to_id IS NOT NULL "
+    "AND to_id NOT IN ('', '^all', 'broadcast', 'all') "
+    "AND to_id NOT LIKE 'channel:%')"
+)
+
+
+def is_dm_packet(packet, local_ids=()) -> bool:
+    """True when ``packet`` (a packet dict) is a direct text message.
+
+    A direct message is a text packet addressed to a specific node rather
+    than to a broadcast address or a channel.  This is the single predicate
+    used for hiding private messages from unauthenticated views; the same
+    rule applies to both backends.
+
+    ``local_ids`` is accepted for call-site symmetry but deliberately does
+    not narrow the result: a directed message overheard between two other
+    nodes is just as private as one addressed to us.
+    """
+    if not isinstance(packet, dict):
+        return False
+    if packet.get('port_name') not in _TEXT_PORTS:
+        return False
+    to_id = packet.get('to_id')
+    if not to_id or not isinstance(to_id, str):
+        return False
+    if to_id in _BROADCAST_IDS or to_id.startswith('channel:'):
+        return False
+    return True
+
+
+def clamp_limit(limit, default=1000, maximum=MAX_QUERY_LIMIT) -> int:
+    """Coerce a caller-supplied row limit into ``1..maximum``."""
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return default
+    if limit < 1:
+        return default if limit < 0 else 1
+    return min(limit, maximum)
 
 
 def _cutoff_iso(hours: float) -> str:
@@ -52,8 +140,8 @@ def encode_raw_packet(raw_packet) -> 'str | bytes':
     start with the zstd magic ``28 b5 2f fd`` so readers can detect them.
     """
     payload = json.dumps(raw_packet, default=str)
-    if _ZSTD_COMPRESSOR is not None:
-        return _ZSTD_COMPRESSOR.compress(payload.encode('utf-8'))
+    if ZSTD_AVAILABLE:
+        return _compressor().compress(payload.encode('utf-8'))
     return payload
 
 
@@ -61,7 +149,7 @@ def decode_raw_packet(stored) -> dict:
     """Reverse ``encode_raw_packet`` — works on TEXT, BLOB, or pre-decoded dict.
 
     Detects compressed blobs by the zstd magic bytes so legacy JSON-TEXT rows
-    still decode without a migration step.
+    still decode without a migration step.  Safe to call from any thread.
     """
     if stored is None or stored == '':
         return {}
@@ -69,45 +157,172 @@ def decode_raw_packet(stored) -> dict:
         return stored
     if isinstance(stored, (bytes, bytearray, memoryview)):
         b = bytes(stored)
-        if b[:4] == _ZSTD_MAGIC and _ZSTD_DECOMPRESSOR is not None:
+        if b[:4] == _ZSTD_MAGIC:
+            if not ZSTD_AVAILABLE:
+                logger.warning("zstd-compressed packet found but zstandard is not installed")
+                return {}
             try:
-                b = _ZSTD_DECOMPRESSOR.decompress(b)
-            except Exception:
-                pass  # corrupted frame — fall through to JSON parse
+                b = _decompressor().decompress(b)
+            except Exception as e:
+                logger.debug("Corrupt zstd frame in raw_packet: %s", e)
+                return {}
         try:
-            return json.loads(b.decode('utf-8'))
+            result = json.loads(b.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {}
+        return result if isinstance(result, dict) else {}
     if isinstance(stored, str):
         try:
-            return json.loads(stored)
+            result = json.loads(stored)
         except json.JSONDecodeError:
             return {}
+        return result if isinstance(result, dict) else {}
     return {}
+
+
+def _num(value):
+    """Return ``value`` as a float/int, or None when it is not numeric."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
+def _row_to_packet(row) -> dict:
+    """Build the web-facing packet dict from a ``packets`` row
+    ``(timestamp, from_id, to_id, port_name, payload, raw_packet, backend, device_id)``.
+    """
+    raw_packet = decode_raw_packet(row[5])
+    pkt_backend = (row[6] if len(row) > 6 else None) or 'meshtastic'
+    port = row[3]
+
+    if pkt_backend == 'meshcore':
+        from_name = raw_packet.get('adv_name', '') or raw_packet.get('name', '') or row[1]
+        to_name = row[2]
+        pkt_snr = raw_packet.get('snr') if raw_packet.get('snr') is not None else 'N/A'
+        pkt_rssi = raw_packet.get('rssi') if raw_packet.get('rssi') is not None else 'N/A'
+        pkt_hop_limit = raw_packet.get('path_len', 'N/A')
+    else:
+        from_name = raw_packet.get('fromId', row[1])
+        to_name = raw_packet.get('toId', row[2])
+        pkt_snr = raw_packet.get('rxSnr', 'N/A')
+        pkt_rssi = raw_packet.get('rxRssi', 'N/A')
+        pkt_hop_limit = raw_packet.get('hopLimit', 'N/A')
+
+    packet = {
+        'timestamp': row[0],
+        'from_id': row[1],
+        'to_id': row[2],
+        'port_name': port,
+        'payload': row[4],
+        'raw_packet': raw_packet,
+        'from_name': from_name,
+        'to_name': to_name,
+        'rssi': pkt_rssi,
+        'snr': pkt_snr,
+        'hop_limit': pkt_hop_limit,
+        'backend': pkt_backend,
+        'device_id': (row[7] if len(row) > 7 else '') or '',
+    }
+    decoded = raw_packet.get('decoded') or {}
+    if not isinstance(decoded, dict):
+        decoded = {}
+
+    if port == 'TEXT_MESSAGE_APP':
+        packet['message'] = decoded.get('text', '')
+    elif port == 'TEXT_MESSAGE':
+        # MeshCore text messages store text directly in raw_packet
+        packet['message'] = raw_packet.get('text', '') or decoded.get('text', '')
+    elif port in _POSITION_PORTS:
+        pos = decoded.get('position') or {}
+        packet['latitude'] = pos.get('latitude', pos.get('latitudeI', 0) / 1e7 if 'latitudeI' in pos else None)
+        packet['longitude'] = pos.get('longitude', pos.get('longitudeI', 0) / 1e7 if 'longitudeI' in pos else None)
+        packet['altitude'] = pos.get('altitude', 0)
+    elif port in _NODEINFO_PORTS and pkt_backend == 'meshcore':
+        lat = raw_packet.get('adv_lat') or raw_packet.get('latitude')
+        lon = raw_packet.get('adv_lon') or raw_packet.get('longitude')
+        if lat and lon:
+            packet['latitude'] = lat
+            packet['longitude'] = lon
+    elif port in _TELEMETRY_PORTS:
+        if pkt_backend == 'meshcore':
+            voltage_mv = raw_packet.get('voltage_mv', 0)
+            packet['voltage'] = voltage_mv / 1000.0 if voltage_mv else None
+        else:
+            metrics = (decoded.get('telemetry') or {}).get('deviceMetrics') or {}
+            packet['battery_level'] = metrics.get('batteryLevel')
+            packet['voltage'] = metrics.get('voltage')
+            packet['channel_util'] = metrics.get('channelUtilization')
+            uptime = metrics.get('uptimeSeconds', 0) or 0
+            packet['uptime_hours'] = uptime // 3600
+            packet['uptime_minutes'] = (uptime % 3600) // 60
+    return packet
+
+
+_PACKET_COLS = 'timestamp, from_id, to_id, port_name, payload, raw_packet, backend, device_id'
 
 
 class DatabaseHandler:
     """Handles database operations in a thread-safe manner."""
 
+    # Maximum pooled read-only connections kept open.
+    READ_POOL_SIZE = 8
+    # Below this many packets, optional indexes are simply built at startup.
+    _SMALL_DB_ROWS = 20000
+    # Indexes that are valuable but too expensive to build synchronously on a
+    # large existing database.  Built at startup on small DBs, otherwise by
+    # the background maintenance thread.
+    _LAZY_INDEXES = (
+        ('idx_packets_from_ts', 'CREATE INDEX IF NOT EXISTS idx_packets_from_ts ON packets(from_id, timestamp DESC)'),
+        ('idx_packets_to_ts', 'CREATE INDEX IF NOT EXISTS idx_packets_to_ts ON packets(to_id, timestamp DESC)'),
+        ('idx_messages_to_ts', 'CREATE INDEX IF NOT EXISTS idx_messages_to_ts ON messages(to_id, timestamp DESC)'),
+    )
+
     def __init__(self, db_file='meshtastic_messages.db'):
         self.db_file = db_file
         self.lock = threading.Lock()
+        self._closed = False
+        self._is_memory = (db_file == ':memory:' or str(db_file).startswith('file::memory:'))
+
+        # Read-connection pool
+        self._read_pool: 'queue.LifoQueue[sqlite3.Connection]' = queue.LifoQueue()
+        self._read_conns: list[sqlite3.Connection] = []
+        self._read_pool_lock = threading.Lock()
+
+        # Small TTL cache for whole-table aggregates
+        self._agg_cache: dict = {}
+        self._agg_cache_lock = threading.Lock()
+
+        # Background maintenance / retention
+        self._prune_thread = None
+        self._prune_stop = threading.Event()
+        self._maint_thread = None
+        self._retention_settings: Optional[dict] = None
+        self._last_prune_result: Optional[dict] = None
+
         self._setup_database()
         self._migrate_backend_column()
         self._migrate_device_id_column()
         self._setup_nodes_live()
-        self._prune_thread = None
-        self._prune_stop = threading.Event()
+        self._init_lazy_indexes()
+
+    # ── Setup & migrations ────────────────────────────────────────
 
     def _setup_database(self):
         """Set up SQLite database for message and packet logging."""
         try:
-            self.conn = sqlite3.connect(self.db_file, check_same_thread=False)
+            is_new = self._is_memory or not os.path.exists(self.db_file) \
+                or os.path.getsize(self.db_file) == 0
+            self.conn = sqlite3.connect(self.db_file, check_same_thread=False, timeout=30)
+            if is_new:
+                # auto_vacuum can only be chosen before the first table exists.
+                # Existing databases keep whatever they have until compact().
+                self.conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
             self.conn.execute('PRAGMA journal_mode=WAL')
             self.conn.execute('PRAGMA synchronous=NORMAL')
             self.cursor = self.conn.cursor()
 
-            # Create messages table if not exists
             self.cursor.execute('''
                 CREATE TABLE IF NOT EXISTS messages (
                     timestamp TEXT,
@@ -118,7 +333,6 @@ class DatabaseHandler:
                 )
             ''')
 
-            # Create packets table for storing all packets
             self.cursor.execute('''
                 CREATE TABLE IF NOT EXISTS packets (
                     timestamp TEXT,
@@ -130,7 +344,6 @@ class DatabaseHandler:
                 )
             ''')
 
-            # Create indexes for faster filtering
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_from_id ON packets(from_id)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_to_id ON packets(to_id)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_port_name ON packets(port_name)')
@@ -160,70 +373,64 @@ class DatabaseHandler:
             logger.info("Database initialized.")
         except sqlite3.Error as e:
             logger.error(f"Database error: {e}")
-            raise RuntimeError("Failed to initialize the database.")
+            raise RuntimeError("Failed to initialize the database.") from e
+
+    def _table_columns(self, table: str) -> list[str]:
+        self.cursor.execute(f"PRAGMA table_info({table})")
+        return [row[1] for row in self.cursor.fetchall()]
 
     def _migrate_backend_column(self):
-        """Add backend column to tables if missing (v3.0 migration)."""
+        """Add backend column to tables if missing (v3.0 migration).
+
+        A failed migration is fatal: carrying on would make every later
+        INSERT fail and silently drop all traffic.
+        """
         try:
-            # Check if backend column exists in packets table
-            self.cursor.execute("PRAGMA table_info(packets)")
-            columns = [row[1] for row in self.cursor.fetchall()]
-            if 'backend' not in columns:
+            if 'backend' not in self._table_columns('packets'):
                 logger.info("Migrating database: adding backend column to packets table")
                 self.cursor.execute("ALTER TABLE packets ADD COLUMN backend TEXT DEFAULT 'meshtastic'")
                 self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_backend ON packets(backend)')
                 self.conn.commit()
 
-            # Check if backend column exists in messages table
-            self.cursor.execute("PRAGMA table_info(messages)")
-            columns = [row[1] for row in self.cursor.fetchall()]
-            if 'backend' not in columns:
+            if 'backend' not in self._table_columns('messages'):
                 logger.info("Migrating database: adding backend column to messages table")
                 self.cursor.execute("ALTER TABLE messages ADD COLUMN backend TEXT DEFAULT 'meshtastic'")
                 self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_backend ON messages(backend)')
                 self.conn.commit()
 
             # Composite indexes for common query patterns (v3.9.0 perf)
-            # These depend on backend column existing, so they live here after migration
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_port_from_ts ON packets(port_name, from_id, timestamp DESC)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_backend_ts ON packets(backend, timestamp DESC)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_to_id ON messages(to_id)')
             self.conn.commit()
         except sqlite3.Error as e:
             logger.error(f"Database migration error: {e}")
+            raise RuntimeError(f"Database migration failed (backend column): {e}") from e
 
     def _migrate_device_id_column(self):
         """Add device_id column to tables if missing (v3.2.0 migration)."""
         try:
-            # Check if device_id column exists in packets table
-            self.cursor.execute("PRAGMA table_info(packets)")
-            columns = [row[1] for row in self.cursor.fetchall()]
-            if 'device_id' not in columns:
+            if 'device_id' not in self._table_columns('packets'):
                 logger.info("Migrating database: adding device_id column to packets table")
                 self.cursor.execute("ALTER TABLE packets ADD COLUMN device_id TEXT DEFAULT ''")
                 self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_packets_device_id ON packets(device_id)')
                 self.conn.commit()
 
-            # Check if device_id column exists in messages table
-            self.cursor.execute("PRAGMA table_info(messages)")
-            columns = [row[1] for row in self.cursor.fetchall()]
-            if 'device_id' not in columns:
+            if 'device_id' not in self._table_columns('messages'):
                 logger.info("Migrating database: adding device_id column to messages table")
                 self.cursor.execute("ALTER TABLE messages ADD COLUMN device_id TEXT DEFAULT ''")
                 self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_device_id ON messages(device_id)')
                 self.conn.commit()
         except sqlite3.Error as e:
             logger.error(f"Database device_id migration error: {e}")
+            raise RuntimeError(f"Database migration failed (device_id column): {e}") from e
 
     def _setup_nodes_live(self):
         """Materialised per-node summary table (v3.15.0).
 
-        ``_get_nodeinfo_entries`` and friends used to scan the entire packets
-        table on every cache miss. With ~3.5 k known nodes that's a lot of
-        repeated JSON parsing. This table holds one row per (full_key,
-        backend) pair and is updated incrementally by the orchestrator on
-        every NODEINFO arrival, so the hot path becomes O(nodes) instead of
-        O(packets).
+        Holds one row per (full_key, backend) pair, updated incrementally by
+        the orchestrator on every NODEINFO arrival, so node lookups are
+        O(nodes) instead of O(packets).
         """
         try:
             self.cursor.execute('''
@@ -246,6 +453,154 @@ class DatabaseHandler:
             self.conn.commit()
         except sqlite3.Error as e:
             logger.error(f"nodes_live setup error: {e}")
+            raise RuntimeError(f"Failed to create nodes_live table: {e}") from e
+
+    # ── Lazy indexes / maintenance ────────────────────────────────
+
+    def _missing_lazy_indexes(self) -> list[tuple[str, str]]:
+        with self.lock:
+            self.cursor.execute("SELECT name FROM sqlite_master WHERE type='index'")
+            existing = {r[0] for r in self.cursor.fetchall()}
+        return [(n, sql) for n, sql in self._LAZY_INDEXES if n not in existing]
+
+    def _init_lazy_indexes(self):
+        """Build the optional indexes now if the DB is small; otherwise hand
+        them to a one-shot background thread so startup stays instant."""
+        try:
+            missing = self._missing_lazy_indexes()
+            if not missing:
+                return
+            with self.lock:
+                self.cursor.execute('SELECT MAX(rowid) FROM packets')
+                approx_rows = self.cursor.fetchone()[0] or 0
+            if approx_rows <= self._SMALL_DB_ROWS:
+                self.ensure_lazy_indexes()
+                return
+        except sqlite3.Error as e:
+            logger.warning(f"Lazy index check failed: {e}")
+            return
+
+        def _later():
+            # Let the service come up and start ingesting first.
+            if self._prune_stop.wait(45):
+                return
+            self.ensure_lazy_indexes()
+
+        self._maint_thread = threading.Thread(target=_later, daemon=True, name='db-maintenance')
+        self._maint_thread.start()
+
+    def ensure_lazy_indexes(self) -> list[str]:
+        """Create any optional index that does not exist yet.
+
+        Each index is built in its own short critical section.  On a large
+        database a single build can hold the writer lock for several seconds
+        (once, ever); reads on the pooled connections are unaffected.
+        Returns the names of the indexes created.
+        """
+        created = []
+        try:
+            missing = self._missing_lazy_indexes()
+        except sqlite3.Error as e:
+            logger.warning(f"Lazy index check failed: {e}")
+            return created
+        for name, sql in missing:
+            if self._closed or self._prune_stop.is_set():
+                break
+            t0 = time.time()
+            with self.lock:
+                if self._closed:
+                    break
+                try:
+                    self.cursor.execute(sql)
+                    self.conn.commit()
+                    created.append(name)
+                except sqlite3.Error as e:
+                    logger.warning(f"Could not create index {name}: {e}")
+                    continue
+            elapsed = time.time() - t0
+            if elapsed > 1:
+                logger.info(f"Built index {name} in {elapsed:.1f}s")
+        return created
+
+    # ── Read connections ──────────────────────────────────────────
+
+    def _open_read_conn(self) -> sqlite3.Connection:
+        uri = 'file:' + _url_quote(os.path.abspath(self.db_file)) + '?mode=ro'
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=30)
+        conn.execute('PRAGMA query_only=1')
+        return conn
+
+    def _acquire_read_conn(self) -> sqlite3.Connection:
+        try:
+            return self._read_pool.get_nowait()
+        except queue.Empty:
+            pass
+        with self._read_pool_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("database is closed")
+            if len(self._read_conns) < self.READ_POOL_SIZE:
+                conn = self._open_read_conn()
+                self._read_conns.append(conn)
+                return conn
+        # Pool exhausted: wait for a connection to be returned.
+        try:
+            return self._read_pool.get(timeout=30)
+        except queue.Empty:
+            raise sqlite3.OperationalError("timed out waiting for a read connection")
+
+    @contextmanager
+    def _reader(self):
+        """Yield a cursor for read-only queries.
+
+        File databases get a pooled read-only connection (no lock, WAL
+        snapshot isolation).  In-memory databases share the writer connection
+        under ``self.lock``.  Do not nest ``_reader()`` blocks.
+        """
+        if self._is_memory:
+            with self.lock:
+                yield self.cursor
+            return
+        conn = self._acquire_read_conn()
+        cur = conn.cursor()
+        try:
+            yield cur
+        finally:
+            try:
+                cur.close()
+            except sqlite3.Error:
+                pass
+            if self._closed:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+            else:
+                self._read_pool.put(conn)
+
+    def _cached(self, key, ttl: float, compute):
+        """Tiny TTL cache for expensive whole-table aggregates.
+
+        Results are only cached when computing them was slow (>50 ms), so
+        small databases always see exact, current numbers.
+        """
+        now = time.time()
+        with self._agg_cache_lock:
+            hit = self._agg_cache.get(key)
+            if hit and now - hit[0] < ttl:
+                return hit[1]
+        t0 = time.perf_counter()
+        value = compute()
+        if time.perf_counter() - t0 < 0.05:
+            # Cheap on this database — always serve fresh numbers.
+            return value
+        with self._agg_cache_lock:
+            self._agg_cache[key] = (now, value)
+            if len(self._agg_cache) > 64:
+                for k in sorted(self._agg_cache, key=lambda k: self._agg_cache[k][0])[:16]:
+                    self._agg_cache.pop(k, None)
+        return value
+
+    # ── nodes_live ────────────────────────────────────────────────
 
     def upsert_node(self, full_key: str, backend: str, name: str = '',
                     lat: float | None = None, lon: float | None = None,
@@ -263,10 +618,13 @@ class DatabaseHandler:
         full_key = full_key.lower()
         hash_byte = full_key[:2]
         ts = timestamp or datetime.now().isoformat()
-        has_gps = int(
-            lat is not None and lon is not None
-            and abs(float(lat)) > 0.01 and abs(float(lon)) > 0.01
-        )
+        try:
+            has_gps = int(
+                lat is not None and lon is not None
+                and abs(float(lat)) > 0.01 and abs(float(lon)) > 0.01
+            )
+        except (TypeError, ValueError):
+            has_gps = 0
         with self.lock:
             try:
                 self.cursor.execute(
@@ -294,7 +652,9 @@ class DatabaseHandler:
                     )
                 else:
                     self.cursor.execute(
-                        'INSERT INTO nodes_live VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        'INSERT INTO nodes_live (full_key, backend, name, hash_byte, lat, lon, '
+                        'has_gps, nodeinfo_count, min_path_len, last_seen) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                         (full_key, backend, name, hash_byte,
                          lat if has_gps else None, lon if has_gps else None,
                          has_gps, 1, path_len, ts),
@@ -305,23 +665,18 @@ class DatabaseHandler:
 
     def fetch_nodes_live(self, backend: str | None = None) -> list[dict]:
         """Return all rows from nodes_live, optionally filtered by backend."""
-        with self.lock:
-            try:
+        sql = ('SELECT full_key, backend, name, hash_byte, lat, lon, has_gps, '
+               'nodeinfo_count, min_path_len, last_seen FROM nodes_live')
+        try:
+            with self._reader() as cur:
                 if backend:
-                    self.cursor.execute(
-                        'SELECT full_key, backend, name, hash_byte, lat, lon, has_gps, '
-                        'nodeinfo_count, min_path_len, last_seen FROM nodes_live WHERE backend=?',
-                        (backend,),
-                    )
+                    cur.execute(sql + ' WHERE backend=?', (backend,))
                 else:
-                    self.cursor.execute(
-                        'SELECT full_key, backend, name, hash_byte, lat, lon, has_gps, '
-                        'nodeinfo_count, min_path_len, last_seen FROM nodes_live'
-                    )
-                rows = self.cursor.fetchall()
-            except sqlite3.Error as e:
-                logger.error(f"fetch_nodes_live error: {e}")
-                return []
+                    cur.execute(sql)
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"fetch_nodes_live error: {e}")
+            return []
         return [
             {
                 'full_key': r[0], 'backend': r[1], 'name': r[2] or '',
@@ -339,20 +694,20 @@ class DatabaseHandler:
 
         Returns the number of distinct nodes seeded.
         """
-        with self.lock:
-            try:
-                self.cursor.execute('SELECT COUNT(*) FROM nodes_live')
-                if (self.cursor.fetchone()[0] or 0) > 0:
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT 1 FROM nodes_live LIMIT 1')
+                if cur.fetchone():
                     return 0
-                self.cursor.execute(
+                cur.execute(
                     "SELECT raw_packet, MAX(timestamp), backend, COUNT(*) "
                     "FROM packets WHERE port_name IN ('NODEINFO','NODEINFO_APP') "
                     "GROUP BY from_id, backend"
                 )
-                rows = self.cursor.fetchall()
-            except sqlite3.Error as e:
-                logger.error(f"backfill_nodes_live: query failed: {e}")
-                return 0
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"backfill_nodes_live: query failed: {e}")
+            return 0
 
         seeded = 0
         for raw, latest_ts, backend, count in rows:
@@ -391,66 +746,357 @@ class DatabaseHandler:
             logger.info(f"backfill_nodes_live: seeded {seeded} nodes from packets history")
         return seeded
 
-    def prune_old_packets(self, max_age_days: int) -> dict:
-        """Delete packets and messages older than ``max_age_days``.
+    # ── Retention ─────────────────────────────────────────────────
 
-        Returns a dict with row counts and elapsed seconds. Runs VACUUM
-        INCREMENTAL after deletion to reclaim space without locking the DB.
+    def _pragma_int(self, name: str) -> int:
+        """Read an integer PRAGMA on the writer connection (caller holds lock)."""
+        row = self.conn.execute(f'PRAGMA {name}').fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    def db_used_bytes(self) -> int:
+        """Bytes occupied by live data: (page_count - freelist_count) * page_size."""
+        with self.lock:
+            return (self._pragma_int('page_count') - self._pragma_int('freelist_count')) \
+                * self._pragma_int('page_size')
+
+    def _build_keep_set(self) -> set:
+        """Newest (port_name, from_id, timestamp) per node for the ports the
+        node list and map are derived from.  Covering-index scan."""
+        placeholders = ','.join('?' * len(KEEP_LATEST_PORTS))
+        with self._reader() as cur:
+            cur.execute(
+                f'SELECT port_name, from_id, MAX(timestamp) FROM packets '
+                f'WHERE port_name IN ({placeholders}) GROUP BY port_name, from_id',
+                KEEP_LATEST_PORTS,
+            )
+            return {(r[0], r[1], r[2]) for r in cur.fetchall()}
+
+    def _prune_batch(self, resume_ts: str, cutoff: str, keep: set, batch_rows: int):
+        """Delete one batch of packets older than ``cutoff``.
+
+        ``resume_ts`` is the last timestamp already processed, so rows that
+        were kept are never rescanned.  A batch always ends on a timestamp
+        boundary (any further rows sharing the final timestamp are pulled
+        in), which keeps the scan a plain index range walk with no sort.
+        Returns ``(deleted, kept, next_resume_ts)``; ``next_resume_ts`` is
+        None when nothing is left before the cutoff.
+        """
+        with self.lock:
+            if self._closed:
+                return 0, 0, None
+            self.cursor.execute(
+                'SELECT rowid, timestamp, port_name, from_id FROM packets '
+                'WHERE timestamp > ? AND timestamp < ? ORDER BY timestamp LIMIT ?',
+                (resume_ts, cutoff, batch_rows),
+            )
+            rows = self.cursor.fetchall()
+            if not rows:
+                return 0, 0, None
+            more = len(rows) >= batch_rows
+            last_ts = rows[-1][1]
+            if more:
+                seen = {r[0] for r in rows}
+                self.cursor.execute(
+                    'SELECT rowid, timestamp, port_name, from_id FROM packets WHERE timestamp = ?',
+                    (last_ts,),
+                )
+                rows.extend(r for r in self.cursor.fetchall() if r[0] not in seen)
+            doomed = [(r[0],) for r in rows if (r[2], r[3], r[1]) not in keep]
+            if doomed:
+                self.cursor.executemany('DELETE FROM packets WHERE rowid = ?', doomed)
+                self.conn.commit()
+        return len(doomed), len(rows) - len(doomed), (last_ts if more else None)
+
+    def _prune_until(self, cutoff: str, keep: set, batch_rows: int, pause_s: float,
+                     stop: threading.Event, stats: dict) -> None:
+        resume = ''
+        while resume is not None and not stop.is_set() and not self._closed:
+            t0 = time.perf_counter()
+            deleted, kept, resume = self._prune_batch(resume, cutoff, keep, batch_rows)
+            lock_ms = (time.perf_counter() - t0) * 1000
+            stats['deleted'] += deleted
+            stats['batches'] += 1
+            stats['max_lock_ms'] = max(stats['max_lock_ms'], lock_ms)
+            stats['_kept_seen'] = stats.get('_kept_seen', 0) + kept
+            if resume is not None and pause_s > 0 and stop.wait(pause_s):
+                break
+
+    def prune_packets(self, max_age_days: float, max_db_size_mb: float = 0, batch_rows: int = 500,
+                      pause_s: float = 0.2, stop: 'threading.Event | None' = None,
+                      min_keep_hours: float = 24) -> dict:
+        """Delete old packets in small batches.
+
+        * ``max_age_days`` > 0 removes packets older than that many days.
+        * ``max_db_size_mb`` > 0 additionally removes the oldest packets, a
+          day at a time, until live data fits in 90% of the cap — but never
+          anything newer than ``min_keep_hours``.
+
+        The newest NODEINFO / POSITION packet of every node is always kept
+        (they back the node list, map and name lookups), as are the
+        ``messages``, ``nodes_live`` and ``route_adjacency`` tables.
+
+        The writer lock is released between batches (and ``pause_s`` slept)
+        so ingest and web requests are never blocked for long.
+
+        Returns ``{'deleted', 'kept', 'batches', 'elapsed', 'max_lock_ms'}``.
+        """
+        stop = stop or self._prune_stop
+        batch_rows = max(1, min(int(batch_rows or 500), 10000))
+        stats = {'deleted': 0, 'kept': 0, 'batches': 0, 'elapsed': 0.0, 'max_lock_ms': 0.0}
+        t_start = time.time()
+        now = datetime.now()
+        try:
+            do_age = bool(max_age_days and max_age_days > 0)
+            do_size = bool(max_db_size_mb and max_db_size_mb > 0)
+            if not (do_age or do_size):
+                return stats
+            keep = self._build_keep_set()
+            stats['kept'] = len(keep)
+
+            if do_age:
+                cutoff = (now - timedelta(days=max_age_days)).isoformat()
+                self._prune_until(cutoff, keep, batch_rows, pause_s, stop, stats)
+
+            if do_size and not stop.is_set():
+                cap = int(max_db_size_mb * 1024 * 1024)
+                target = int(cap * 0.9)
+                hard_limit = now - timedelta(hours=max(0.0, min_keep_hours))
+                if self.db_used_bytes() > cap:
+                    with self._reader() as cur:
+                        cur.execute('SELECT MIN(timestamp) FROM packets')
+                        oldest = cur.fetchone()[0]
+                    try:
+                        cursor_dt = datetime.fromisoformat(oldest) if oldest else None
+                    except ValueError:
+                        cursor_dt = None
+                    while cursor_dt is not None and not stop.is_set() \
+                            and self.db_used_bytes() > target:
+                        if cursor_dt >= hard_limit:
+                            break
+                        cursor_dt = min(cursor_dt + timedelta(days=1), hard_limit)
+                        self._prune_until(cursor_dt.isoformat(), keep, batch_rows, pause_s, stop, stats)
+
+            if stats['deleted']:
+                with self._agg_cache_lock:
+                    self._agg_cache.clear()
+                self._post_prune_maintenance(stop)
+        except sqlite3.Error as e:
+            logger.error(f"prune_packets failed: {e}")
+            stats['error'] = str(e)
+        stats.pop('_kept_seen', None)
+        stats['elapsed'] = time.time() - t_start
+        stats['max_lock_ms'] = round(stats['max_lock_ms'], 1)
+        return stats
+
+    def prune_messages(self, max_age_days: float, batch_rows: int = 500, pause_s: float = 0.2,
+                       stop: 'threading.Event | None' = None) -> int:
+        """Delete messages (channel + DM history) older than ``max_age_days``.
+
+        Opt-in only — message history is kept forever unless this is called.
+        Returns the number of rows deleted.
         """
         if not max_age_days or max_age_days <= 0:
-            return {'packets_deleted': 0, 'messages_deleted': 0, 'elapsed': 0.0}
+            return 0
+        stop = stop or self._prune_stop
+        batch_rows = max(1, min(int(batch_rows or 500), 10000))
         cutoff = (datetime.now() - timedelta(days=max_age_days)).isoformat()
-        t0 = time.time()
-        with self.lock:
-            try:
-                self.cursor.execute('DELETE FROM packets WHERE timestamp < ?', (cutoff,))
-                pkts = self.cursor.rowcount
-                self.cursor.execute('DELETE FROM messages WHERE timestamp < ?', (cutoff,))
-                msgs = self.cursor.rowcount
-                self.conn.commit()
-                # WAL checkpoint then incremental vacuum (best-effort)
-                try:
-                    self.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-                    self.conn.execute('PRAGMA incremental_vacuum')
-                except sqlite3.Error:
-                    pass
-            except sqlite3.Error as e:
-                logger.error(f"prune_old_packets failed: {e}")
-                return {'packets_deleted': 0, 'messages_deleted': 0, 'elapsed': time.time() - t0, 'error': str(e)}
-        return {'packets_deleted': pkts, 'messages_deleted': msgs, 'elapsed': time.time() - t0}
+        total = 0
+        try:
+            while not stop.is_set() and not self._closed:
+                with self.lock:
+                    if self._closed:
+                        break
+                    self.cursor.execute(
+                        'DELETE FROM messages WHERE rowid IN '
+                        '(SELECT rowid FROM messages WHERE timestamp < ? LIMIT ?)',
+                        (cutoff, batch_rows),
+                    )
+                    n = self.cursor.rowcount
+                    self.conn.commit()
+                total += n
+                if n < batch_rows:
+                    break
+                if pause_s > 0 and stop.wait(pause_s):
+                    break
+        except sqlite3.Error as e:
+            logger.error(f"prune_messages failed: {e}")
+        return total
 
-    def start_prune_thread(self, max_age_days: int, interval_seconds: int = 3600):
-        """Start a daemon thread that prunes older-than-max_age_days rows
-        every ``interval_seconds``. No-op if max_age_days is falsy.
+    def _post_prune_maintenance(self, stop: 'threading.Event | None' = None) -> None:
+        """Refresh planner statistics, hand freed pages back, checkpoint."""
+        try:
+            with self.lock:
+                if self._closed:
+                    return
+                self.conn.execute('PRAGMA analysis_limit=400')
+                self.conn.execute('PRAGMA optimize')
+        except sqlite3.Error as e:
+            logger.debug(f"PRAGMA optimize failed: {e}")
+        self.reclaim_space(stop=stop)
+
+    def reclaim_space(self, max_pages: int = 2000, stop: 'threading.Event | None' = None) -> int:
+        """Return free pages to the filesystem, ``max_pages`` at a time.
+
+        Only effective when the database was created with (or compacted to)
+        ``auto_vacuum=INCREMENTAL``; otherwise freed pages simply stay on the
+        freelist for reuse and the file stops growing.  Finishes with a
+        PASSIVE WAL checkpoint (never blocks).  Returns pages released.
         """
-        if not max_age_days or max_age_days <= 0 or self._prune_thread is not None:
-            return
+        released = 0
+        try:
+            with self.lock:
+                if self._closed:
+                    return 0
+                incremental = self._pragma_int('auto_vacuum') == 2
+            while incremental and not self._closed and not (stop and stop.is_set()):
+                with self.lock:
+                    if self._closed:
+                        break
+                    free = self._pragma_int('freelist_count')
+                    if free <= 0:
+                        break
+                    self.conn.execute(f'PRAGMA incremental_vacuum({int(max_pages)})').fetchall()
+                    self.conn.commit()
+                    released += free - self._pragma_int('freelist_count')
+                time.sleep(0.01)
+            with self.lock:
+                if not self._closed:
+                    self.conn.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()
+        except sqlite3.Error as e:
+            logger.debug(f"reclaim_space: {e}")
+        return released
+
+    def compact(self) -> dict:
+        """Rewrite the database file to its minimum size (``VACUUM``) and
+        switch it to ``auto_vacuum=INCREMENTAL`` so later prunes shrink it
+        automatically.
+
+        This is an explicit, offline-style operation: it holds the writer
+        lock for its whole duration and needs free disk space of roughly the
+        size of the surviving data.  Returns ``{'before', 'after', 'elapsed'}``.
+        """
+        if self._is_memory:
+            return {'before': 0, 'after': 0, 'elapsed': 0.0}
+        t0 = time.time()
+        before = os.path.getsize(self.db_file)
+        # Pooled readers would block the VACUUM; drop them (they reopen lazily).
+        self._close_read_pool()
+        with self.lock:
+            self.conn.commit()
+            self.conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
+            self.conn.execute('VACUUM')
+            self.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+            self.conn.execute('PRAGMA optimize')
+        with self._agg_cache_lock:
+            self._agg_cache.clear()
+        after = os.path.getsize(self.db_file)
+        return {'before': before, 'after': after, 'elapsed': time.time() - t0}
+
+    def run_retention_once(self) -> dict:
+        """Run one retention cycle with the active settings (see
+        ``start_retention``).  Safe to call manually, e.g. from a CLI."""
+        s = self._retention_settings
+        if not s:
+            return {'deleted': 0, 'kept': 0, 'batches': 0, 'elapsed': 0.0,
+                    'max_lock_ms': 0.0, 'messages_deleted': 0}
+        result = self.prune_packets(
+            s['max_age_days'], max_db_size_mb=s['max_db_size_mb'],
+            batch_rows=s['batch_rows'], pause_s=s['pause_s'],
+            stop=self._prune_stop, min_keep_hours=s['min_keep_hours'],
+        )
+        result['messages_deleted'] = self.prune_messages(
+            s['messages_max_age_days'], batch_rows=s['batch_rows'],
+            pause_s=s['pause_s'], stop=self._prune_stop,
+        )
+        result['finished_at'] = datetime.now().isoformat()
+        self._last_prune_result = result
+        return result
+
+    def start_retention(self, max_age_days: float = 0, messages_max_age_days: float = 0,
+                        max_db_size_mb: float = 0, interval_seconds: int = 3600,
+                        batch_rows: int = 500, pause_s: float = 0.2,
+                        min_keep_hours: float = 24, initial_delay: float = 60) -> bool:
+        """Start the background retention thread.
+
+        Does nothing (returns False) when no limit is set or a thread is
+        already running.  The first cycle starts ``initial_delay`` seconds
+        after launch so service startup is never slowed.
+        """
+        if self._prune_thread is not None and self._prune_thread.is_alive():
+            return False
+        if not any(v and v > 0 for v in (max_age_days, messages_max_age_days, max_db_size_mb)):
+            return False
+        self._retention_settings = {
+            'max_age_days': max_age_days or 0,
+            'messages_max_age_days': messages_max_age_days or 0,
+            'max_db_size_mb': max_db_size_mb or 0,
+            'interval_seconds': max(1, int(interval_seconds or 3600)),
+            'batch_rows': batch_rows,
+            'pause_s': pause_s,
+            'min_keep_hours': min_keep_hours,
+        }
+        interval = self._retention_settings['interval_seconds']
 
         def _loop():
-            # Stagger first run so service startup isn't slowed
-            if self._prune_stop.wait(60):
+            if self._prune_stop.wait(initial_delay):
                 return
             while not self._prune_stop.is_set():
                 try:
-                    result = self.prune_old_packets(max_age_days)
-                    if result.get('packets_deleted') or result.get('messages_deleted'):
+                    self.ensure_lazy_indexes()
+                    result = self.run_retention_once()
+                    if result.get('deleted') or result.get('messages_deleted'):
                         logger.info(
-                            f"Auto-prune: removed {result['packets_deleted']} packets, "
-                            f"{result['messages_deleted']} messages older than {max_age_days}d "
-                            f"in {result['elapsed']:.1f}s"
+                            "Retention: removed %d packets (%d kept as latest node records) and "
+                            "%d messages in %.1fs, %d batches, longest lock %.0f ms",
+                            result['deleted'], result['kept'], result.get('messages_deleted', 0),
+                            result['elapsed'], result['batches'], result['max_lock_ms'],
                         )
                 except Exception as e:
-                    logger.warning(f"Auto-prune iteration failed: {e}")
-                if self._prune_stop.wait(interval_seconds):
+                    logger.warning(f"Retention cycle failed: {e}")
+                if self._prune_stop.wait(interval):
                     return
 
-        self._prune_thread = threading.Thread(target=_loop, daemon=True, name='db-prune')
+        self._prune_thread = threading.Thread(target=_loop, daemon=True, name='db-retention')
         self._prune_thread.start()
-        logger.info(f"Auto-prune thread started (max_age_days={max_age_days}, interval={interval_seconds}s)")
+        logger.info(
+            "Retention started (packets: %s days, messages: %s days, size cap: %s MB, every %ss)",
+            max_age_days or 'unlimited', messages_max_age_days or 'unlimited',
+            max_db_size_mb or 'none', interval,
+        )
+        return True
 
-    def stop_prune_thread(self):
-        """Signal the prune thread to exit (called during shutdown)."""
+    # Backward-compatible names (pre-4.0 callers) ------------------
+
+    def prune_old_packets(self, max_age_days: int) -> dict:
+        """Compatibility wrapper around :meth:`prune_packets`.
+
+        Unlike the pre-4.0 implementation this never deletes messages and
+        always keeps each node's newest NODEINFO/POSITION packet.
+        """
+        if not max_age_days or max_age_days <= 0:
+            return {'packets_deleted': 0, 'messages_deleted': 0, 'elapsed': 0.0}
+        result = self.prune_packets(max_age_days, pause_s=0)
+        out = {'packets_deleted': result['deleted'], 'messages_deleted': 0,
+               'elapsed': result['elapsed']}
+        if 'error' in result:
+            out['error'] = result['error']
+        return out
+
+    def start_prune_thread(self, max_age_days: int, interval_seconds: int = 3600):
+        """Compatibility wrapper around :meth:`start_retention`."""
+        if not max_age_days or max_age_days <= 0:
+            return
+        self.start_retention(max_age_days=max_age_days, interval_seconds=interval_seconds)
+
+    def stop_prune_thread(self, timeout: float = 10):
+        """Signal the background maintenance threads to exit and wait for them."""
         self._prune_stop.set()
+        me = threading.current_thread()
+        for t in (self._prune_thread, self._maint_thread):
+            if t is not None and t is not me and t.is_alive():
+                t.join(timeout)
+
+    # ── Writes ────────────────────────────────────────────────────
 
     def log_message(self, timestamp, from_id, to_id, port_name, message, backend='meshtastic', device_id=''):
         """Log the message to the SQLite database, skipping duplicates.
@@ -459,20 +1105,22 @@ class DatabaseHandler:
         within a 10-second window — handles the same broadcast being received
         by multiple radios on different frequencies.
         """
+        if hasattr(backend, 'value'):
+            backend = backend.value
         with self.lock:
             try:
-                # Check for duplicate within 10s window
                 cutoff = (datetime.now() - timedelta(seconds=10)).isoformat()
                 self.cursor.execute(
                     'SELECT 1 FROM messages WHERE from_id = ? AND to_id = ? AND message = ? AND timestamp >= ? LIMIT 1',
                     (from_id, to_id, message, cutoff)
                 )
                 if self.cursor.fetchone():
-                    logger.debug("Duplicate message suppressed: %s from %s", message[:30], from_id)
+                    logger.debug("Duplicate message suppressed from %s", from_id)
                     return
                 self.cursor.execute(
-                    'INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)',
-                    (timestamp, from_id, to_id, port_name, message, backend, device_id)
+                    'INSERT INTO messages (timestamp, from_id, to_id, port_name, message, backend, device_id) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    (timestamp, from_id, to_id, port_name, message, backend, device_id or '')
                 )
                 self.conn.commit()
                 logger.debug("Message logged to database.")
@@ -485,197 +1133,150 @@ class DatabaseHandler:
         Args:
             packet_data: Either a dict (legacy) or a UnifiedPacket-like object with to_dict().
         """
+        try:
+            if hasattr(packet_data, 'to_dict'):
+                d = packet_data.to_dict()
+            elif isinstance(packet_data, dict):
+                d = packet_data
+            else:
+                d = dict(packet_data)
+
+            backend = d.get('backend', 'meshtastic')
+            if hasattr(backend, 'value'):
+                backend = backend.value
+            # Serialise + compress before taking the lock.
+            row = (
+                d['timestamp'],
+                d['from_id'],
+                d['to_id'],
+                d['port_name'],
+                d.get('payload', ''),
+                encode_raw_packet(d.get('raw_packet', {})),
+                backend,
+                d.get('device_id', '') or '',
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            logger.error(f"Failed to log packet to database: malformed packet ({e})")
+            return
         with self.lock:
             try:
-                # Support both dict and dataclass-like objects
-                if hasattr(packet_data, 'to_dict'):
-                    d = packet_data.to_dict()
-                elif isinstance(packet_data, dict):
-                    d = packet_data
-                else:
-                    d = dict(packet_data)
-
-                backend = d.get('backend', 'meshtastic')
-                # If backend is an enum value, get the string
-                if hasattr(backend, 'value'):
-                    backend = backend.value
-
-                device_id = d.get('device_id', '')
-
                 self.cursor.execute(
-                    'INSERT INTO packets VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                    (
-                        d['timestamp'],
-                        d['from_id'],
-                        d['to_id'],
-                        d['port_name'],
-                        d.get('payload', ''),
-                        encode_raw_packet(d.get('raw_packet', {})),
-                        backend,
-                        device_id,
-                    )
+                    f'INSERT INTO packets ({_PACKET_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    row,
                 )
                 self.conn.commit()
                 logger.debug("Packet logged to database.")
             except sqlite3.Error as e:
                 logger.error(f"Failed to log packet to database: {e}")
 
-    def fetch_packets(self, hours=None, backend=None):
-        """Fetch packets from the database, optionally filtered by time and backend.
+    # ── Packet queries ────────────────────────────────────────────
 
-        Args:
-            hours: If specified, only return packets from the last N hours.
-            backend: If specified, only return packets from this backend.
+    def fetch_packets(self, hours=None, backend=None, limit=None):
+        """Fetch raw packet rows, newest first, optionally filtered by time
+        and backend.
+
+        Rows are ``(timestamp, from_id, to_id, port_name, payload, raw_packet,
+        backend, device_id)`` with ``raw_packet`` still encoded (use
+        ``decode_raw_packet``).  ``limit`` (optional) caps the row count.
         """
-        with self.lock:
-            conditions = []
-            params = []
+        conditions = []
+        params = []
+        if hours:
+            conditions.append('timestamp >= ?')
+            params.append(_cutoff_iso(float(hours)))
+        if backend:
+            conditions.append('backend = ?')
+            params.append(backend)
+        where_clause = ' AND '.join(conditions) if conditions else '1=1'
+        sql = f'SELECT {_PACKET_COLS} FROM packets WHERE {where_clause} ORDER BY timestamp DESC'
+        if limit is not None:
+            sql += ' LIMIT ?'
+            params.append(max(1, int(limit)))
+        with self._reader() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
 
-            if hours:
-                conditions.append('timestamp >= ?')
-                params.append(_cutoff_iso(float(hours)))
-
-            if backend:
-                conditions.append('backend = ?')
-                params.append(backend)
-
-            where_clause = ' AND '.join(conditions) if conditions else '1=1'
-
-            self.cursor.execute(
-                f'SELECT * FROM packets WHERE {where_clause} ORDER BY timestamp DESC',
-                params
-            )
-            return self.cursor.fetchall()
-
-    def fetch_packets_filtered(self, node_filter=None, port_filter=None, limit=1000, backend=None, device_id=None):
+    def fetch_packets_filtered(self, node_filter=None, port_filter=None, limit=1000, backend=None,
+                               device_id=None, include_dm=True):
         """Fetch packets from the database with optional filters.
 
         Args:
-            node_filter: If specified, only return packets where from_id or to_id matches.
-            port_filter: If specified, only return packets with matching port_name.
-            limit: Maximum number of packets to return.
-            backend: If specified, only return packets from this backend.
-            device_id: If specified, only return packets from this device.
+            node_filter: Only packets where from_id or to_id matches.
+            port_filter: Only packets with this port_name (comma-separated for several).
+            limit: Maximum number of packets (clamped to 1..5000).
+            backend: Only packets from this backend.
+            device_id: Only packets from this device.
+            include_dm: When False, direct text messages are excluded
+                (see ``is_dm_packet``).
 
         Returns:
-            List of packet dictionaries.
+            List of packet dictionaries, newest first.
         """
-        with self.lock:
-            conditions = []
-            params = []
+        limit = clamp_limit(limit)
+        conditions = []
+        params = []
 
-            if node_filter:
-                conditions.append('(from_id = ? OR to_id = ?)')
-                params.extend([node_filter, node_filter])
+        if port_filter:
+            port_values = [p.strip() for p in str(port_filter).split(',') if p.strip()]
+            if len(port_values) == 1:
+                conditions.append('port_name = ?')
+                params.append(port_values[0])
+            elif port_values:
+                placeholders = ','.join('?' * len(port_values))
+                conditions.append(f'port_name IN ({placeholders})')
+                params.extend(port_values)
 
-            if port_filter:
-                port_values = [p.strip() for p in port_filter.split(',')]
-                if len(port_values) == 1:
-                    conditions.append('port_name = ?')
-                    params.append(port_values[0])
-                else:
-                    placeholders = ','.join('?' * len(port_values))
-                    conditions.append(f'port_name IN ({placeholders})')
-                    params.extend(port_values)
+        if backend and device_id:
+            # Match by device_id OR by backend (for old packets without device_id)
+            conditions.append("(device_id = ? OR (device_id = '' AND backend = ?))")
+            params.extend([device_id, backend])
+        elif backend:
+            conditions.append('backend = ?')
+            params.append(backend)
+        elif device_id:
+            conditions.append('device_id = ?')
+            params.append(device_id)
 
-            if backend and device_id:
-                # Match by device_id OR by backend (for old packets without device_id)
-                conditions.append('(device_id = ? OR (device_id = "" AND backend = ?))')
-                params.extend([device_id, backend])
-            elif backend:
-                conditions.append('backend = ?')
-                params.append(backend)
-            elif device_id:
-                conditions.append('device_id = ?')
-                params.append(device_id)
+        if not include_dm:
+            conditions.append(f'NOT {_DM_SQL}')
 
-            where_clause = ' AND '.join(conditions) if conditions else '1=1'
-            params.append(limit)
+        extra = (' AND ' + ' AND '.join(conditions)) if conditions else ''
 
-            self.cursor.execute(
-                f'SELECT * FROM packets WHERE {where_clause} ORDER BY timestamp DESC LIMIT ?',
-                params
+        if node_filter:
+            # Two index-ordered walks (from_id / to_id) instead of an OR that
+            # reads every matching row before sorting.
+            sql = (
+                f'SELECT {_PACKET_COLS} FROM ('
+                f'  SELECT * FROM (SELECT rowid AS rid, {_PACKET_COLS} FROM packets '
+                f'    WHERE from_id = ?{extra} ORDER BY timestamp DESC LIMIT ?)'
+                f'  UNION '
+                f'  SELECT * FROM (SELECT rowid AS rid, {_PACKET_COLS} FROM packets '
+                f'    WHERE to_id = ?{extra} ORDER BY timestamp DESC LIMIT ?)'
+                f') ORDER BY timestamp DESC LIMIT ?'
             )
-            rows = self.cursor.fetchall()
+            q_params = [node_filter, *params, limit, node_filter, *params, limit, limit]
+        else:
+            where_clause = ' AND '.join(conditions) if conditions else '1=1'
+            sql = (f'SELECT {_PACKET_COLS} FROM packets WHERE {where_clause} '
+                   f'ORDER BY timestamp DESC LIMIT ?')
+            q_params = [*params, limit]
 
-            # Convert to packet dictionaries
-            packets = []
-            for row in rows:
-                try:
-                    raw_packet = decode_raw_packet(row[5])
-                    pkt_backend = row[6] if len(row) > 6 else 'meshtastic'
+        try:
+            with self._reader() as cur:
+                cur.execute(sql, q_params)
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"fetch_packets_filtered failed: {e}")
+            return []
 
-                    # Resolve from_name / to_name based on backend
-                    if pkt_backend == 'meshcore':
-                        from_name = (
-                            raw_packet.get('adv_name', '')
-                            or raw_packet.get('name', '')
-                            or row[1]
-                        )
-                        to_name = row[2]
-                        pkt_snr = raw_packet.get('snr') if raw_packet.get('snr') is not None else 'N/A'
-                        pkt_rssi = raw_packet.get('rssi') if raw_packet.get('rssi') is not None else 'N/A'
-                        pkt_hop_limit = raw_packet.get('path_len', 'N/A')
-                    else:
-                        from_name = raw_packet.get('fromId', row[1])
-                        to_name = raw_packet.get('toId', row[2])
-                        pkt_snr = raw_packet.get('rxSnr', 'N/A')
-                        pkt_rssi = raw_packet.get('rxRssi', 'N/A')
-                        pkt_hop_limit = raw_packet.get('hopLimit', 'N/A')
-
-                    packet = {
-                        'timestamp': row[0],
-                        'from_id': row[1],
-                        'to_id': row[2],
-                        'port_name': row[3],
-                        'payload': row[4],
-                        'raw_packet': raw_packet,
-                        'from_name': from_name,
-                        'to_name': to_name,
-                        'rssi': pkt_rssi,
-                        'snr': pkt_snr,
-                        'hop_limit': pkt_hop_limit,
-                        'backend': pkt_backend,
-                    }
-                    # Extract additional fields based on port type
-                    decoded = raw_packet.get('decoded', {})
-
-                    if row[3] == 'TEXT_MESSAGE_APP':
-                        packet['message'] = decoded.get('text', '')
-                    elif row[3] == 'TEXT_MESSAGE':
-                        # MeshCore text messages store text directly in raw_packet
-                        packet['message'] = raw_packet.get('text', '') or decoded.get('text', '')
-                    elif row[3] in ('POSITION_APP', 'POSITION'):
-                        pos = decoded.get('position', {})
-                        packet['latitude'] = pos.get('latitude', pos.get('latitudeI', 0) / 1e7 if 'latitudeI' in pos else None)
-                        packet['longitude'] = pos.get('longitude', pos.get('longitudeI', 0) / 1e7 if 'longitudeI' in pos else None)
-                        packet['altitude'] = pos.get('altitude', 0)
-                    elif row[3] in ('NODEINFO', 'NODEINFO_APP') and pkt_backend == 'meshcore':
-                        # MeshCore NODEINFO may carry coordinates
-                        lat = raw_packet.get('adv_lat') or raw_packet.get('latitude')
-                        lon = raw_packet.get('adv_lon') or raw_packet.get('longitude')
-                        if lat and lon:
-                            packet['latitude'] = lat
-                            packet['longitude'] = lon
-                    elif row[3] in ('TELEMETRY_APP', 'TELEMETRY'):
-                        if pkt_backend == 'meshcore':
-                            # MeshCore telemetry: voltage_mv directly in raw_packet
-                            voltage_mv = raw_packet.get('voltage_mv', 0)
-                            packet['voltage'] = voltage_mv / 1000.0 if voltage_mv else None
-                        else:
-                            metrics = decoded.get('telemetry', {}).get('deviceMetrics', {})
-                            packet['battery_level'] = metrics.get('batteryLevel')
-                            packet['voltage'] = metrics.get('voltage')
-                            packet['channel_util'] = metrics.get('channelUtilization')
-                            uptime = metrics.get('uptimeSeconds', 0)
-                            packet['uptime_hours'] = uptime // 3600
-                            packet['uptime_minutes'] = (uptime % 3600) // 60
-                    packets.append(packet)
-                except Exception as e:
-                    logger.error(f"Error processing packet row: {e}")
-                    continue
-
-            return packets
+        # Decode outside any lock.
+        packets = []
+        for row in rows:
+            try:
+                packets.append(_row_to_packet(row))
+            except Exception as e:
+                logger.error(f"Error processing packet row: {e}")
+        return packets
 
     def lookup_node_name(self, node_id):
         """Look up a node's long name from NODEINFO packets in the database.
@@ -686,32 +1287,33 @@ class DatabaseHandler:
         Returns:
             The node's long name if found, otherwise the original node_id.
         """
-        with self.lock:
-            # Find most recent NODEINFO packet from this node (both Meshtastic and MeshCore port names)
-            self.cursor.execute(
-                '''SELECT raw_packet, backend FROM packets
-                   WHERE from_id = ? AND port_name IN ('NODEINFO_APP', 'NODEINFO')
-                   ORDER BY timestamp DESC LIMIT 1''',
-                (node_id,)
-            )
-            row = self.cursor.fetchone()
-            if row and row[0]:
-                try:
-                    raw_packet = decode_raw_packet(row[0])
-                    pkt_backend = row[1] if len(row) > 1 else 'meshtastic'
-                    if pkt_backend == 'meshcore' or node_id.startswith('mc:'):
-                        # MeshCore: name stored at top level of raw_packet
-                        name = raw_packet.get('adv_name', '') or raw_packet.get('name', '')
-                        if name:
-                            return name
-                    else:
-                        # Meshtastic: name stored in decoded.user.longName
-                        long_name = raw_packet.get('decoded', {}).get('user', {}).get('longName')
-                        if long_name:
-                            return long_name
-                except Exception:
-                    pass
+        try:
+            with self._reader() as cur:
+                cur.execute(
+                    '''SELECT raw_packet, backend FROM packets
+                       WHERE from_id = ? AND port_name IN ('NODEINFO_APP', 'NODEINFO')
+                       ORDER BY timestamp DESC LIMIT 1''',
+                    (node_id,)
+                )
+                row = cur.fetchone()
+        except sqlite3.Error as e:
+            logger.error(f"lookup_node_name failed: {e}")
             return node_id
+        if row and row[0]:
+            try:
+                raw_packet = decode_raw_packet(row[0])
+                pkt_backend = row[1] if len(row) > 1 else 'meshtastic'
+                if pkt_backend == 'meshcore' or str(node_id).startswith('mc:'):
+                    name = raw_packet.get('adv_name', '') or raw_packet.get('name', '')
+                    if name:
+                        return name
+                else:
+                    long_name = raw_packet.get('decoded', {}).get('user', {}).get('longName')
+                    if long_name:
+                        return long_name
+            except Exception:
+                pass
+        return node_id
 
     def fetch_latest_per_node(self, ports, backend=None):
         """Newest packet per sending node among the given port names.
@@ -725,11 +1327,13 @@ class DatabaseHandler:
         half the table on a busy mesh.
         """
         ports = list(ports)
+        if not ports:
+            return []
         placeholders = ','.join('?' * len(ports))
         inner_filter = ' AND backend = ?' if backend else ''
         params = ports + ([backend] if backend else [])
-        with self.lock:
-            self.cursor.execute(f'''
+        with self._reader() as cur:
+            cur.execute(f'''
                 SELECT p.from_id, p.raw_packet, p.timestamp, p.backend
                 FROM (
                     SELECT port_name AS pn, from_id AS fid, MAX(timestamp) AS mts
@@ -743,7 +1347,7 @@ class DatabaseHandler:
                    AND p.timestamp = latest.mts
                 ORDER BY p.timestamp DESC
             ''', params)
-            rows = self.cursor.fetchall()
+            rows = cur.fetchall()
 
         seen = set()
         newest = []
@@ -754,33 +1358,41 @@ class DatabaseHandler:
             newest.append(row)
         return newest
 
+    # ── Statistics ────────────────────────────────────────────────
+
     def fetch_packet_stats(self, backend=None):
-        """Fetch packet statistics from the database.
+        """Fetch all-time packet statistics.
+
+        Returns ``(packet_count, node_count, port_usage)``.  These are
+        whole-table aggregates, so the result is cached for 30 seconds and
+        computed on a read connection (ingest is never blocked).  The cache
+        only engages when the query is slow, i.e. on large databases.
 
         Args:
             backend: If specified, only count packets from this backend.
         """
-        with self.lock:
-            if backend:
-                self.cursor.execute('SELECT COUNT(*) FROM packets WHERE backend = ?', (backend,))
-                packet_count = self.cursor.fetchone()[0]
-
-                self.cursor.execute('SELECT COUNT(DISTINCT from_id) FROM packets WHERE backend = ?', (backend,))
-                node_count = self.cursor.fetchone()[0]
-
-                self.cursor.execute('SELECT port_name, COUNT(*) FROM packets WHERE backend = ? GROUP BY port_name', (backend,))
-                port_usage = self.cursor.fetchall()
-            else:
-                self.cursor.execute('SELECT COUNT(*) FROM packets')
-                packet_count = self.cursor.fetchone()[0]
-
-                self.cursor.execute('SELECT COUNT(DISTINCT from_id) FROM packets')
-                node_count = self.cursor.fetchone()[0]
-
-                self.cursor.execute('SELECT port_name, COUNT(*) FROM packets GROUP BY port_name')
-                port_usage = self.cursor.fetchall()
-
+        def compute():
+            with self._reader() as cur:
+                if backend:
+                    cur.execute('SELECT COUNT(*) FROM packets WHERE backend = ?', (backend,))
+                    packet_count = cur.fetchone()[0]
+                    cur.execute('SELECT COUNT(DISTINCT from_id) FROM packets WHERE backend = ?', (backend,))
+                    node_count = cur.fetchone()[0]
+                    cur.execute('SELECT port_name, COUNT(*) FROM packets WHERE backend = ? GROUP BY port_name', (backend,))
+                    port_usage = cur.fetchall()
+                else:
+                    cur.execute('SELECT COUNT(*) FROM packets')
+                    packet_count = cur.fetchone()[0]
+                    cur.execute('SELECT COUNT(DISTINCT from_id) FROM packets')
+                    node_count = cur.fetchone()[0]
+                    cur.execute('SELECT port_name, COUNT(*) FROM packets GROUP BY port_name')
+                    port_usage = cur.fetchall()
             return packet_count, node_count, port_usage
+
+        if self._is_memory:
+            return compute()
+        packet_count, node_count, port_usage = self._cached(('packet_stats', backend), 30, compute)
+        return packet_count, node_count, list(port_usage)
 
     def fetch_hourly_stats(self, backend=None):
         """Fetch hourly packet and message counts for the last 24 hours.
@@ -788,60 +1400,276 @@ class DatabaseHandler:
         Args:
             backend: If specified, only count packets from this backend.
         """
-        with self.lock:
-            # Initialize all 24 hours with zeros
-            hourly_data = {}
-            now = datetime.now()
-            for i in range(24):
-                hour_dt = now - timedelta(hours=i)
-                hour_key = hour_dt.strftime('%Y-%m-%d %H')
-                hourly_data[hour_key] = {'packets': 0, 'messages': 0}
+        now = datetime.now()
+        hourly_data = {}
+        for i in range(24):
+            hour_key = (now - timedelta(hours=i)).strftime('%Y-%m-%d %H')
+            hourly_data[hour_key] = {'packets': 0, 'messages': 0}
 
-            # Query packets grouped by hour
-            if backend:
-                self.cursor.execute('''
-                    SELECT strftime('%Y-%m-%d %H', timestamp) as hour,
-                           COUNT(*) as packet_count,
-                           SUM(CASE WHEN port_name IN ('TEXT_MESSAGE_APP', 'TEXT_MESSAGE') THEN 1 ELSE 0 END) as message_count
-                    FROM packets
-                    WHERE timestamp >= ? AND backend = ?
-                    GROUP BY hour
-                    ORDER BY hour DESC
-                ''', (_cutoff_iso(24), backend))
+        where = 'WHERE timestamp >= ?'
+        params = [_cutoff_iso(24)]
+        if backend:
+            where += ' AND backend = ?'
+            params.append(backend)
+        with self._reader() as cur:
+            cur.execute(f'''
+                SELECT strftime('%Y-%m-%d %H', timestamp) as hour,
+                       COUNT(*) as packet_count,
+                       SUM(CASE WHEN port_name IN ('TEXT_MESSAGE_APP', 'TEXT_MESSAGE') THEN 1 ELSE 0 END) as message_count
+                FROM packets
+                {where}
+                GROUP BY hour
+                ORDER BY hour DESC
+            ''', params)
+            rows = cur.fetchall()
+
+        for row in rows:
+            if row[0] in hourly_data:
+                hourly_data[row[0]] = {'packets': row[1], 'messages': row[2]}
+
+        hours = []
+        packets = []
+        messages = []
+        for i in range(23, -1, -1):
+            hour_dt = now - timedelta(hours=i)
+            hour_key = hour_dt.strftime('%Y-%m-%d %H')
+            hours.append(hour_dt.strftime('%H:00'))
+            packets.append(hourly_data.get(hour_key, {}).get('packets', 0))
+            messages.append(hourly_data.get(hour_key, {}).get('messages', 0))
+        return hours, packets, messages
+
+    def db_info(self) -> dict:
+        """Cheap database summary for health/status pages.
+
+        ``packets`` and ``messages`` are exact ``COUNT(*)`` values, cached for
+        60 seconds on databases large enough for the count to be slow
+        (computed on a read connection); everything else is read
+        live from page counters and index endpoints.
+        """
+        info = {
+            'path': self.db_file,
+            'size_bytes': 0, 'used_bytes': 0,
+            'packets': 0, 'messages': 0,
+            'oldest_packet': None, 'newest_packet': None,
+            'auto_vacuum': 'none',
+            'retention': dict(self._retention_settings) if self._retention_settings else None,
+            'last_prune': dict(self._last_prune_result) if self._last_prune_result else None,
+        }
+        try:
+            with self.lock:
+                page_size = self._pragma_int('page_size')
+                page_count = self._pragma_int('page_count')
+                free = self._pragma_int('freelist_count')
+                av = self._pragma_int('auto_vacuum')
+            info['used_bytes'] = (page_count - free) * page_size
+            info['auto_vacuum'] = {0: 'none', 1: 'full', 2: 'incremental'}.get(av, 'none')
+            if self._is_memory:
+                info['size_bytes'] = page_count * page_size
             else:
-                self.cursor.execute('''
-                    SELECT strftime('%Y-%m-%d %H', timestamp) as hour,
-                           COUNT(*) as packet_count,
-                           SUM(CASE WHEN port_name IN ('TEXT_MESSAGE_APP', 'TEXT_MESSAGE') THEN 1 ELSE 0 END) as message_count
-                    FROM packets
-                    WHERE timestamp >= ?
-                    GROUP BY hour
-                    ORDER BY hour DESC
-                ''', (_cutoff_iso(24),))
+                size = 0
+                for suffix in ('', '-wal'):
+                    try:
+                        size += os.path.getsize(self.db_file + suffix)
+                    except OSError:
+                        pass
+                info['size_bytes'] = size
 
-            for row in self.cursor.fetchall():
-                hour_key = row[0]
-                if hour_key in hourly_data:
-                    hourly_data[hour_key] = {
-                        'packets': row[1],
-                        'messages': row[2]
+            def counts():
+                with self._reader() as cur:
+                    cur.execute('SELECT COUNT(*) FROM packets')
+                    p = cur.fetchone()[0]
+                    cur.execute('SELECT COUNT(*) FROM messages')
+                    m = cur.fetchone()[0]
+                return p, m
+
+            info['packets'], info['messages'] = (
+                counts() if self._is_memory else self._cached('db_counts', 60, counts))
+            with self._reader() as cur:
+                cur.execute('SELECT MIN(timestamp), MAX(timestamp) FROM packets')
+                row = cur.fetchone()
+            info['oldest_packet'], info['newest_packet'] = row[0], row[1]
+        except sqlite3.Error as e:
+            logger.error(f"db_info failed: {e}")
+        return info
+
+    # ── Per-node queries (v4.0.0) ─────────────────────────────────
+
+    def fetch_node_telemetry(self, node_id: str, hours: float = 24, max_points: int = 500) -> list[dict]:
+        """Time series of telemetry and signal readings for one node.
+
+        Returns points oldest-first, evenly downsampled to ``max_points``,
+        each ``{ts, battery, voltage, channel_util, air_util_tx, temperature,
+        humidity, pressure, snr, rssi}`` (None where not reported).
+
+        Meshtastic nodes report through TELEMETRY_APP packets (device and
+        environment metrics; SNR/RSSI are how well *we* heard that packet).
+        MeshCore has no periodic telemetry broadcast, so every packet heard
+        from the node contributes a signal point, plus voltage when a
+        TELEMETRY response carries it.
+        """
+        if not node_id:
+            return []
+        try:
+            hours = max(0.1, min(float(hours), 24 * 366))
+        except (TypeError, ValueError):
+            hours = 24
+        max_points = clamp_limit(max_points, default=500, maximum=5000)
+        try:
+            with self._reader() as cur:
+                cur.execute(
+                    'SELECT timestamp, port_name, raw_packet, backend FROM packets '
+                    'WHERE from_id = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT 20000',
+                    (node_id, _cutoff_iso(hours)),
+                )
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"fetch_node_telemetry failed: {e}")
+            return []
+        if not rows:
+            return []
+
+        has_mt_telemetry = any(r[1] == 'TELEMETRY_APP' for r in rows)
+        points = []
+        for ts, port, raw, backend in reversed(rows):
+            is_meshcore = (backend == 'meshcore')
+            # Meshtastic: telemetry packets only (when the node sends any);
+            # otherwise fall back to signal readings from everything heard.
+            if not is_meshcore and has_mt_telemetry and port != 'TELEMETRY_APP':
+                continue
+            rp = decode_raw_packet(raw)
+            if not rp:
+                continue
+            point = {
+                'ts': ts, 'battery': None, 'voltage': None, 'channel_util': None,
+                'air_util_tx': None, 'temperature': None, 'humidity': None,
+                'pressure': None, 'snr': None, 'rssi': None,
+            }
+            if is_meshcore:
+                point['snr'] = _num(rp.get('snr', rp.get('SNR')))
+                point['rssi'] = _num(rp.get('rssi', rp.get('RSSI')))
+                mv = _num(rp.get('voltage_mv'))
+                if mv:
+                    point['voltage'] = round(mv / 1000.0, 3)
+                point['battery'] = _num(rp.get('battery_level', rp.get('battery')))
+                point['temperature'] = _num(rp.get('temperature'))
+            else:
+                point['snr'] = _num(rp.get('rxSnr'))
+                point['rssi'] = _num(rp.get('rxRssi'))
+                decoded = rp.get('decoded') if isinstance(rp.get('decoded'), dict) else {}
+                tel = decoded.get('telemetry') if isinstance(decoded.get('telemetry'), dict) else {}
+                dm = tel.get('deviceMetrics') if isinstance(tel.get('deviceMetrics'), dict) else {}
+                em = tel.get('environmentMetrics') if isinstance(tel.get('environmentMetrics'), dict) else {}
+                point['battery'] = _num(dm.get('batteryLevel'))
+                point['voltage'] = _num(dm.get('voltage'))
+                point['channel_util'] = _num(dm.get('channelUtilization'))
+                point['air_util_tx'] = _num(dm.get('airUtilTx'))
+                point['temperature'] = _num(em.get('temperature'))
+                point['humidity'] = _num(em.get('relativeHumidity'))
+                point['pressure'] = _num(em.get('barometricPressure'))
+            if all(v is None for k, v in point.items() if k != 'ts'):
+                continue
+            points.append(point)
+
+        n = len(points)
+        if n > max_points:
+            if max_points == 1:
+                return [points[-1]]
+            step = (n - 1) / (max_points - 1)
+            points = [points[round(i * step)] for i in range(max_points)]
+        return points
+
+    def fetch_node_summary(self, node_id: str) -> dict:
+        """Summary of everything stored about one node.
+
+        Returns ``{first_seen, last_seen, packets_24h, port_counts,
+        last_position, last_nodeinfo}``.  ``port_counts`` covers the last 24
+        hours.  ``last_position`` is ``{lat, lon, alt, ts}`` or None.
+        ``last_nodeinfo`` is the newest node announcement, normalised to
+        ``{name, short_name, hw_model, role, public_key, backend, ts}`` plus
+        the backend-specific fields under ``raw``, or None.
+        """
+        summary = {
+            'first_seen': None, 'last_seen': None, 'packets_24h': 0,
+            'port_counts': {}, 'last_position': None, 'last_nodeinfo': None,
+        }
+        if not node_id:
+            return summary
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT MIN(timestamp), MAX(timestamp) FROM packets WHERE from_id = ?', (node_id,))
+                row = cur.fetchone()
+                summary['first_seen'], summary['last_seen'] = row[0], row[1]
+                if row[1] is None:
+                    return summary
+                cur.execute(
+                    'SELECT port_name, COUNT(*) FROM packets '
+                    'WHERE from_id = ? AND timestamp >= ? GROUP BY port_name',
+                    (node_id, _cutoff_iso(24)),
+                )
+                summary['port_counts'] = {r[0]: r[1] for r in cur.fetchall()}
+                summary['packets_24h'] = sum(summary['port_counts'].values())
+
+                def latest(ports):
+                    cur.execute(
+                        f"SELECT timestamp, raw_packet, backend FROM packets "
+                        f"WHERE port_name IN ({','.join('?' * len(ports))}) AND from_id = ? "
+                        f"ORDER BY timestamp DESC LIMIT 1",
+                        [*ports, node_id],
+                    )
+                    return cur.fetchone()
+
+                info_row = latest(_NODEINFO_PORTS)
+                pos_row = latest(_POSITION_PORTS)
+        except sqlite3.Error as e:
+            logger.error(f"fetch_node_summary failed: {e}")
+            return summary
+
+        if info_row:
+            ts, raw, backend = info_row
+            rp = decode_raw_packet(raw)
+            if backend == 'meshcore':
+                extra = {k: rp[k] for k in ('adv_type', 'adv_flags', 'adv_lat', 'adv_lon',
+                                            'adv_timestamp', 'path_len') if k in rp}
+                summary['last_nodeinfo'] = {
+                    'name': rp.get('adv_name') or rp.get('name') or '',
+                    'short_name': '', 'hw_model': '', 'role': '',
+                    'public_key': rp.get('adv_key') or rp.get('public_key') or '',
+                    'backend': 'meshcore', 'ts': ts, 'raw': extra,
+                }
+                lat, lon = _num(rp.get('adv_lat')), _num(rp.get('adv_lon'))
+                if lat is not None and lon is not None and (abs(lat) > 0.01 or abs(lon) > 0.01):
+                    summary['last_position'] = {'lat': lat, 'lon': lon, 'alt': None, 'ts': ts}
+            else:
+                user = (rp.get('decoded') or {}).get('user') or {}
+                extra = {k: v for k, v in user.items() if k != 'raw'}
+                summary['last_nodeinfo'] = {
+                    'name': user.get('longName') or '',
+                    'short_name': user.get('shortName') or '',
+                    'hw_model': user.get('hwModel') or '',
+                    'role': user.get('role') or '',
+                    'public_key': user.get('publicKey') or '',
+                    'backend': backend or 'meshtastic', 'ts': ts, 'raw': extra,
+                }
+
+        if pos_row:
+            ts, raw, backend = pos_row
+            rp = decode_raw_packet(raw)
+            pos = (rp.get('decoded') or {}).get('position') or {}
+            lat = _num(pos.get('latitude'))
+            lon = _num(pos.get('longitude'))
+            if lat is None and _num(pos.get('latitudeI')) is not None:
+                lat = pos['latitudeI'] / 1e7
+            if lon is None and _num(pos.get('longitudeI')) is not None:
+                lon = pos['longitudeI'] / 1e7
+            if lat is None:
+                lat, lon = _num(rp.get('latitude')), _num(rp.get('longitude'))
+            if lat is not None and lon is not None and (abs(lat) > 0.01 or abs(lon) > 0.01):
+                current = summary['last_position']
+                if current is None or (ts or '') >= (current.get('ts') or ''):
+                    summary['last_position'] = {
+                        'lat': lat, 'lon': lon, 'alt': _num(pos.get('altitude')), 'ts': ts,
                     }
-
-            # Convert to ordered lists (oldest to newest)
-            hours = []
-            packets = []
-            messages = []
-
-            for i in range(23, -1, -1):
-                hour_dt = now - timedelta(hours=i)
-                hour_key = hour_dt.strftime('%Y-%m-%d %H')
-                hour_label = hour_dt.strftime('%H:00')
-
-                hours.append(hour_label)
-                packets.append(hourly_data.get(hour_key, {}).get('packets', 0))
-                messages.append(hourly_data.get(hour_key, {}).get('messages', 0))
-
-            return hours, packets, messages
+        return summary
 
     # ── Route adjacency learning (v3.3.0) ─────────────────────────
 
@@ -872,52 +1700,50 @@ class DatabaseHandler:
         Returns:
             List of (node_hash, neighbor_hash, node_candidate, count) tuples.
         """
-        with self.lock:
-            try:
-                self.cursor.execute(
+        try:
+            with self._reader() as cur:
+                cur.execute(
                     'SELECT node_hash, neighbor_hash, node_candidate, count '
                     'FROM route_adjacency'
                 )
-                return self.cursor.fetchall()
-            except sqlite3.Error as e:
-                logger.error(f"Failed to load route adjacency: {e}")
-                return []
+                return cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load route adjacency: {e}")
+            return []
 
     # ── Network health queries (v3.11.0) ─────────────────────
 
     def fetch_network_health(self, backend=None):
         """Return network health metrics for the last hour."""
-        with self.lock:
-            try:
-                # One pass over the last hour's rows via the timestamp index.
-                # The unary plus stops SQLite picking the from_id index for the
-                # GROUP BY, which turned this into a scan of the whole table.
-                where = 'WHERE timestamp >= ?'
-                params = [_cutoff_iso(1)]
-                if backend:
-                    where += ' AND backend = ?'
-                    params.append(backend)
-
-                self.cursor.execute(
+        try:
+            # One pass over the last hour's rows via the timestamp index.
+            # The unary plus stops SQLite picking the from_id index for the
+            # GROUP BY, which turned this into a scan of the whole table.
+            where = 'WHERE timestamp >= ?'
+            params = [_cutoff_iso(1)]
+            if backend:
+                where += ' AND backend = ?'
+                params.append(backend)
+            with self._reader() as cur:
+                cur.execute(
                     f'SELECT from_id, COUNT(*) FROM packets {where} GROUP BY +from_id',
                     params,
                 )
-                per_node = self.cursor.fetchall()
-                nodes_last_hour = len(per_node)
-                packets_last_hour = sum(cnt for _, cnt in per_node)
-                busiest_node, busiest_count = max(
-                    per_node, key=lambda r: r[1], default=(None, 0))
-
-                return {
-                    'nodes_last_hour': nodes_last_hour,
-                    'packets_last_hour': packets_last_hour,
-                    'packet_rate': round(packets_last_hour / 60, 1),
-                    'busiest_node': busiest_node,
-                    'busiest_count': busiest_count,
-                }
-            except sqlite3.Error as e:
-                logger.error(f"Error fetching network health: {e}")
-                return {}
+                per_node = cur.fetchall()
+            nodes_last_hour = len(per_node)
+            packets_last_hour = sum(cnt for _, cnt in per_node)
+            busiest_node, busiest_count = max(
+                per_node, key=lambda r: r[1], default=(None, 0))
+            return {
+                'nodes_last_hour': nodes_last_hour,
+                'packets_last_hour': packets_last_hour,
+                'packet_rate': round(packets_last_hour / 60, 1),
+                'busiest_node': busiest_node,
+                'busiest_count': busiest_count,
+            }
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching network health: {e}")
+            return {}
 
     # ── Conversation queries (v3.8.0) ────────────────────────
 
@@ -929,12 +1755,11 @@ class DatabaseHandler:
         """
         if not local_node_ids:
             return []
-
-        with self.lock:
-            try:
-                placeholders = ','.join('?' * len(local_node_ids))
-                # Find all messages involving our nodes as DMs (not broadcasts)
-                self.cursor.execute(f'''
+        local_node_ids = list(local_node_ids)
+        try:
+            placeholders = ','.join('?' * len(local_node_ids))
+            with self._reader() as cur:
+                cur.execute(f'''
                     SELECT
                         CASE WHEN from_id IN ({placeholders}) THEN to_id ELSE from_id END AS other_id,
                         message,
@@ -948,34 +1773,33 @@ class DatabaseHandler:
                     GROUP BY other_id
                     ORDER BY last_ts DESC
                 ''', local_node_ids * 3)
-
-                rows = self.cursor.fetchall()
-                conversations = []
-                for row in rows:
-                    other_id = row[0]
-                    # Skip if other_id is one of our own nodes
-                    if other_id in local_node_ids:
-                        continue
-                    conversations.append({
-                        'node_id': other_id,
-                        'last_message': row[1] or '',
-                        'timestamp': row[2] or '',
-                        'backend': row[3] or '',
-                    })
-                return conversations
-            except sqlite3.Error as e:
-                logger.error(f"Error fetching conversations: {e}")
-                return []
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching conversations: {e}")
+            return []
+        conversations = []
+        for row in rows:
+            other_id = row[0]
+            if other_id in local_node_ids:
+                continue
+            conversations.append({
+                'node_id': other_id,
+                'last_message': row[1] or '',
+                'timestamp': row[2] or '',
+                'backend': row[3] or '',
+            })
+        return conversations
 
     def fetch_thread(self, node_id: str, local_node_ids: list[str] | None = None, limit: int = 50):
-        """Return messages between us and a specific node, newest first."""
+        """Return messages between us and a specific node, chronological order."""
         if not local_node_ids:
             return []
-
-        with self.lock:
-            try:
-                placeholders = ','.join('?' * len(local_node_ids))
-                self.cursor.execute(f'''
+        local_node_ids = list(local_node_ids)
+        limit = clamp_limit(limit, default=50)
+        try:
+            placeholders = ','.join('?' * len(local_node_ids))
+            with self._reader() as cur:
+                cur.execute(f'''
                     SELECT timestamp, from_id, to_id, message, backend, device_id
                     FROM messages
                     WHERE ((from_id IN ({placeholders}) AND to_id = ?)
@@ -983,30 +1807,27 @@ class DatabaseHandler:
                     ORDER BY timestamp DESC
                     LIMIT ?
                 ''', [*local_node_ids, node_id, node_id, *local_node_ids, limit])
-
-                rows = self.cursor.fetchall()
-                messages = []
-                for row in rows:
-                    messages.append({
-                        'timestamp': row[0],
-                        'from_id': row[1],
-                        'to_id': row[2],
-                        'message': row[3],
-                        'backend': row[4] if len(row) > 4 else '',
-                        'device_id': row[5] if len(row) > 5 else '',
-                        'is_self': row[1] in local_node_ids,
-                    })
-                return list(reversed(messages))  # chronological order
-            except sqlite3.Error as e:
-                logger.error(f"Error fetching thread: {e}")
-                return []
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching thread: {e}")
+            return []
+        messages = [{
+            'timestamp': row[0],
+            'from_id': row[1],
+            'to_id': row[2],
+            'message': row[3],
+            'backend': row[4] or '',
+            'device_id': row[5] or '',
+            'is_self': row[1] in local_node_ids,
+        } for row in rows]
+        return list(reversed(messages))
 
     def fetch_channel_conversations(self):
         """Return channel threads split by backend, with count (48h) and last sender."""
-        with self.lock:
-            try:
-                cutoff = (datetime.now() - timedelta(hours=48)).isoformat()
-                self.cursor.execute('''
+        try:
+            cutoff = (datetime.now() - timedelta(hours=48)).isoformat()
+            with self._reader() as cur:
+                cur.execute('''
                     SELECT to_id, backend, COUNT(*) AS msg_count, MAX(timestamp) AS last_ts
                     FROM messages
                     WHERE to_id LIKE 'channel:%'
@@ -1016,16 +1837,17 @@ class DatabaseHandler:
                     GROUP BY to_id, backend
                     ORDER BY last_ts DESC
                 ''', (cutoff,))
-                summary_rows = self.cursor.fetchall()
+                summary_rows = cur.fetchall()
                 results = []
                 for row in summary_rows:
                     to_id = row[0]
                     backend = row[1] or ''
-                    self.cursor.execute(
-                        'SELECT message, from_id FROM messages WHERE to_id = ? AND backend = ? ORDER BY timestamp DESC LIMIT 1',
-                        (to_id, backend)
+                    cur.execute(
+                        'SELECT message, from_id FROM messages WHERE to_id = ? AND backend = ? '
+                        'ORDER BY timestamp DESC LIMIT 1',
+                        (to_id, row[1])
                     )
-                    last = self.cursor.fetchone()
+                    last = cur.fetchone()
                     results.append({
                         'channel_name': to_id.replace('channel:', '', 1),
                         'channel_key': to_id,
@@ -1035,49 +1857,94 @@ class DatabaseHandler:
                         'last_sender_id': last[1] if last else '',
                         'message_count': row[2],
                     })
-                return results
-            except sqlite3.Error as e:
-                logger.error(f"Error fetching channel conversations: {e}")
-                return []
+            return results
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching channel conversations: {e}")
+            return []
 
-    def fetch_channel_messages(self, channel_name: str, limit: int = 1000, hours: int = 48, search: str | None = None, backend: str | None = None):
+    def fetch_channel_messages(self, channel_name: str, limit: int = 1000, hours: int = 48,
+                               search: str | None = None, backend: str | None = None):
         """Return messages for a specific channel, chronological order."""
-        with self.lock:
-            try:
-                channel_key = f'channel:{channel_name}'
-                cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
-                params: list = [channel_key, cutoff]
-                search_clause = ''
-                if search:
-                    search_clause = ' AND message LIKE ?'
-                    params.append(f'%{search}%')
-                if backend:
-                    search_clause += ' AND backend = ?'
-                    params.append(backend)
-                params.append(limit)
-                self.cursor.execute(f'''
+        limit = clamp_limit(limit)
+        try:
+            hours = max(0.1, min(float(hours), 24 * 3660))
+        except (TypeError, ValueError):
+            hours = 48
+        try:
+            channel_key = f'channel:{channel_name}'
+            cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+            params: list = [channel_key, cutoff]
+            clause = ''
+            if search:
+                # Literal substring match: escape LIKE wildcards in user input.
+                esc = str(search).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                clause = " AND message LIKE ? ESCAPE '\\'"
+                params.append(f'%{esc}%')
+            if backend:
+                clause += ' AND backend = ?'
+                params.append(backend)
+            params.append(limit)
+            with self._reader() as cur:
+                cur.execute(f'''
                     SELECT timestamp, from_id, to_id, message, backend, device_id
                     FROM messages
-                    WHERE to_id = ? AND timestamp >= ?{search_clause}
+                    WHERE to_id = ? AND timestamp >= ?{clause}
                     ORDER BY timestamp DESC
                     LIMIT ?
                 ''', params)
-                rows = self.cursor.fetchall()
-                return list(reversed([{
-                    'timestamp': row[0],
-                    'from_id': row[1],
-                    'to_id': row[2],
-                    'message': row[3],
-                    'backend': row[4] if len(row) > 4 else '',
-                    'device_id': row[5] if len(row) > 5 else '',
-                } for row in rows]))
-            except sqlite3.Error as e:
-                logger.error(f"Error fetching channel messages: {e}")
-                return []
+                rows = cur.fetchall()
+            return list(reversed([{
+                'timestamp': row[0],
+                'from_id': row[1],
+                'to_id': row[2],
+                'message': row[3],
+                'backend': row[4] or '',
+                'device_id': row[5] or '',
+            } for row in rows]))
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching channel messages: {e}")
+            return []
+
+    # ── Shutdown ──────────────────────────────────────────────────
+
+    def _close_read_pool(self):
+        with self._read_pool_lock:
+            conns, self._read_conns = self._read_conns, []
+        # Drain idle connections; in-use ones are closed by _reader() on
+        # return when the handler is closed, or simply dropped from tracking
+        # here (compact) and garbage-collected after their query finishes.
+        idle = []
+        while True:
+            try:
+                idle.append(self._read_pool.get_nowait())
+            except queue.Empty:
+                break
+        for c in idle:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        for c in conns:
+            if c not in idle and self._closed:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
 
     def close(self):
-        """Close the database connection."""
-        try:
-            self.conn.close()
-        except sqlite3.Error as e:
-            logger.error(f"Error closing database connection: {e}")
+        """Stop background work and close every connection.  Idempotent."""
+        if self._closed:
+            return
+        self.stop_prune_thread()
+        with self.lock:
+            self._closed = True
+            try:
+                try:
+                    self.conn.execute('PRAGMA analysis_limit=400')
+                    self.conn.execute('PRAGMA optimize')
+                except sqlite3.Error:
+                    pass
+                self.conn.close()
+            except sqlite3.Error as e:
+                logger.error(f"Error closing database connection: {e}")
+        self._close_read_pool()
