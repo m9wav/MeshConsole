@@ -12,10 +12,18 @@ License: MIT
 import argparse
 import json
 import logging
+import os
 import sys
-import time
 
 logger = logging.getLogger(__name__)
+
+
+def _version() -> str:
+    try:
+        from meshconsole import __version__
+        return __version__
+    except Exception:
+        return 'unknown'
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,7 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
-    parser.add_argument('--version', action='version', version='MeshConsole 3.9.2')
+    parser.add_argument('--version', action='version', version=f'MeshConsole {_version()}')
+    parser.add_argument('--config', metavar='PATH', default=None,
+                        help="Path to config.ini (default: $MESHCONSOLE_CONFIG, else ./config.ini). "
+                             "Relative database/log paths are then resolved next to that file.")
 
     subparsers = parser.add_subparsers(dest='command', help='Available commands')
 
@@ -75,6 +86,17 @@ def build_parser() -> argparse.ArgumentParser:
     listen_parser.add_argument('--verbose', action='store_true',
                                help="Enable verbose output")
 
+    # ── serve ─────────────────────────────────────────────────
+
+    serve_parser = subparsers.add_parser(
+        'serve', help='Run the dashboard: listen on all radios and serve the web UI '
+                      '(same as "listen --web")')
+    add_connection_args(serve_parser)
+    serve_parser.add_argument('--sender', type=str, required=False,
+                              help="Sender ID to filter messages")
+    serve_parser.add_argument('--verbose', action='store_true',
+                              help="Enable verbose output")
+
     # ── nodes ─────────────────────────────────────────────────
 
     nodes_parser = subparsers.add_parser('nodes', help='List all known nodes')
@@ -101,6 +123,19 @@ def build_parser() -> argparse.ArgumentParser:
     traceroute_parser.add_argument('--verbose', action='store_true',
                                    help="Enable verbose output")
 
+    # ── db ────────────────────────────────────────────────────
+
+    db_parser = subparsers.add_parser('db', help='Database maintenance')
+    db_sub = db_parser.add_subparsers(dest='db_command', help='Maintenance action')
+    db_sub.add_parser('info', help='Show database size, row counts and date range')
+    prune_parser = db_sub.add_parser('prune', help='Delete packets older than N days')
+    prune_parser.add_argument('--days', type=int, default=None,
+                              help="Age limit in days (default: [Database] max_age_days)")
+    prune_parser.add_argument('--messages-days', type=int, default=None,
+                              help="Age limit for stored messages "
+                                   "(default: [Database] messages_max_age_days; 0 keeps them)")
+    db_sub.add_parser('compact', help='Reclaim disk space (VACUUM); can take a while')
+
     return parser
 
 
@@ -115,10 +150,10 @@ def _parse_device_spec(spec):
         meshcore:tcp:host:port
     """
     parts = spec.split(':', 2)
-    if len(parts) < 3:
+    if len(parts) < 3 or not parts[2].strip():
         raise ValueError(f"Invalid --device format: {spec}. Expected TYPE:CONN:ADDR")
 
-    btype, conn, addr = parts[0], parts[1], parts[2]
+    btype, conn, addr = parts[0].strip().lower(), parts[1].strip().lower(), parts[2].strip()
     cfg = {
         'type': btype,
         'connection_type': conn,
@@ -149,6 +184,11 @@ def _parse_device_spec(spec):
             else:
                 cfg['tcp_host'] = addr
 
+    from meshconsole.devices import DeviceConfigError, validate_device_config
+    try:
+        validate_device_config(cfg)
+    except DeviceConfigError as e:
+        raise ValueError(f"Invalid --device {spec!r}: {e}") from None
     return cfg
 
 
@@ -167,8 +207,6 @@ def _apply_backend_env(args):
     v3.2.0: --device repeatable args are stored in MESHCONSOLE_DEVICES env var
     as JSON for the orchestrator to read.
     """
-    import os
-
     # Handle --device repeatable args (v3.2.0 multi-device)
     devices = getattr(args, 'devices', None)
     if devices:
@@ -233,91 +271,168 @@ def _apply_backend_env(args):
             os.environ['MESHCORE_TCP_HOST'] = mc_tcp
 
 
+def _make_tool(args, **extra):
+    from meshconsole.core import MeshtasticTool
+    return MeshtasticTool(
+        device_ip=getattr(args, 'ip', None),
+        serial_port=getattr(args, 'port', None),
+        connection_type='usb' if getattr(args, 'usb', False) else None,
+        verbose=getattr(args, 'verbose', False),
+        **extra,
+    )
+
+
+def _fmt_bytes(n) -> str:
+    n = float(n or 0)
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f"{n:.0f} {unit}" if unit == 'B' else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GB"
+
+
+def _db_command(args) -> int:
+    """``meshconsole db info|prune|compact`` — works without any radio."""
+    from meshconsole.config import MeshConsoleConfig
+    from meshconsole.database import DatabaseHandler
+
+    settings = MeshConsoleConfig()
+    action = getattr(args, 'db_command', None)
+    if not action:
+        print("usage: meshconsole db {info,prune,compact}")
+        return 2
+
+    db = DatabaseHandler(settings.database_file)
+    try:
+        if action == 'info':
+            if hasattr(db, 'db_info'):
+                info = db.db_info()
+            else:
+                info = {'path': os.path.abspath(settings.database_file)}
+                try:
+                    info['size_bytes'] = os.path.getsize(settings.database_file)
+                except OSError:
+                    pass
+                with db.lock:
+                    db.cursor.execute("SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM packets")
+                    count, oldest, newest = db.cursor.fetchone()
+                info.update(packets=count, oldest=oldest, newest=newest)
+            print("Database")
+            for key, value in info.items():
+                if key.endswith('_bytes'):
+                    value = _fmt_bytes(value)
+                    key = key[:-6]
+                print(f"  {key.replace('_', ' '):<18} {value}")
+            print(f"  {'retention':<18} packets {settings.db_max_age_days or 'unlimited'} days, "
+                  f"messages {settings.db_messages_max_age_days or 'unlimited'} days, "
+                  f"size cap {settings.db_max_size_mb or 'none'} MB")
+
+        elif action == 'prune':
+            days = args.days if args.days is not None else settings.db_max_age_days
+            msg_days = (args.messages_days if args.messages_days is not None
+                        else settings.db_messages_max_age_days)
+            if days is None or days <= 0:
+                print("Nothing to do: give --days N or set [Database] max_age_days.")
+                return 2
+            if hasattr(db, 'prune'):
+                result = db.prune(days, messages_max_age_days=msg_days or 0)
+            else:
+                result = db.prune_old_packets(days)
+            print(f"Pruned packets older than {days} days: {result}")
+
+        elif action == 'compact':
+            before = os.path.getsize(settings.database_file) if os.path.exists(settings.database_file) else 0
+            if hasattr(db, 'compact'):
+                db.compact()
+            else:
+                with db.lock:
+                    db.conn.commit()
+                    db.conn.execute("VACUUM")
+            after = os.path.getsize(settings.database_file) if os.path.exists(settings.database_file) else 0
+            print(f"Compacted: {_fmt_bytes(before)} -> {_fmt_bytes(after)}")
+        return 0
+    finally:
+        db.close()
+
+
 def dispatch(args):
     """Execute the CLI command described by *args*.
 
     This is separated from main() so it can be called from tests or
     alternative entry points without re-parsing sys.argv.
     """
+    # --config must be in the environment before anything reads the config.
+    config_path = getattr(args, 'config', None)
+    if config_path:
+        from meshconsole.config import ENV_CONFIG_FILE
+        if not os.path.isfile(config_path):
+            print(f"Config file not found: {config_path}", file=sys.stderr)
+            sys.exit(2)
+        os.environ[ENV_CONFIG_FILE] = os.path.abspath(config_path)
+
     # Lazy import to avoid circular imports and keep startup fast
-    from meshconsole.core import (
-        MeshtasticTool,
-        MeshtasticToolError,
-        configure_logging,
-    )
+    from meshconsole.core import MeshtasticToolError, configure_logging
 
     configure_logging()
 
-    # Bridge CLI --backend/--mc-* args into env vars for MeshtasticTool
-    _apply_backend_env(args)
+    command = args.command
+    if command is None:
+        build_parser().print_help()
+        return
 
+    if command == 'db':
+        sys.exit(_db_command(args))
+
+    # Bridge CLI --backend/--mc-* args into env vars for the orchestrator
     try:
-        if args.command == 'send':
-            conn_type = 'usb' if args.usb else None
-            tool = MeshtasticTool(
-                device_ip=args.ip, serial_port=args.port,
-                connection_type=conn_type, verbose=getattr(args, 'verbose', False)
-            )
-            tool._connect_interface()
-            tool.send_message(destination_id=args.dest, message=args.message)
-            tool.cleanup()
+        _apply_backend_env(args)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(2)
 
-        elif args.command == 'listen':
-            conn_type = 'usb' if args.usb else None
-            tool = MeshtasticTool(
-                device_ip=args.ip, serial_port=args.port,
-                connection_type=conn_type,
+    tool = None
+    try:
+        if command == 'send':
+            tool = _make_tool(args)
+            tool._connect_interface(require_connection=True)
+            tool.send_message(destination_id=args.dest, message=args.message)
+            print(f"Message sent to {args.dest}.")
+
+        elif command in ('listen', 'serve'):
+            tool = _make_tool(
+                args,
                 sender_filter=getattr(args, 'sender', None),
-                web_enabled=getattr(args, 'web', False),
-                verbose=getattr(args, 'verbose', False)
+                web_enabled=(command == 'serve') or getattr(args, 'web', False),
             )
-            tool._connect_interface()
+            # Connects the radios itself (after the web server is up).
             tool.start_listening()
 
-        elif args.command == 'nodes':
-            conn_type = 'usb' if args.usb else None
-            tool = MeshtasticTool(
-                device_ip=args.ip, serial_port=args.port,
-                connection_type=conn_type
-            )
-            tool._connect_interface()
+        elif command == 'nodes':
+            tool = _make_tool(args)
+            tool._connect_interface(require_connection=True)
             tool.list_nodes()
-            tool.cleanup()
 
-        elif args.command == 'export':
-            tool = MeshtasticTool()
+        elif command == 'export':
+            tool = _make_tool(args)
             tool.export_data(export_format=args.format)
-            tool.cleanup()
 
-        elif args.command == 'stats':
-            tool = MeshtasticTool()
+        elif command == 'stats':
+            tool = _make_tool(args)
             tool.display_stats()
-            tool.cleanup()
 
-        elif args.command == 'traceroute':
-            conn_type = 'usb' if args.usb else None
-            tool = MeshtasticTool(
-                device_ip=args.ip, serial_port=args.port,
-                connection_type=conn_type,
-                verbose=getattr(args, 'verbose', False)
-            )
+        elif command == 'traceroute':
+            tool = _make_tool(args)
             tool.is_traceroute_mode = True
-            tool._connect_interface()
-            tool.send_traceroute(destination_id=args.dest, hop_limit=args.hop_limit)
-            try:
-                timeout = 30
-                start_time = time.time()
-                while True:
-                    time.sleep(1)
-                    if tool.traceroute_completed:
-                        break
-                    if time.time() - start_time > timeout:
-                        print("Traceroute timed out.")
-                        break
-            except KeyboardInterrupt:
-                print("Traceroute interrupted by user.")
-            finally:
-                tool.cleanup()
+            tool._connect_interface(require_connection=True)
+            result = tool.run_traceroute(args.dest, hop_limit=args.hop_limit)
+            if result.get('timeout'):
+                print("Traceroute timed out.")
+            elif not result.get('success', True):
+                print(f"Traceroute failed: {result.get('error', 'unknown error')}")
+            elif result.get('backend') == 'meshcore':
+                hops = [str(h.get('node', h)) if isinstance(h, dict) else str(h)
+                        for h in (result.get('route') or [])]
+                print(f"Route to {args.dest}: {' -> '.join(hops) or '(direct)'}")
 
         else:
             build_parser().print_help()
@@ -325,13 +440,19 @@ def dispatch(args):
     except MeshtasticToolError as e:
         logger.error(f"An error occurred: {e}")
         sys.exit(1)
+    except (ConnectionError, TimeoutError, OSError) as e:
+        logger.error(f"Device error: {e}")
+        sys.exit(1)
     except KeyboardInterrupt:
         logger.info("Program interrupted by user.")
         sys.exit(0)
+    finally:
+        if tool is not None:
+            tool.cleanup()
 
 
-def cli_main():
+def cli_main(argv=None):
     """Entry point: parse args and dispatch."""
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     dispatch(args)

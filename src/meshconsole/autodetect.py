@@ -29,15 +29,24 @@ def scan_serial_ports() -> list[str]:
     """Return serial port paths that likely have LoRa devices."""
     ports = []
     for port_info in serial.tools.list_ports.comports():
-        # Skip Bluetooth ports
-        if 'bluetooth' in port_info.description.lower() or 'Bluetooth' in port_info.device:
+        description = (port_info.description or '').lower()
+        device = port_info.device or ''
+        # Skip Bluetooth ports and on-board UARTs/consoles that are never
+        # USB radios (probing them only writes noise to something else).
+        if 'bluetooth' in description or 'bluetooth' in device.lower():
             continue
-        ports.append(port_info.device)
+        if device.startswith(('/dev/ttyS', '/dev/ttyAMA', '/dev/cu.debug', '/dev/cu.wlan')):
+            continue
+        ports.append(device)
     return sorted(ports)
 
 
-def probe_meshcore(port: str, timeout: float = 6.0) -> Optional[DetectedDevice]:
-    """Try to connect to a port as MeshCore. Returns DetectedDevice or None."""
+def probe_meshcore(port: str, timeout: float = 8.0) -> Optional[DetectedDevice]:
+    """Try to connect to a port as MeshCore. Returns DetectedDevice or None.
+
+    The whole exchange (open + app-start query) shares one ``timeout`` and the
+    port is always released again, including when the probe fails.
+    """
     try:
         from meshconsole.backend.meshcore import MESHCORE_AVAILABLE
         if not MESHCORE_AVAILABLE:
@@ -52,31 +61,48 @@ def probe_meshcore(port: str, timeout: float = 6.0) -> Optional[DetectedDevice]:
         return None
 
     async def _probe():
-        mc = await asyncio.wait_for(
-            MeshCore.create_serial(port, 115200),
-            timeout=timeout
-        )
-        if mc is None:
-            return None
-        info = await mc.commands.send_appstart()
-        name = ""
-        if info and hasattr(info, 'payload') and info.payload:
-            name = info.payload.get('name', '') or info.payload.get('adv_name', '')
-        await mc.disconnect()
-        return DetectedDevice(port=port, backend_type=BackendType.MESHCORE, device_name=name)
+        mc = None
+        try:
+            mc = await MeshCore.create_serial(port, 115200)
+            if mc is None:
+                return None
+            info = await mc.commands.send_appstart()
+            if info is None or not getattr(info, 'payload', None):
+                return None
+            err = getattr(getattr(info, 'type', None), 'name', '')
+            if err == 'ERROR':
+                return None
+            payload = info.payload if isinstance(info.payload, dict) else {}
+            name = payload.get('name', '') or payload.get('adv_name', '')
+            return DetectedDevice(port=port, backend_type=BackendType.MESHCORE, device_name=name)
+        finally:
+            if mc is not None:
+                try:
+                    await asyncio.wait_for(mc.disconnect(), timeout=3)
+                except Exception:
+                    pass
 
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(_probe())
+        return loop.run_until_complete(asyncio.wait_for(_probe(), timeout=timeout))
     except Exception as e:
         logger.debug(f"MeshCore probe failed on {port}: {e}")
         return None
     finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
         loop.close()
 
 
-def probe_meshtastic(port: str, timeout: float = 10.0) -> Optional[DetectedDevice]:
-    """Try to connect to a port as Meshtastic. Returns DetectedDevice or None."""
+def probe_meshtastic(port: str, timeout: float = 15.0) -> Optional[DetectedDevice]:
+    """Try to connect to a port as Meshtastic. Returns DetectedDevice or None.
+
+    The library's constructor blocks until the device has sent its config, so
+    it runs in a helper thread that is abandoned (and its interface closed
+    when it eventually returns) if ``timeout`` expires.
+    """
     try:
         from meshconsole.backend.meshtastic import MESHTASTIC_AVAILABLE
         if not MESHTASTIC_AVAILABLE:
@@ -89,50 +115,74 @@ def probe_meshtastic(port: str, timeout: float = 10.0) -> Optional[DetectedDevic
     except ImportError:
         return None
 
-    try:
-        iface = meshtastic.serial_interface.SerialInterface(devPath=port)
-        name = ""
-        if hasattr(iface, 'myInfo') and iface.myInfo:
-            name = getattr(iface.myInfo, 'my_node_num', '')
-            if name:
-                name = f"!{name:08x}"
-        iface.close()
-        return DetectedDevice(port=port, backend_type=BackendType.MESHTASTIC, device_name=name)
-    except Exception as e:
-        logger.debug(f"Meshtastic probe failed on {port}: {e}")
+    import threading
+    box: dict = {}
+    abandoned = threading.Event()
+
+    def _open():
+        iface = None
+        try:
+            iface = meshtastic.serial_interface.SerialInterface(devPath=port)
+            name = ""
+            info = getattr(iface, 'myInfo', None)
+            num = getattr(info, 'my_node_num', None) if info is not None else None
+            if isinstance(num, int) and num:
+                name = f"!{num:08x}"
+            if info is not None:
+                box['device'] = DetectedDevice(
+                    port=port, backend_type=BackendType.MESHTASTIC, device_name=name)
+        except BaseException as e:   # the library calls sys.exit() on some errors
+            box['error'] = e
+        finally:
+            if iface is not None:
+                try:
+                    iface.close()
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_open, name=f"probe-meshtastic-{port}", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        abandoned.set()
+        logger.debug(f"Meshtastic probe timed out on {port}")
         return None
+    if 'error' in box:
+        logger.debug(f"Meshtastic probe failed on {port}: {box['error']}")
+    return box.get('device')
 
 
-def auto_detect_devices() -> list[DetectedDevice]:
-    """Scan serial ports and identify MeshCore/Meshtastic devices."""
-    ports = scan_serial_ports()
+def probe_port(port: str) -> Optional[DetectedDevice]:
+    """Identify the radio on one port: MeshCore first (fails fast), then Meshtastic."""
+    logger.info(f"Probing {port} for a mesh radio...")
+    device = probe_meshcore(port)
+    if device is None:
+        device = probe_meshtastic(port)
+    if device is not None:
+        logger.info(f"  Found {device.backend_type.value} device "
+                    f"{device.device_name or 'unnamed'} on {port}")
+    return device
+
+
+def auto_detect_devices(skip_ports=()) -> list[DetectedDevice]:
+    """Scan serial ports and identify MeshCore/Meshtastic devices.
+
+    ``skip_ports`` lists device paths that must not be touched (ports already
+    held by a running backend).
+    """
+    import os
+    skip = {os.path.realpath(p) for p in skip_ports if p}
+    ports = [p for p in scan_serial_ports() if os.path.realpath(p) not in skip]
     if not ports:
-        logger.info("No serial ports found")
+        logger.info("No serial ports to scan")
         return []
 
     logger.info(f"Scanning {len(ports)} serial port(s): {', '.join(ports)}")
     detected = []
-    used_ports = set()
-
-    # Probe MeshCore first (fails fast)
     for port in ports:
-        logger.info(f"Probing {port} for MeshCore...")
-        result = probe_meshcore(port)
-        if result:
-            logger.info(f"  Found MeshCore device: {result.device_name or 'unnamed'} on {port}")
-            detected.append(result)
-            used_ports.add(port)
-
-    # Probe remaining ports for Meshtastic
-    for port in ports:
-        if port in used_ports:
-            continue
-        logger.info(f"Probing {port} for Meshtastic...")
-        result = probe_meshtastic(port)
-        if result:
-            logger.info(f"  Found Meshtastic device: {result.device_name or 'unnamed'} on {port}")
-            detected.append(result)
-            used_ports.add(port)
+        device = probe_port(port)
+        if device:
+            detected.append(device)
 
     if not detected:
         logger.warning("No mesh devices detected on any serial port")

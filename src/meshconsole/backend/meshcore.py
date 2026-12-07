@@ -23,6 +23,13 @@ from typing import Optional, Callable
 from meshconsole.models import BackendType, ConnectionType, UnifiedPacket, UnifiedNode
 from meshconsole.backend.base import MeshBackend
 
+# How long RX_LOG_DATA signal/path data stays attributable to the event that
+# follows it.  The companion radio emits RX_LOG_DATA immediately before the
+# decoded event for the same frame; anything older belongs to another packet.
+_RX_CONTEXT_MAX_AGE = 1.5
+# How long we wait for a PATH_RESPONSE to count as the answer to our request.
+_TRACEROUTE_WINDOW = 60.0
+
 logger = logging.getLogger(__name__)
 
 # ── Import guard ──────────────────────────────────────────────────
@@ -43,6 +50,13 @@ class MeshCoreBackend(MeshBackend):
     asyncio event loop running in a background thread so that the
     sync-first MeshConsole orchestrator can call into it seamlessly.
     """
+
+    # Rapid serial reconnect cycles have corrupted the SPIFFS config store on
+    # at least one board, so MeshCore links are only declared dead after 30 s
+    # of failed checks and are never reconnected more often than every 30 s.
+    health_strikes_required = 6
+    min_reconnect_interval = 30.0
+    _CONNECT_GRACE = 120.0
 
     def __init__(
         self,
@@ -79,6 +93,10 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_rssi: Optional[float] = None # RSSI from most recent RX_LOG_DATA
         self._last_rx_path: str = ""               # Path from most recent RX_LOG_DATA
         self._last_rx_path_hash_size: int = 1
+        self._last_rx_time: float = 0.0            # monotonic time of that RX_LOG_DATA
+        self._connect_time: float = 0.0            # wall time the current connect began
+        self._pending_traceroute: tuple[str, float] | None = None  # (pubkey prefix, monotonic)
+        self._stats_cache: tuple[float, dict] = (0.0, {})
         self._connected = False
         self._local_node_id: str | None = None
         self._local_pub_key: str | None = None
@@ -151,48 +169,95 @@ class MeshCoreBackend(MeshBackend):
     def local_node_id(self) -> Optional[str]:
         return self._local_node_id
 
+    @property
+    def port_path(self) -> str:
+        return self._address if self._connection_type == ConnectionType.USB else ''
+
+    def describe(self) -> str:
+        return self._device_name or self.device_id
+
+    def health_check(self) -> bool:
+        """Healthy while connected, or while a connect/bootstrap is in flight."""
+        if self.is_connected:
+            return True
+        thread = self._thread
+        if thread is not None and thread.is_alive() and not self._connect_event.is_set():
+            return (time.time() - self._connect_time) < self._CONNECT_GRACE
+        return False
+
+    def contacts_snapshot(self) -> list[tuple[str, dict]]:
+        """Thread-safe ``[(prefix, contact), ...]`` copy of the contact table."""
+        for _ in range(5):
+            try:
+                return list(self._contacts.items())
+            except RuntimeError:  # resized mid-copy by the loop thread
+                continue
+        return []
+
     def connect(self) -> None:
         """Start the asyncio event loop in a background thread and connect."""
+        old = self._thread
+        if old is not None and old.is_alive():
+            raise ConnectionError(
+                f"MeshCore {self.device_id}: previous connection is still shutting down"
+            )
         self._connect_event.clear()
         self._connect_error = None
+        self._connect_time = time.time()
         self._thread = threading.Thread(
             target=self._run_async_loop,
-            name="meshcore-event-loop",
+            name=f"meshcore-loop-{self._device_id or self._address}",
             daemon=True,
         )
         self._thread.start()
 
         # Wait for the async connection to complete (or fail)
-        self._connect_event.wait(timeout=30)
+        if not self._connect_event.wait(timeout=45):
+            raise TimeoutError(
+                f"MeshCore {self.device_id}: no answer from {self._address or 'device'} within 45s"
+            )
         if self._connect_error:
             raise self._connect_error
 
     def disconnect(self) -> None:
         """Cleanly disconnect from the device, close the serial port, and stop the thread."""
         self._connected = False
+        loop, thread, mc = self._loop, self._thread, self._meshcore
         # Ask meshcore_py to close the serial/BLE/TCP connection
-        if self._meshcore and self._loop and self._loop.is_running():
+        if mc and loop and loop.is_running():
             try:
-                future = asyncio.run_coroutine_threadsafe(
-                    self._meshcore.disconnect(), self._loop
-                )
+                future = asyncio.run_coroutine_threadsafe(mc.disconnect(), loop)
                 future.result(timeout=5)
             except Exception as e:
                 logger.debug(f"Error during meshcore disconnect: {e}")
         # Stop the event loop
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5)
+        if loop and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=5)
         self._meshcore = None
         self._loop = None
-        self._thread = None
+        if thread and thread.is_alive():
+            # Keep the reference: connect() refuses to start a second thread on
+            # the same port until this one has really gone.
+            logger.warning(f"MeshCore {self.device_id}: connection thread did not stop within 5s")
+        else:
+            self._thread = None
         logger.info("MeshCoreBackend disconnected.")
+
+    def reconnect(self) -> None:
+        """Disconnect, give the port a moment to settle, and connect again."""
+        self.disconnect()
+        time.sleep(1)
+        self.connect()
 
     def get_nodes(self) -> dict[str, UnifiedNode]:
         """Convert the internal contacts cache to UnifiedNode objects."""
         nodes: dict[str, UnifiedNode] = {}
-        for prefix, contact in self._contacts.items():
+        for prefix, contact in self.contacts_snapshot():
             node_id = f"mc:{prefix}"
             nodes[node_id] = UnifiedNode(
                 node_id=node_id,
@@ -236,8 +301,8 @@ class MeshCoreBackend(MeshBackend):
         autoadd may have stored the contact since we last synced. Defensive
         translation of the lib's KeyError keeps the failure user-readable.
         """
-        if not self._meshcore or not self._loop:
-            raise ConnectionError("Not connected")
+        if not self.is_connected or not self._loop:
+            raise ConnectionError(f"MeshCore device {self.device_id} is not connected")
 
         prefix = destination.removeprefix("mc:")
         dest, full_key = self._resolve_send_destination(prefix)
@@ -275,12 +340,12 @@ class MeshCoreBackend(MeshBackend):
             raise
         if result is None:
             logger.warning(f"Message to {destination} sent but no ACK received (may still arrive)")
-        elif getattr(result, 'type', None) == EventType.ERROR:
+        elif self._is_error(result):
             payload = getattr(result, 'payload', 'unknown error')
             logger.error(f"Failed to send to {destination}: {payload}")
             raise RuntimeError(f"Send to {destination} failed: {payload}")
         else:
-            logger.info(f"Message delivered to {destination}: {message}")
+            logger.info(f"Message delivered to {destination} ({len(message)} chars)")
 
     def _resolve_send_destination(self, prefix: str):
         """Return (dest, full_key) for ``send_msg_with_retry``.
@@ -310,10 +375,12 @@ class MeshCoreBackend(MeshBackend):
         result = future.result(timeout=30)
         if result is None:
             logger.warning(f"Channel {channel_idx} message sent (no ACK)")
-        elif getattr(result, 'type', None) == EventType.ERROR:
-            logger.error(f"Failed to send to channel {channel_idx}: {getattr(result, 'payload', 'unknown')}")
+        elif self._is_error(result):
+            payload = getattr(result, 'payload', 'unknown')
+            logger.error(f"Failed to send to channel {channel_idx}: {payload}")
+            raise RuntimeError(f"Send to channel {channel_idx} failed: {payload}")
         else:
-            logger.info(f"Channel {channel_idx} message sent: {message}")
+            logger.info(f"Channel {channel_idx} message sent ({len(message)} chars)")
 
     def set_channel(self, channel_idx: int, channel_name: str) -> bool:
         """Set a channel name (and auto-derive key if name starts with #)."""
@@ -325,58 +392,90 @@ class MeshCoreBackend(MeshBackend):
             self._loop,
         )
         result = future.result(timeout=30)
-        if result and getattr(result, 'type', None) == EventType.ERROR:
+        if self._is_error(result):
             raise RuntimeError(f"Failed to set channel {channel_idx}: {getattr(result, 'payload', 'unknown')}")
         # Refresh channel cache
-        if 0 <= channel_idx < len(self._channels):
-            self._channels[channel_idx]['channel_name'] = channel_name
-            self._channels[channel_idx]['_resolved_name'] = channel_name
+        ch = self._channel_by_index(channel_idx)
+        if ch is None:
+            ch = {'_idx': channel_idx}
+            self._channels.append(ch)
+            self._channels.sort(key=lambda c: c.get('_idx', 0))
+        ch['channel_name'] = channel_name
+        ch['_resolved_name'] = channel_name
         logger.info(f"Channel {channel_idx} set to '{channel_name}' on {self.device_id}")
         return True
 
     def get_channels(self) -> list[dict]:
         """Return the channel list with index and name."""
         result = []
-        for idx, ch in enumerate(self._channels):
+        for pos, ch in enumerate(list(self._channels)):
+            idx = ch.get('_idx', pos)
             name = ch.get('_resolved_name', '') or f'Channel {idx}'
             if name.startswith('#'):
                 name = name[1:]
             result.append({'index': idx, 'name': name})
         return result
 
+    def _channel_by_index(self, channel_idx: int) -> dict | None:
+        """Look a channel up by its device slot, not its position in our list."""
+        for pos, ch in enumerate(list(self._channels)):
+            if ch.get('_idx', pos) == channel_idx:
+                return ch
+        return None
+
+    @staticmethod
+    def _is_error(result) -> bool:
+        err = getattr(EventType, 'ERROR', None)
+        return result is not None and err is not None and getattr(result, 'type', None) == err
+
     def send_traceroute(self, destination: str, hop_limit: int = 10) -> None:
         """Initiate path discovery to the destination."""
+        if not self.is_connected or not self._loop:
+            raise ConnectionError(f"MeshCore device {self.device_id} is not connected")
         prefix = destination.removeprefix("mc:")
         contact = self._contacts.get(prefix)
         dest = contact if contact else prefix
 
+        self._pending_traceroute = (prefix.lower(), time.monotonic())
         future = asyncio.run_coroutine_threadsafe(
             self._meshcore.commands.send_path_discovery(dest),
             self._loop,
         )
         result = future.result(timeout=30)
-        if result and getattr(result, 'type', None) == EventType.ERROR:
-            logger.error(f"Path discovery failed for {destination}: {getattr(result, 'payload', 'unknown')}")
-        else:
-            logger.info(f"Path discovery sent to {destination} (result: {getattr(result, 'type', 'unknown')})")
-            logger.info(f"Waiting for PATH_RESPONSE event from {destination}...")
+        if self._is_error(result):
+            self._pending_traceroute = None
+            payload = getattr(result, 'payload', 'unknown')
+            logger.error(f"Path discovery failed for {destination}: {payload}")
+            raise RuntimeError(f"Path discovery to {destination} failed: {payload}")
+        logger.info(f"Path discovery sent to {destination}; waiting for PATH_RESPONSE")
 
     def get_device_stats(self) -> dict:
-        """Return device radio/packet/core stats for telemetry display."""
-        if not self._meshcore or not self._loop:
+        """Return device radio/packet/core stats for telemetry display.
+
+        Results are cached for 10 s and the three queries share one 6 s
+        budget, so a slow radio cannot hold a web request for 45 s.
+        """
+        if not self.is_connected or not self._loop:
             return {}
-        import asyncio
+        cached_at, cached = self._stats_cache
+        if time.monotonic() - cached_at < 10:
+            return dict(cached)
         stats = {}
+        deadline = time.monotonic() + 6
         for cmd_name, key in [('get_stats_radio', 'radio'), ('get_stats_packets', 'packets'), ('get_stats_core', 'core')]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                break
             try:
                 cmd = getattr(self._meshcore.commands, cmd_name, None)
                 if cmd:
-                    result = asyncio.run_coroutine_threadsafe(cmd(), self._loop).result(timeout=5)
-                    if result and result.payload:
+                    result = asyncio.run_coroutine_threadsafe(cmd(), self._loop).result(timeout=min(3, remaining))
+                    if result and result.payload and not self._is_error(result):
                         stats[key] = result.payload
             except Exception:
                 pass
-        return stats
+        self._stats_cache = (time.monotonic(), stats)
+        return dict(stats)
 
     def send_advertisement(self, flood: bool = False) -> str:
         """Send a device advertisement, optionally as a flood.
@@ -397,7 +496,7 @@ class MeshCoreBackend(MeshBackend):
         result = future.result(timeout=15)
         if result is None:
             return "No response from device"
-        if getattr(result, "type", None) == EventType.ERROR:
+        if self._is_error(result):
             return f"Error: {getattr(result, 'payload', 'unknown')}"
         logger.info(f"Advertisement sent (flood={flood}) from {self._device_name}")
         return "ok"
@@ -420,24 +519,47 @@ class MeshCoreBackend(MeshBackend):
 
     def _run_async_loop(self):
         """Run the async event loop in a dedicated thread."""
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        me = threading.current_thread()
         try:
-            self._loop.run_until_complete(self._async_connect())
-        except Exception as exc:
-            self._connect_error = exc
+            try:
+                loop.run_until_complete(self._async_connect())
+            except Exception as exc:
+                mc = self._meshcore
+                if mc is not None:
+                    # Release the serial port / socket we may have opened.
+                    try:
+                        loop.run_until_complete(asyncio.wait_for(mc.disconnect(), timeout=5))
+                    except Exception:
+                        pass
+                if self._thread is me:
+                    self._meshcore = None
+                    self._connected = False
+                self._connect_error = exc
+                self._connect_event.set()
+                return
             self._connect_event.set()
-            return
-        self._connect_event.set()
-        try:
-            self._loop.run_forever()
-        except Exception as exc:
-            logger.error(f"MeshCore event loop error: {exc}")
+            try:
+                loop.run_forever()
+            except Exception as exc:
+                logger.error(f"MeshCore event loop error: {exc}")
         finally:
-            self._connected = False
+            # A stale thread from an earlier connection must not knock out the
+            # connection that replaced it.
+            if self._thread is me:
+                self._connected = False
+                if self._loop is loop:
+                    self._loop = None
+            try:
+                loop.close()
+            except Exception:
+                pass
 
     async def _async_connect(self):
         """Establish the async connection to a MeshCore device."""
+        self_info = None
         if self._connection_type == ConnectionType.BLE:
             self._meshcore = await MeshCore.create_ble(
                 self._address, pin=self._pin
@@ -448,7 +570,7 @@ class MeshCoreBackend(MeshBackend):
             from meshcore import SerialConnection as _SerialCx
             cx = _SerialCx(self._address, 115200)
             self._meshcore = MeshCore(cx, default_timeout=15)
-            await self._meshcore.connect()
+            self_info = await self._meshcore.connect()
         elif self._connection_type == ConnectionType.TCP:
             self._meshcore = await MeshCore.create_tcp(
                 self._address, self._port or 4000
@@ -466,13 +588,27 @@ class MeshCoreBackend(MeshBackend):
         # Mark connected early so the health check grace period protects
         # the bootstrap config phase from being killed prematurely
         self._connected = True
-        self._connect_time = time.time()
 
         # Initialize device state — subscribe to events AFTER bootstrap
         # to avoid DISCONNECTED events killing the connection during config
-        self_info = await self._meshcore.commands.send_appstart()
+        def _answered(res) -> bool:
+            return bool(res is not None and not self._is_error(res)
+                        and getattr(res, "payload", None))
+
+        if not _answered(self_info):
+            # Either the transport did not run appstart itself (BLE/TCP) or
+            # the board was slow after a cold boot: ask (again).
+            self_info = await self._meshcore.commands.send_appstart()
         logger.debug(f"send_appstart result type: {getattr(self_info, 'type', None)}")
-        if self_info and hasattr(self_info, "payload") and self_info.payload:
+        if not _answered(self_info) and not self._load_bootstrap_config():
+            # No self-info and nothing to bootstrap it with: this is not a
+            # responsive MeshCore companion radio.  Fail the connect so the
+            # supervisor retries with backoff instead of reporting a dead
+            # device as connected forever.
+            raise ConnectionError(
+                f"MeshCore device at {self._address} did not answer the app-start query"
+            )
+        if _answered(self_info):
             info = self_info.payload
             # meshcore_py may use different key names — try common variants
             self._local_pub_key = (
@@ -553,15 +689,14 @@ class MeshCoreBackend(MeshBackend):
         if contacts_result and hasattr(contacts_result, "payload") and contacts_result.payload:
             contacts_dict = contacts_result.payload
             if isinstance(contacts_dict, dict):
-                for pub_key, contact in contacts_dict.items():
+                for pub_key, contact in list(contacts_dict.items()):
                     # meshcore_py uses 'public_key' and full hex key as dict key
                     prefix = pub_key[:12] if pub_key else ""
                     if prefix:
+                        contact = dict(contact)
                         contact["_full_pub_key"] = pub_key
                         self._contacts[prefix] = contact
-                        self._contacts_generation += 1
-                        name = contact.get("adv_name", "")
-                        logger.debug(f"Loaded contact: {name or prefix} ({prefix})")
+                self._contacts_generation += 1
 
         logger.info(f"Loaded {len(self._contacts)} contacts from device")
 
@@ -571,10 +706,13 @@ class MeshCoreBackend(MeshBackend):
             try:
                 ch_result = await self._meshcore.commands.get_channel(idx)
                 if ch_result and hasattr(ch_result, "payload") and ch_result.payload:
-                    ch_info = ch_result.payload
+                    if self._is_error(ch_result):
+                        continue
+                    ch_info = dict(ch_result.payload)
                     # meshcore_py uses 'channel_name' not 'name'
                     ch_name = ch_info.get("channel_name", "") or ch_info.get("name", "")
                     ch_info["_resolved_name"] = ch_name
+                    ch_info["_idx"] = idx
                     self._channels.append(ch_info)
                     if ch_name:
                         logger.debug(f"Channel {idx}: {ch_name}")
@@ -587,7 +725,6 @@ class MeshCoreBackend(MeshBackend):
         await self._meshcore.start_auto_message_fetching()
 
         self._connected = True
-        self._connect_time = time.time()
         logger.info(
             f"MeshCore connected via {self._connection_type.value} "
             f"(node: {self._local_node_id})"
@@ -609,17 +746,18 @@ class MeshCoreBackend(MeshBackend):
         )
         pubkey_prefix = payload.get("pubkey_prefix", "unknown")
 
-        # Enrich payload with cached RX signal data
-        snr = payload.get("snr") or self._last_rx_snr
-        rssi = payload.get("rssi") or self._last_rx_rssi
+        # Enrich payload with the RX context of the frame that carried it
+        rx_snr, rx_rssi, rx_path, rx_hash_size = self._take_rx_context()
+        snr = payload.get("snr") or rx_snr
+        rssi = payload.get("rssi") or rx_rssi
         enriched = dict(payload)
         if snr is not None:
             enriched["snr"] = snr
         if rssi is not None:
             enriched["rssi"] = rssi
-        if self._last_rx_path:
-            enriched.setdefault("path", self._last_rx_path)
-            enriched.setdefault("path_hash_size", self._last_rx_path_hash_size)
+        if rx_path:
+            enriched.setdefault("path", rx_path)
+            enriched.setdefault("path_hash_size", rx_hash_size)
 
         packet = UnifiedPacket(
             timestamp=timestamp,
@@ -635,8 +773,6 @@ class MeshCoreBackend(MeshBackend):
             hop_limit=payload.get("path_len"),
             raw_packet=enriched,
         )
-        self._last_rx_snr = None
-        self._last_rx_rssi = None
         self._emit_packet(packet)
 
     async def _on_channel_message(self, event):
@@ -648,11 +784,8 @@ class MeshCoreBackend(MeshBackend):
         )
 
         channel_idx = payload.get("channel_idx", 0)
-        channel_name = (
-            self._channels[channel_idx].get("_resolved_name", f"ch{channel_idx}")
-            if channel_idx < len(self._channels)
-            else f"ch{channel_idx}"
-        )
+        ch = self._channel_by_index(channel_idx)
+        channel_name = (ch.get("_resolved_name") if ch else "") or f"ch{channel_idx}"
         # Strip # prefix — MeshCore uses it for auto-key derivation but
         # the display name should be consistent (e.g. "Public" not "#Public")
         if channel_name.startswith('#'):
@@ -675,8 +808,9 @@ class MeshCoreBackend(MeshBackend):
                     from_name = embedded_name
                     from_id = embedded_name
 
-        snr = payload.get("snr") or self._last_rx_snr
-        rssi = payload.get("rssi") or self._last_rx_rssi
+        rx_snr, rx_rssi, _rx_path, _rx_hs = self._take_rx_context()
+        snr = payload.get("snr") or rx_snr
+        rssi = payload.get("rssi") or rx_rssi
         enriched = dict(payload)
         if snr is not None:
             enriched["snr"] = snr
@@ -696,8 +830,6 @@ class MeshCoreBackend(MeshBackend):
             rssi=rssi,
             raw_packet=enriched,
         )
-        self._last_rx_snr = None
-        self._last_rx_rssi = None
         self._emit_packet(packet)
 
     async def _on_advertisement(self, event):
@@ -749,10 +881,11 @@ class MeshCoreBackend(MeshBackend):
             enriched_raw["snr"] = snr
         if rssi is not None:
             enriched_raw["rssi"] = rssi
-        if self._last_rx_path:
-            enriched_raw["path"] = self._last_rx_path
-            enriched_raw["path_hash_size"] = self._last_rx_path_hash_size
-            enriched_raw["path_len"] = len(self._last_rx_path) // max(1, self._last_rx_path_hash_size * 2)
+        _s, _r, rx_path, rx_hash_size = self._take_rx_context()
+        if rx_path:
+            enriched_raw["path"] = rx_path
+            enriched_raw["path_hash_size"] = rx_hash_size
+            enriched_raw["path_len"] = len(rx_path) // max(1, rx_hash_size * 2)
 
         packet = UnifiedPacket(
             timestamp=datetime.now().isoformat(),
@@ -772,7 +905,7 @@ class MeshCoreBackend(MeshBackend):
         )
 
         # Update contacts cache
-        self._contacts[prefix] = {
+        self._store_contact(prefix, {
             **existing,
             "pub_key_prefix": prefix,
             "adv_name": adv_name,
@@ -780,8 +913,7 @@ class MeshCoreBackend(MeshBackend):
             "adv_lat": latitude,
             "adv_lon": longitude,
             "last_seen": datetime.now().isoformat(),
-        }
-        self._contacts_generation += 1
+        })
         self._emit_packet(packet)
 
     async def _on_battery(self, event):
@@ -825,6 +957,28 @@ class MeshCoreBackend(MeshBackend):
         """Convert a path response to a TRACEROUTE UnifiedPacket."""
         payload = event.payload
         logger.info(f"PATH_RESPONSE received: {payload}")
+
+        # Only a response to a path discovery *we* sent, for the node we
+        # asked about, counts as a traceroute result.
+        pending = self._pending_traceroute
+        if pending and time.monotonic() - pending[1] <= _TRACEROUTE_WINDOW:
+            want = pending[0]
+            got = str((payload or {}).get("pubkey_pre", "") or "").lower()
+            if not got or not want or got.startswith(want[:len(got)]) or want.startswith(got):
+                self._pending_traceroute = None
+                dest_id = f"mc:{got or want}"
+                self._report_traceroute({
+                    'success': True,
+                    'timestamp': datetime.now().isoformat(),
+                    'destination': dest_id,
+                    'route': [{'node': dest_id, 'snr': None}],
+                    'out_path': (payload or {}).get('out_path', ''),
+                    'in_path': (payload or {}).get('in_path', ''),
+                    'out_path_hash_len': (payload or {}).get('out_path_hash_len', 1),
+                    'in_path_hash_len': (payload or {}).get('in_path_hash_len', 1),
+                    'raw': str(self._sanitize_for_json(payload)),
+                    'backend': 'meshcore',
+                })
 
         packet = UnifiedPacket(
             timestamp=datetime.now().isoformat(),
@@ -889,12 +1043,11 @@ class MeshCoreBackend(MeshBackend):
 
         # Store latest signal/path data so dedicated event handlers can use it
         # (RX_LOG_DATA fires before CONTACT_MSG_RECV/CHANNEL_MSG_RECV/ADVERTISEMENT)
-        if snr is not None:
-            self._last_rx_snr = snr
-        if rssi is not None:
-            self._last_rx_rssi = rssi
-        self._last_rx_path = payload.get("path", "")
-        self._last_rx_path_hash_size = payload.get("path_hash_size", 1)
+        self._last_rx_snr = snr
+        self._last_rx_rssi = rssi
+        self._last_rx_path = payload.get("path", "") or ""
+        self._last_rx_path_hash_size = payload.get("path_hash_size", 1) or 1
+        self._last_rx_time = time.monotonic()
 
         # Always update contacts cache from adverts (RX_LOG_DATA carries
         # adv_name, adv_key, and sometimes lat/lon + SNR/RSSI that the
@@ -922,8 +1075,7 @@ class MeshCoreBackend(MeshBackend):
                 update["adv_lat"] = adv_lat
             if adv_lon:
                 update["adv_lon"] = adv_lon
-            self._contacts[prefix] = update
-            self._contacts_generation += 1
+            self._store_contact(prefix, update)
 
         # Skip types that have dedicated event handlers to avoid duplicates.
         # CONTACT_MSG_RECV handles TXT_MSG, CHANNEL_MSG_RECV handles GRP_TXT,
@@ -986,7 +1138,12 @@ class MeshCoreBackend(MeshBackend):
         # Track ADVERT emits to prevent duplicate from _on_advertisement (shared across instances)
         if payload_type == "ADVERT" and adv_key:
             with MeshCoreBackend._shared_advert_lock:
-                self._recent_advert_emits[adv_key[:12]] = time.time()
+                now = time.time()
+                emits = self._recent_advert_emits
+                emits[adv_key[:12]] = now
+                if len(emits) > 512:
+                    for k in [k for k, t in emits.items() if now - t > 60]:
+                        del emits[k]
 
     async def _on_messages_waiting(self, event):
         """Handle MESSAGES_WAITING — trigger message fetch."""
@@ -1007,6 +1164,44 @@ class MeshCoreBackend(MeshBackend):
     # ══════════════════════════════════════════════════════════════
     # Internal helpers
     # ══════════════════════════════════════════════════════════════
+
+    def _take_rx_context(self):
+        """Return and clear ``(snr, rssi, path, hash_size)`` of the RX_LOG_DATA
+        frame that immediately preceded the current event.
+
+        Stale context (a message pulled later from the device queue, say) is
+        discarded rather than attributed to an unrelated packet.
+        """
+        fresh = (time.monotonic() - self._last_rx_time) <= _RX_CONTEXT_MAX_AGE
+        ctx = (
+            self._last_rx_snr if fresh else None,
+            self._last_rx_rssi if fresh else None,
+            self._last_rx_path if fresh else "",
+            self._last_rx_path_hash_size if fresh else 1,
+        )
+        self._last_rx_snr = None
+        self._last_rx_rssi = None
+        self._last_rx_path = ""
+        self._last_rx_path_hash_size = 1
+        self._last_rx_time = 0.0
+        return ctx
+
+    _CONTACT_IDENTITY_KEYS = ("adv_name", "_full_pub_key", "adv_lat", "adv_lon")
+
+    def _store_contact(self, prefix: str, contact: dict) -> None:
+        """Replace a contact entry; bump the generation only on real change.
+
+        Route decoding rebuilds its lookup tables whenever the generation
+        moves, so bumping it for every advert (which merely refreshes
+        last_seen/SNR) made that cache useless.
+        """
+        old = self._contacts.get(prefix)
+        changed = old is None or any(
+            old.get(k) != contact.get(k) for k in self._CONTACT_IDENTITY_KEYS
+        )
+        self._contacts[prefix] = contact
+        if changed:
+            self._contacts_generation += 1
 
     def _resolve_contact_name(self, pubkey_prefix: str) -> str:
         """Look up a contact's advertised name by pubkey prefix."""

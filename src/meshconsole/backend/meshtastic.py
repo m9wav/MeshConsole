@@ -13,10 +13,11 @@ License: MIT
 
 import json
 import logging
+import socket
 import time
 import threading
 from datetime import datetime
-from dataclasses import asdict
+
 from typing import Optional, Callable
 
 from meshconsole.models import BackendType, UnifiedPacket, UnifiedNode
@@ -93,6 +94,12 @@ class MeshtasticBackend(MeshBackend):
         self._connection_callback: Callable | None = None
         self._disconnection_callback: Callable | None = None
 
+        # IDs we already failed to resolve, so an unknown node costs one
+        # lookup rather than one per packet.
+        self._name_misses: set[str] = set()
+        self._last_full_sync: float = 0.0
+        self._pending_traceroute: tuple[str, float] | None = None
+
         # pubsub subscriptions are deferred to connect() so that multiple
         # MeshtasticBackend instances don't cross-fire events.
         self._subscribed = False
@@ -130,6 +137,7 @@ class MeshtasticBackend(MeshBackend):
             if not self._subscribed:
                 pub.subscribe(self._on_receive, 'meshtastic.receive')
                 pub.subscribe(self._on_connection, 'meshtastic.connection.established')
+                pub.subscribe(self._on_connection_lost, 'meshtastic.connection.lost')
                 self._subscribed = True
 
             if self._connection_type.lower() == 'usb':
@@ -144,6 +152,7 @@ class MeshtasticBackend(MeshBackend):
                 self._interface = meshtastic.tcp_interface.TCPInterface(hostname=self._device_ip)
 
             self._connected = True
+            self._name_misses.clear()
             self._sync_node_db()
             self._connection_start_time = datetime.now()
 
@@ -152,7 +161,15 @@ class MeshtasticBackend(MeshBackend):
 
         except Exception as e:
             conn_target = (self._serial_port or "auto-detect") if self._connection_type.lower() == 'usb' else self._device_ip
-            logger.error(f"Failed to connect to the Meshtastic device ({self._connection_type}) at {conn_target}: {e}")
+            logger.warning(f"Failed to connect to the Meshtastic device ({self._connection_type}) at {conn_target}: {e}")
+            # Do not leave a half-open interface (and its threads) behind.
+            iface, self._interface = self._interface, None
+            self._connected = False
+            if iface is not None:
+                try:
+                    iface.close()
+                except Exception:
+                    pass
             raise
 
     def disconnect(self) -> None:
@@ -163,6 +180,7 @@ class MeshtasticBackend(MeshBackend):
             try:
                 pub.unsubscribe(self._on_receive, 'meshtastic.receive')
                 pub.unsubscribe(self._on_connection, 'meshtastic.connection.established')
+                pub.unsubscribe(self._on_connection_lost, 'meshtastic.connection.lost')
             except Exception:
                 pass
             self._subscribed = False
@@ -187,10 +205,58 @@ class MeshtasticBackend(MeshBackend):
         time.sleep(1)
         self.connect()
 
+    @property
+    def port_path(self) -> str:
+        if self._connection_type.lower() != 'usb':
+            return ''
+        if self._serial_port:
+            return self._serial_port
+        return getattr(self._interface, 'devPath', '') or ''
+
+    def describe(self) -> str:
+        if self._local_node_id:
+            return self.node_name_map.get(self._local_node_id) or self.device_id
+        return self.device_id
+
+    def health_check(self) -> bool:
+        """True while the radio link is demonstrably alive.
+
+        Checks the things that actually change when a link drops: our own
+        connected flag (cleared by the library's ``connection.lost`` event),
+        the library's ``isConnected`` event, the reader thread, and a pending
+        socket error on TCP links.
+        """
+        iface = self._interface
+        if iface is None or not self._connected:
+            return False
+        try:
+            flag = getattr(iface, 'isConnected', None)
+            if flag is not None:
+                is_set = getattr(flag, 'is_set', None)
+                if callable(is_set):
+                    if not is_set():
+                        return False
+                elif not flag:
+                    return False
+
+            rx = getattr(iface, '_rxThread', None)
+            if rx is not None and not rx.is_alive():
+                logger.warning(f"Meshtastic reader thread is dead for {self.device_id}")
+                return False
+
+            sock = getattr(iface, 'socket', None)
+            if sock is not None:
+                if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                    return False
+        except Exception as e:
+            logger.debug(f"Health check error for {self.device_id}: {e}")
+            return False
+        return True
+
     def get_nodes(self) -> dict[str, UnifiedNode]:
         """Return all known nodes, keyed by canonical node_id."""
         nodes = {}
-        for node_id, long_name in self.node_name_map.items():
+        for node_id, long_name in list(self.node_name_map.items()):
             short_name = self.node_short_name_map.get(node_id, '')
             nodes[node_id] = UnifiedNode(
                 node_id=node_id,
@@ -204,8 +270,15 @@ class MeshtasticBackend(MeshBackend):
     def resolve_node_name(self, node_id: str) -> str:
         """Resolve node ID to a friendly name if possible."""
         # First check in-memory map
-        if node_id in self.node_name_map:
-            return self.node_name_map[node_id]
+        name = self.node_name_map.get(node_id)
+        if name:
+            return name
+
+        # Only real node IDs are worth a database round-trip; broadcast and
+        # channel pseudo-IDs never resolve, and misses are remembered.
+        if (not isinstance(node_id, str) or not node_id.startswith('!')
+                or node_id in self._name_misses):
+            return node_id
 
         # Fallback: check database for NODEINFO packets from this node
         if self._db_handler:
@@ -217,6 +290,9 @@ class MeshtasticBackend(MeshBackend):
                     return name
             except Exception as e:
                 logger.debug(f"Error looking up node name from DB: {e}")
+        if len(self._name_misses) > 5000:
+            self._name_misses.clear()
+        self._name_misses.add(node_id)
 
         return node_id
 
@@ -225,7 +301,7 @@ class MeshtasticBackend(MeshBackend):
         try:
             if not self._interface or not self._interface.nodes:
                 return {}
-            local = self._interface.nodes.get(self.local_node_id, {})
+            local = self._interface.nodes.get(self.local_node_id) or {}
             metrics = local.get('deviceMetrics', {})
             return {
                 'battery_level': metrics.get('batteryLevel'),
@@ -238,26 +314,33 @@ class MeshtasticBackend(MeshBackend):
             return {}
 
     def send_message(self, destination: str, message: str) -> None:
-        """Send a text message to a destination node."""
+        """Send a text message to a destination node.  Raises on failure."""
+        iface = self._interface
+        if iface is None or not self._connected:
+            raise ConnectionError(f"Meshtastic device {self.device_id} is not connected")
         try:
-            self._interface.sendText(
+            iface.sendText(
                 text=message,
                 destinationId=destination,
                 wantAck=True
             )
-            logger.info(f"Sent message to {destination}: {message}")
+            logger.info(f"Sent message to {destination} ({len(message)} chars)")
         except Exception as e:
             logger.error(f"Failed to send message to {destination}: {e}")
+            raise
 
     def send_channel_message(self, channel_idx: int, message: str) -> None:
         """Send a text message to a Meshtastic channel."""
+        iface = self._interface
+        if iface is None or not self._connected:
+            raise ConnectionError(f"Meshtastic device {self.device_id} is not connected")
         try:
-            self._interface.sendText(
+            iface.sendText(
                 text=message,
                 channelIndex=channel_idx,
                 wantAck=True
             )
-            logger.info(f"Sent channel {channel_idx} message: {message}")
+            logger.info(f"Sent channel {channel_idx} message ({len(message)} chars)")
         except Exception as e:
             logger.error(f"Failed to send to channel {channel_idx}: {e}")
             raise
@@ -295,11 +378,15 @@ class MeshtasticBackend(MeshBackend):
         return channels
 
     def send_traceroute(self, destination: str, hop_limit: int = 10) -> None:
-        """Send a traceroute request to the destination node."""
+        """Send a traceroute request to the destination node.  Raises on failure."""
+        iface = self._interface
+        if iface is None or not self._connected:
+            raise ConnectionError(f"Meshtastic device {self.device_id} is not connected")
         try:
             logger.info(f"Sending traceroute request to {destination} with hop limit {hop_limit}")
             route_request = mesh_pb2.RouteDiscovery()
-            self._interface.sendData(
+            self._pending_traceroute = (destination, time.monotonic())
+            iface.sendData(
                 route_request,
                 destinationId=destination,
                 portNum=portnums.PortNum.TRACEROUTE_APP,
@@ -308,7 +395,9 @@ class MeshtasticBackend(MeshBackend):
                 onResponse=self._process_traceroute_response
             )
         except Exception as e:
+            self._pending_traceroute = None
             logger.error(f"Failed to send traceroute request: {e}")
+            raise
 
     def on_packet_received(self, callback: Callable[[UnifiedPacket], None]) -> None:
         """Register a callback for incoming packets."""
@@ -335,6 +424,40 @@ class MeshtasticBackend(MeshBackend):
             conn_info = self._device_ip
         logger.info(f"Connected to {conn_info}")
 
+    def _on_connection_lost(self, interface, topic=None):
+        """The library noticed the link drop (reader died, socket closed...)."""
+        if interface is not self._interface:
+            return
+        if self._connected:
+            logger.warning(f"Meshtastic connection lost for {self.device_id}")
+        self._connected = False
+        if self._disconnection_callback:
+            try:
+                self._disconnection_callback()
+            except Exception:
+                pass
+
+    def _learn_node(self, node_id: str) -> None:
+        """Pick up one unknown node's name from the device's node DB.
+
+        Replaces the old behaviour of re-walking the whole node DB (with an
+        INFO log line) for every broadcast packet.
+        """
+        if (not isinstance(node_id, str) or not node_id.startswith('!')
+                or node_id in self.node_name_map or node_id in self._name_misses):
+            return
+        try:
+            nodes = getattr(self._interface, 'nodes', None) or {}
+            info = nodes.get(node_id)
+            user = (info or {}).get('user') or {}
+            long_name = user.get('longName')
+            if long_name:
+                self.node_name_map[node_id] = long_name
+                if user.get('shortName'):
+                    self.node_short_name_map[node_id] = user['shortName']
+        except Exception as e:
+            logger.debug(f"Node lookup failed for {node_id}: {e}")
+
     def _on_receive(self, packet, interface):
         """Callback function to handle received packets from pypubsub."""
         # Guard: only process events for our own interface instance
@@ -349,18 +472,9 @@ class MeshtasticBackend(MeshBackend):
         if portnum == 'NODEINFO_APP' or portnum == 4:
             self._update_node_from_packet(packet)
 
-        # Sync node database if we encounter unknown nodes
-        nodes_to_check = [from_id, to_id] if to_id != 'Unknown' else [from_id]
-        needs_sync = False
-
-        for node_id in nodes_to_check:
-            if node_id != 'Unknown' and node_id not in self.node_name_map:
-                needs_sync = True
-                break
-
-        if needs_sync:
-            logger.debug(f"Syncing node database for new nodes: {[n for n in nodes_to_check if n not in self.node_name_map]}")
-            self._sync_node_db()
+        # Learn names for nodes we have not met yet (cheap, per node)
+        self._learn_node(from_id)
+        self._learn_node(to_id)
 
         # Filter out messages from our own node (automatic filtering)
         if self._local_node_id and from_id == self._local_node_id:
@@ -390,22 +504,20 @@ class MeshtasticBackend(MeshBackend):
 
             # Map broadcast text messages to their channel name
             # Meshtastic ^all messages are channel broadcasts
+            to_name = None
             if port_name == 'TEXT_MESSAGE_APP' and to_id == '^all':
                 channel_idx = packet.get('channel', 0)
                 channel_name = self._resolve_channel_name(channel_idx)
                 to_id = f'channel:{channel_name}'
                 to_name = channel_name
 
-            # Log message if available
-            if message and self._db_handler:
-                self._db_handler.log_message(
-                    timestamp, from_id, to_id, port_name, message,
-                    backend='meshtastic'
-                )
+            # (The orchestrator logs text to the messages table; doing it
+            # here as well stored every message twice.)
 
             # Resolve node names
             from_name = self.resolve_node_name(from_id)
-            to_name = self.resolve_node_name(to_id)
+            if to_name is None:
+                to_name = self.resolve_node_name(to_id)
 
             # For NODEINFO packets, extract name from packet if not resolved
             if (port_name == 'NODEINFO_APP' or portnum == 4) and from_name == from_id:
@@ -455,15 +567,14 @@ class MeshtasticBackend(MeshBackend):
             if self._packet_callback:
                 self._packet_callback(unified)
 
-            # If not in traceroute mode, process traceroute response
-            if not self.is_traceroute_mode and port_name == 'TRACEROUTE_APP':
-                self._process_traceroute_response(packet)
+            # Traceroute results are taken only from the onResponse callback
+            # of a request we sent — never from other nodes' TRACEROUTE_APP
+            # traffic that we merely overhear.
 
             # Pretty-print the packet if verbose mode is enabled
             if self._verbose:
                 self._print_message_summary(packet)
-            if not self.is_traceroute_mode:
-                logger.info(f"Processed packet from {from_id} to {to_id} on port {port_name}")
+            logger.debug(f"Processed packet from {from_id} to {to_id} on port {port_name}")
 
         except Exception as e:
             logger.error(f"Error processing packet: {e}")
@@ -472,41 +583,38 @@ class MeshtasticBackend(MeshBackend):
 
     def _sync_node_db(self):
         """Sync node database from the Meshtastic device to the local dictionary."""
-        if not self._interface:
+        iface = self._interface
+        if not iface:
             return
-        logger.info("Syncing node database from device...")
+        logger.debug("Syncing node database from device...")
+        self._last_full_sync = time.time()
         try:
-            nodes = self._interface.nodes
-            # Get the local node ID from the interface
-            if hasattr(self._interface, 'myInfo') and self._interface.myInfo:
-                self._local_node_id = self._interface.myInfo.my_node_num
-                if self._local_node_id:
-                    self._local_node_id = f"!{self._local_node_id:08x}"
+            # Local node ID: myInfo first, then the library's localNode.
+            node_num = None
+            my_info = getattr(iface, 'myInfo', None)
+            if my_info is not None:
+                node_num = getattr(my_info, 'my_node_num', None)
+            if not node_num:
+                local = getattr(iface, 'localNode', None)
+                node_num = getattr(local, 'nodeNum', None) if local is not None else None
+            if isinstance(node_num, int) and node_num > 0:
+                local_id = f"!{node_num:08x}"
+                if local_id != self._local_node_id:
+                    self._local_node_id = local_id
                     logger.info(f"Detected local node ID: {self._local_node_id}")
 
-            for node_id, node_info in nodes.items():
-                user = node_info.get('user', {})
-                long_name = user.get('longName', 'Unknown')
+            nodes = getattr(iface, 'nodes', None) or {}
+            for node_id, node_info in list(nodes.items()):
+                user = (node_info or {}).get('user') or {}
+                long_name = user.get('longName')
                 short_name = user.get('shortName', '')
-                self.node_name_map[node_id] = long_name
+                if long_name:
+                    self.node_name_map[node_id] = long_name
+                    self._name_misses.discard(node_id)
                 if short_name:
                     self.node_short_name_map[node_id] = short_name
-                logger.debug(f"Node {node_id} is mapped to {long_name} ({short_name})")
-
-                # Alternative method to detect local node if myInfo didn't work
-                if not self._local_node_id and node_info.get('num'):
-                    node_num = node_info.get('num')
-                    formatted_id = f"!{node_num:08x}"
-                    if not hasattr(self, '_potential_local_node'):
-                        self._potential_local_node = formatted_id
-
         except Exception as e:
             logger.error(f"Failed to sync node database: {e}")
-
-        # If we still don't have local_node_id, use the potential one
-        if not self._local_node_id and hasattr(self, '_potential_local_node'):
-            self._local_node_id = self._potential_local_node
-            logger.warning(f"Using fallback method for local node detection: {self._local_node_id}")
 
     def _update_node_from_packet(self, packet):
         """Extract and update node info directly from NODEINFO_APP packets."""
@@ -582,9 +690,24 @@ class MeshtasticBackend(MeshBackend):
             decoded = packet.get('decoded', {})
             payload = decoded.get('payload', None)
             if not payload:
-                logger.error("No payload found in traceroute response.")
+                routing = decoded.get('routing') or {}
+                reason = routing.get('errorReason') or 'no route data in response'
+                logger.warning(f"Traceroute failed: {reason}")
+                result = {
+                    'success': False,
+                    'error': f'Traceroute failed: {reason}',
+                    'timestamp': datetime.now().isoformat(),
+                    'backend': 'meshtastic',
+                }
+                with self.traceroute_results_lock:
+                    self.traceroute_results = result
                 self.traceroute_completed = True
+                self._pending_traceroute = None
+                self._report_traceroute(dict(result))
                 return
+            if isinstance(payload, str):
+                import base64
+                payload = base64.b64decode(payload)
 
             route_info = mesh_pb2.RouteDiscovery()
             route_info.ParseFromString(payload)
@@ -627,9 +750,14 @@ class MeshtasticBackend(MeshBackend):
 
             is_direct = not route and not route_back and snr_towards and snr_back
 
+            pending = self._pending_traceroute
+            self._pending_traceroute = None
+            result = None
             with self.traceroute_results_lock:
-                self.traceroute_results = {
+                self.traceroute_results = result = {
                     'success': True,
+                    'backend': 'meshtastic',
+                    'destination': pending[0] if pending else self._get_node_id(packet, 'from'),
                     'timestamp': datetime.now().isoformat(),
                     'is_direct': is_direct,
                     'snr_towards_direct': round(snr_towards[0] / 4, 2) if is_direct and snr_towards else None,
@@ -638,6 +766,11 @@ class MeshtasticBackend(MeshBackend):
                     'hops_back': hops_back,
                     'total_hops': len(hops_towards) if hops_towards else (1 if is_direct else 0)
                 }
+
+            self.traceroute_completed = True
+            self._report_traceroute(dict(result))
+            if not (self.is_traceroute_mode or self._verbose):
+                return
 
             print("Traceroute result:")
             if is_direct:
@@ -664,13 +797,17 @@ class MeshtasticBackend(MeshBackend):
 
         except Exception as e:
             logger.error(f"Error processing traceroute: {e}")
+            result = {
+                'success': False,
+                'error': f'Could not decode traceroute response: {e}',
+                'timestamp': datetime.now().isoformat(),
+                'backend': 'meshtastic',
+            }
             with self.traceroute_results_lock:
-                self.traceroute_results = {
-                    'success': False,
-                    'error': str(e),
-                    'timestamp': datetime.now().isoformat()
-                }
+                self.traceroute_results = result
             self.traceroute_completed = True
+            self._pending_traceroute = None
+            self._report_traceroute(dict(result))
 
     # ── Verbose printing ──────────────────────────────────────────
 

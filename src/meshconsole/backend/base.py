@@ -13,11 +13,72 @@ from typing import Optional, Callable
 from meshconsole.models import BackendType, UnifiedPacket, UnifiedNode
 
 
+def contacts_snapshot(backend) -> list[tuple[str, dict]]:
+    """Return a stable ``[(pubkey_prefix, contact), ...]`` list for a backend.
+
+    A backend's contact table is mutated on its own thread; iterating the live
+    dict from another thread raises ``RuntimeError: dictionary changed size
+    during iteration``.  Everything outside the backend goes through here.
+    Backends without contacts (Meshtastic) yield an empty list.
+    """
+    snap = getattr(backend, 'contacts_snapshot', None)
+    if callable(snap):
+        return snap()
+    contacts = getattr(backend, '_contacts', None)
+    if not contacts:
+        return []
+    for _ in range(5):
+        try:
+            return list(contacts.items())
+        except RuntimeError:
+            continue
+    return []
+
+
 class MeshBackend(ABC):
     """Abstract base class for mesh device backends."""
 
+    #: Consecutive failed health checks before the supervisor reconnects.
+    health_strikes_required: int = 2
+    #: Lower bound between two reconnect attempts, in seconds.
+    min_reconnect_interval: float = 5.0
+
     def __init__(self):
         self._device_id: str = ""
+        self._traceroute_callback: Callable[[dict], None] | None = None
+
+    # ── Supervision ───────────────────────────────────────────────
+
+    def health_check(self) -> bool:
+        """Return True while the link to the device looks alive.
+
+        Called every few seconds by the supervisor.  Must be cheap and must
+        not raise.
+        """
+        return self.is_connected
+
+    @property
+    def port_path(self) -> str:
+        """Serial device path this backend holds, or '' if not serial."""
+        return ''
+
+    def describe(self) -> str:
+        """Short human-readable name for status displays."""
+        return self.device_id
+
+    # ── Traceroute results ────────────────────────────────────────
+
+    def on_traceroute_result(self, callback: Callable[[dict], None]) -> None:
+        """Register a callback receiving the result of *our own* traceroute."""
+        self._traceroute_callback = callback
+
+    def _report_traceroute(self, result: dict) -> None:
+        cb = self._traceroute_callback
+        if cb:
+            try:
+                cb(result)
+            except Exception:
+                pass
 
     @property
     def device_id(self) -> str:

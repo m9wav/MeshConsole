@@ -11,12 +11,52 @@ License: MIT
 """
 
 import configparser
+import json
 import logging
 import os
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_FILE = 'config.ini'
+ENV_CONFIG_FILE = 'MESHCONSOLE_CONFIG'
+
+
+def resolve_config_path(config_file=None) -> tuple[str, str | None]:
+    """Work out which config file to read and where relative paths live.
+
+    Precedence: an explicit ``config_file`` argument, then the
+    ``MESHCONSOLE_CONFIG`` environment variable (set by ``--config``), then
+    ``config.ini`` in the working directory.
+
+    Returns ``(path, base_dir)``.  ``base_dir`` is the config file's directory
+    when the file was named explicitly — relative ``[Database] file`` and
+    ``[Logging] file`` values are then resolved against it — and ``None`` for
+    the default ``config.ini``, which keeps the historical behaviour of
+    resolving relative paths against the working directory.
+    """
+    explicit = None
+    if config_file and config_file != DEFAULT_CONFIG_FILE:
+        explicit = config_file
+    elif os.getenv(ENV_CONFIG_FILE):
+        explicit = os.getenv(ENV_CONFIG_FILE)
+    if explicit:
+        path = os.path.abspath(os.path.expanduser(explicit))
+        return path, os.path.dirname(path)
+    return DEFAULT_CONFIG_FILE, None
+
+
+def resolve_data_path(path: str, base_dir: str | None) -> str:
+    """Resolve a data-file path from the config (see resolve_config_path)."""
+    if not path:
+        return path
+    path = os.path.expanduser(path)
+    if os.path.isabs(path) or not base_dir:
+        return path
+    return os.path.join(base_dir, path)
+
+
+def _split_list(value: str) -> list[str]:
+    return [v.strip() for v in (value or '').split(',') if v.strip()]
 
 
 class MeshConsoleConfig:
@@ -26,20 +66,42 @@ class MeshConsoleConfig:
     Missing sections/keys fall back to sensible defaults.
     """
 
-    def __init__(self, config_file=DEFAULT_CONFIG_FILE):
-        self.config_file = config_file
-        self._parser = configparser.ConfigParser()
-        self._parser.read(config_file)
+    def __init__(self, config_file=None):
+        self.config_file, self.base_dir = resolve_config_path(config_file)
+        # interpolation=None: values such as webhook URLs or passwords may
+        # legitimately contain '%'.
+        self._parser = configparser.ConfigParser(interpolation=None)
+        try:
+            read = self._parser.read(self.config_file)
+        except configparser.Error as e:
+            raise ValueError(f"Invalid config file {self.config_file}: {e}") from e
+        self.loaded = bool(read)
+        if self.base_dir is not None and not self.loaded:
+            # An explicitly named config that is missing is an error worth
+            # hearing about; the default config.ini is optional.
+            logger.warning(f"Config file not found: {self.config_file} (using defaults)")
+
+    @property
+    def parser(self) -> configparser.ConfigParser:
+        """The underlying ConfigParser (what ``orchestrator.config`` exposes)."""
+        return self._parser
+
+    def resolve_path(self, path: str) -> str:
+        return resolve_data_path(path, self.base_dir)
 
     # ── Backend mode ──────────────────────────────────────────────
 
     @property
     def backend_mode(self) -> str:
-        """Return the backend mode: 'meshtastic', 'meshcore', or 'dual'."""
+        """Return the backend mode: 'meshtastic', 'meshcore', 'dual' or 'auto'.
+
+        ``auto`` means no devices are configured explicitly: USB radios are
+        detected at start-up and whenever one is plugged in later.
+        """
         return (
             os.getenv('MESHCONSOLE_BACKEND_MODE')
             or self._parser.get('Backend', 'mode', fallback='meshtastic')
-        )
+        ).strip().lower()
 
     # ── Meshtastic device settings ────────────────────────────────
 
@@ -135,10 +197,17 @@ class MeshConsoleConfig:
 
     @property
     def web_host(self) -> str:
-        return self._parser.get('Web', 'host', fallback='127.0.0.1')
+        return (os.getenv('MESHCONSOLE_WEB_HOST')
+                or self._parser.get('Web', 'host', fallback='127.0.0.1'))
 
     @property
     def web_port(self) -> int:
+        env = os.getenv('MESHCONSOLE_WEB_PORT')
+        if env:
+            try:
+                return int(env)
+            except ValueError:
+                logger.warning(f"Ignoring invalid MESHCONSOLE_WEB_PORT={env!r}")
         return self._parser.getint('Web', 'port', fallback=5055)
 
     # ── Logging settings ──────────────────────────────────────────
@@ -149,7 +218,9 @@ class MeshConsoleConfig:
 
     @property
     def log_file(self) -> str:
-        return self._parser.get('Logging', 'file', fallback='meshtastic_tool.log')
+        """Log file path, resolved (see resolve_config_path). '' disables it."""
+        return self.resolve_path(
+            self._parser.get('Logging', 'file', fallback='meshtastic_tool.log').strip())
 
     @property
     def log_max_size_mb(self) -> int:
@@ -163,7 +234,58 @@ class MeshConsoleConfig:
 
     @property
     def database_file(self) -> str:
-        return self._parser.get('Database', 'file', fallback='meshtastic_messages.db')
+        """Database path, resolved (see resolve_config_path)."""
+        name = (os.getenv('MESHCONSOLE_DATABASE_FILE')
+                or self._parser.get('Database', 'file', fallback='').strip()
+                or 'meshtastic_messages.db')
+        return self.resolve_path(name)
+
+    # Retention (0 = keep forever)
+
+    @property
+    def db_max_age_days(self) -> int:
+        return max(0, self._parser.getint('Database', 'max_age_days', fallback=0))
+
+    @property
+    def db_messages_max_age_days(self) -> int:
+        return max(0, self._parser.getint('Database', 'messages_max_age_days', fallback=0))
+
+    @property
+    def db_max_size_mb(self) -> int:
+        return max(0, self._parser.getint('Database', 'max_db_size_mb', fallback=0))
+
+    @property
+    def db_prune_interval_seconds(self) -> int:
+        return max(60, self._parser.getint('Database', 'prune_interval_seconds', fallback=3600))
+
+    # ── Privacy ───────────────────────────────────────────────────
+
+    @property
+    def hide_dm_from_feed(self) -> bool:
+        return self._parser.getboolean('Privacy', 'hide_dm_from_feed', fallback=False)
+
+    # ── Alerts ────────────────────────────────────────────────────
+
+    @property
+    def alerts(self) -> dict:
+        """Settings for :class:`meshconsole.alerts.AlertManager`."""
+        g = lambda k, d='': self._parser.get('Alerts', k, fallback=d)
+        def _num(key, default=0.0):
+            try:
+                return float(g(key, str(default)) or default)
+            except ValueError:
+                logger.warning(f"[Alerts] {key} is not a number; ignoring")
+                return default
+        return {
+            'enabled': self._parser.getboolean('Alerts', 'enabled', fallback=False),
+            'webhook_url': g('webhook_url').strip(),
+            'node_offline_minutes': _num('node_offline_minutes', 0),
+            'watch_nodes': _split_list(g('watch_nodes')),
+            'battery_below': _num('battery_below', 0),
+            'device_disconnect': self._parser.getboolean('Alerts', 'device_disconnect', fallback=True),
+            'keywords': _split_list(g('keywords')),
+            'cooldown_minutes': _num('cooldown_minutes', 30),
+        }
 
     @property
     def max_packets_memory(self) -> int:
@@ -178,7 +300,7 @@ class MeshConsoleConfig:
     @property
     def cors_origins(self) -> list[str]:
         raw = self._parser.get('Security', 'cors_origins', fallback='http://localhost,http://127.0.0.1')
-        return [o.strip() for o in raw.split(',')]
+        return _split_list(raw)
 
     @property
     def auth_password(self) -> str:
@@ -188,6 +310,18 @@ class MeshConsoleConfig:
     def auth_timeout(self) -> int:
         """Session timeout in minutes."""
         return self._parser.getint('Security', 'auth_timeout', fallback=60)
+
+    # ── Web server tuning ─────────────────────────────────────────
+
+    @property
+    def web_threads(self) -> int:
+        """Worker threads for the built-in (waitress) server."""
+        return max(4, self._parser.getint('Web', 'threads', fallback=32))
+
+    @property
+    def sse_max_clients(self) -> int:
+        """Upper bound on simultaneous live-stream (SSE) connections."""
+        return max(1, self._parser.getint('Web', 'sse_max_clients', fallback=64))
 
     # ── Raw parser access (for backward compat) ──────────────────
 
@@ -203,22 +337,44 @@ class MeshConsoleConfig:
         """Proxy to the underlying ConfigParser.getboolean()."""
         return self._parser.getboolean(section, key, fallback=fallback)
 
-    @property
-    def verbose(self) -> bool:
-        """Verbose mode (typically set via CLI, not config)."""
-        return False
-
     # ── Multi-device configuration (v3.2.0) ──────────────────────
+
+    def device_config_source(self) -> str:
+        """Where device definitions come from: 'env', 'devices', 'auto' or 'legacy'."""
+        if os.getenv('MESHCONSOLE_DEVICE_CONFIGS'):
+            return 'env'
+        if (self._parser.has_section('Devices')
+                and self._parser.getint('Devices', 'count', fallback=0) > 0):
+            return 'devices'
+        if self.backend_mode == 'auto':
+            return 'auto'
+        return 'legacy'
+
+    def has_explicit_devices(self) -> bool:
+        """False in ``auto`` mode, where radios are discovered rather than configured."""
+        return self.device_config_source() != 'auto'
 
     def get_device_configs(self) -> list[dict]:
         """Return a list of device configuration dicts.
 
-        If the config file has a ``[Devices]`` section with ``count = N``,
-        reads ``[Device.0]`` through ``[Device.N-1]``.
+        Sources, in order of precedence:
 
-        Otherwise, builds a list from the legacy ``[Device]`` + ``[MeshCore]``
-        sections so existing single-device configs continue to work.
+        1. ``MESHCONSOLE_DEVICE_CONFIGS`` (JSON, set by repeated ``--device``).
+        2. A ``[Devices]`` section with ``count = N`` and ``[Device.0]`` ...
+           ``[Device.N-1]``.
+        3. ``mode = auto``: nothing is configured; devices are detected.
+        4. The legacy ``[Device]`` + ``[MeshCore]`` sections, per ``mode``.
         """
+        env_configs = os.getenv('MESHCONSOLE_DEVICE_CONFIGS', '')
+        if env_configs:
+            try:
+                parsed = json.loads(env_configs)
+                if isinstance(parsed, list):
+                    return [c for c in parsed if isinstance(c, dict)]
+            except (json.JSONDecodeError, TypeError):
+                pass
+            logger.warning("Invalid MESHCONSOLE_DEVICE_CONFIGS env var, ignoring.")
+
         # New-style: [Devices] section with count
         if self._parser.has_section('Devices'):
             count = self._parser.getint('Devices', 'count', fallback=0)
@@ -227,11 +383,12 @@ class MeshConsoleConfig:
                 for i in range(count):
                     section = f'Device.{i}'
                     if not self._parser.has_section(section):
+                        logger.warning(f"[Devices] count={count} but [{section}] is missing")
                         continue
                     cfg = {
-                        'type': self._parser.get(section, 'type', fallback='meshtastic'),
-                        'connection_type': self._parser.get(section, 'connection_type', fallback='tcp'),
-                        'ip': self._parser.get(section, 'ip', fallback=''),
+                        'type': self._parser.get(section, 'type', fallback='meshtastic').strip().lower(),
+                        'connection_type': self._parser.get(section, 'connection_type', fallback='tcp').strip().lower(),
+                        'ip': self._parser.get(section, 'ip', fallback='') or self.device_ip,
                         'serial_port': self._parser.get(section, 'serial_port', fallback=''),
                         'ble_address': self._parser.get(section, 'ble_address', fallback=''),
                         'ble_pin': self._parser.get(section, 'ble_pin', fallback=''),
@@ -245,6 +402,8 @@ class MeshConsoleConfig:
         # Legacy: build from [Device] and optionally [MeshCore]
         configs = []
         mode = self.backend_mode
+        if mode == 'auto':
+            return []
 
         if mode in ('meshtastic', 'dual'):
             configs.append({

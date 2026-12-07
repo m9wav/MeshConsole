@@ -518,6 +518,7 @@ class TestSendOperations:
         mock_mc = FakeMeshCore()
         mock_mc.commands.send_msg_with_retry = AsyncMock(return_value=None)
         backend._meshcore = mock_mc
+        backend._connected = True
 
         # Run the loop in a thread so run_coroutine_threadsafe works
         thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -537,6 +538,7 @@ class TestSendOperations:
         mock_mc = FakeMeshCore()
         mock_mc.commands.send_path_discovery = AsyncMock(return_value=None)
         backend._meshcore = mock_mc
+        backend._connected = True
 
         thread = threading.Thread(target=loop.run_forever, daemon=True)
         thread.start()
@@ -608,3 +610,135 @@ class TestDisconnect:
         assert backend._meshcore is None
         assert backend._loop is None
         assert backend._thread is None
+
+
+# ══════════════════════════════════════════════════════════════════
+# v4: contacts snapshot, generation, traceroute matching, health
+# ══════════════════════════════════════════════════════════════════
+
+class TestContactsSnapshot:
+
+    def test_snapshot_is_a_copy(self, backend):
+        backend._contacts["aabbccddeeff"] = {"adv_name": "A"}
+        snap = backend.contacts_snapshot()
+        backend._contacts["112233445566"] = {"adv_name": "B"}
+        assert snap == [("aabbccddeeff", {"adv_name": "A"})]
+
+    def test_snapshot_under_concurrent_mutation(self, backend):
+        """Iterating contacts while the loop thread inserts must never raise."""
+        from meshconsole.backend.base import contacts_snapshot
+        stop = threading.Event()
+        errors = []
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                # Bounded key space: constant insert/delete churn, small dict.
+                backend._contacts[f"{i % 400:012x}"] = {"adv_name": f"n{i}"}
+                backend._contacts.pop(f"{(i * 7) % 400:012x}", None)
+                i += 1
+
+        def reader():
+            try:
+                for _ in range(300):
+                    for prefix, contact in contacts_snapshot(backend):
+                        assert isinstance(prefix, str) and isinstance(contact, dict)
+            except Exception as e:      # pragma: no cover - failure path
+                errors.append(e)
+
+        w = threading.Thread(target=writer, daemon=True)
+        readers = [threading.Thread(target=reader) for _ in range(3)]
+        w.start()
+        for r in readers:
+            r.start()
+        for r in readers:
+            r.join(20)
+        stop.set()
+        w.join(5)
+        assert errors == []
+
+    def test_generic_helper_without_method(self):
+        from meshconsole.backend.base import contacts_snapshot
+
+        class Legacy:
+            _contacts = {"aa": {"adv_name": "x"}}
+
+        assert contacts_snapshot(Legacy()) == [("aa", {"adv_name": "x"})]
+        assert contacts_snapshot(object()) == []
+
+    def test_generation_bumps_only_on_real_change(self, backend):
+        gen = backend._contacts_generation
+        backend._store_contact("aabbccddeeff", {"adv_name": "A", "last_advert": 1})
+        assert backend._contacts_generation == gen + 1
+        # Same identity, only volatile fields changed: no bump.
+        backend._store_contact("aabbccddeeff", {"adv_name": "A", "last_advert": 2})
+        assert backend._contacts_generation == gen + 1
+        backend._store_contact("aabbccddeeff", {"adv_name": "Renamed", "last_advert": 3})
+        assert backend._contacts_generation == gen + 2
+
+
+class TestTracerouteMatching:
+
+    def _run(self, backend, payload):
+        asyncio.run(backend._on_path_response(FakeEvent("PATH_RESPONSE", payload)))
+
+    def test_unsolicited_path_response_is_not_a_result(self, backend):
+        results = []
+        backend.on_traceroute_result(results.append)
+        backend.on_packet_received(lambda p: None)
+        self._run(backend, {"pubkey_pre": "aabbccddeeff", "out_path": "01"})
+        assert results == []
+
+    def test_matching_response_completes_request(self, backend):
+        import time as _time
+        results = []
+        backend.on_traceroute_result(results.append)
+        backend.on_packet_received(lambda p: None)
+        backend._pending_traceroute = ("aabbccddeeff", _time.monotonic())
+        self._run(backend, {"pubkey_pre": "aabbccddeeff", "out_path": "0102", "in_path": "0201"})
+        assert len(results) == 1
+        assert results[0]["success"] is True
+        assert results[0]["destination"] == "mc:aabbccddeeff"
+        assert results[0]["out_path"] == "0102"
+        assert backend._pending_traceroute is None
+
+    def test_response_for_other_node_is_ignored(self, backend):
+        import time as _time
+        results = []
+        backend.on_traceroute_result(results.append)
+        backend.on_packet_received(lambda p: None)
+        backend._pending_traceroute = ("aabbccddeeff", _time.monotonic())
+        self._run(backend, {"pubkey_pre": "112233445566"})
+        assert results == []
+        assert backend._pending_traceroute is not None
+
+    def test_stale_request_is_ignored(self, backend):
+        import time as _time
+        results = []
+        backend.on_traceroute_result(results.append)
+        backend.on_packet_received(lambda p: None)
+        backend._pending_traceroute = ("aabbccddeeff", _time.monotonic() - 3600)
+        self._run(backend, {"pubkey_pre": "aabbccddeeff"})
+        assert results == []
+
+
+class TestHealthAndDebounce:
+
+    def test_reconnects_are_debounced_and_spaced(self, backend):
+        # Rapid serial reconnects have corrupted a board's flash before.
+        assert backend.health_strikes_required >= 6
+        assert backend.min_reconnect_interval >= 30
+
+    def test_unconnected_backend_is_unhealthy(self, backend):
+        assert backend.health_check() is False
+
+    def test_connected_backend_is_healthy(self, backend):
+        backend._connected = True
+        backend._meshcore = FakeMeshCore()
+        assert backend.health_check() is True
+
+    def test_send_requires_connection(self, backend):
+        with pytest.raises(ConnectionError):
+            backend.send_message("mc:aabbccddeeff", "hi")
+        with pytest.raises(ConnectionError):
+            backend.send_traceroute("mc:aabbccddeeff")
