@@ -147,7 +147,9 @@ class TestWeb:
     def test_small_responses_left_alone(self, tmp_db):
         resp = self._client(tmp_db).get('/auth/status', headers={'Accept-Encoding': 'gzip'})
         assert 'Content-Encoding' not in resp.headers
-        assert resp.get_json()['authenticated'] is True
+        # No password configured: nobody is signed in and transmit is off.
+        assert resp.get_json()['authenticated'] is False
+        assert resp.get_json()['transmit_enabled'] is False
 
 
 class TestLatestPerNode:

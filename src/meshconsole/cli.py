@@ -125,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ── db ────────────────────────────────────────────────────
 
+    hash_parser = subparsers.add_parser(
+        'hash-password',
+        help='Create an auth_password_hash value for config.ini')
+    hash_parser.add_argument('--password', type=str, default=None,
+                             help="Password to hash (prompted for when omitted)")
+
     db_parser = subparsers.add_parser('db', help='Database maintenance')
     db_sub = db_parser.add_subparsers(dest='db_command', help='Maintenance action')
     db_sub.add_parser('info', help='Show database size, row counts and date range')
@@ -355,6 +361,25 @@ def _db_command(args) -> int:
         db.close()
 
 
+def _hash_password_command(args) -> int:
+    """Print a salted scrypt hash for ``[Security] auth_password_hash``."""
+    from meshconsole.web import hash_password
+
+    password = args.password
+    if password is None:
+        import getpass
+        password = getpass.getpass('Password: ')
+        if password != getpass.getpass('Again: '):
+            print("Passwords do not match.", file=sys.stderr)
+            return 1
+    if len(password) < 8:
+        print("Use at least 8 characters.", file=sys.stderr)
+        return 1
+    print("Put this in config.ini under [Security] (and remove auth_password):\n")
+    print(f"auth_password_hash = {hash_password(password)}")
+    return 0
+
+
 def dispatch(args):
     """Execute the CLI command described by *args*.
 
@@ -382,6 +407,9 @@ def dispatch(args):
 
     if command == 'db':
         sys.exit(_db_command(args))
+
+    if command == 'hash-password':
+        sys.exit(_hash_password_command(args))
 
     # Bridge CLI --backend/--mc-* args into env vars for the orchestrator
     try:

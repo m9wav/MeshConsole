@@ -191,7 +191,8 @@ def _num(value):
 
 def _row_to_packet(row) -> dict:
     """Build the web-facing packet dict from a ``packets`` row
-    ``(timestamp, from_id, to_id, port_name, payload, raw_packet, backend, device_id)``.
+    ``(timestamp, from_id, to_id, port_name, payload, raw_packet, backend, device_id)``,
+    optionally followed by the row id.
     """
     raw_packet = decode_raw_packet(row[5])
     pkt_backend = (row[6] if len(row) > 6 else None) or 'meshtastic'
@@ -225,6 +226,8 @@ def _row_to_packet(row) -> dict:
         'backend': pkt_backend,
         'device_id': (row[7] if len(row) > 7 else '') or '',
     }
+    if len(row) > 8 and row[8] is not None:
+        packet['id'] = row[8]      # packets.rowid: stable id for this packet
     decoded = raw_packet.get('decoded') or {}
     if not isinstance(decoded, dict):
         decoded = {}
@@ -1132,6 +1135,9 @@ class DatabaseHandler:
 
         Args:
             packet_data: Either a dict (legacy) or a UnifiedPacket-like object with to_dict().
+
+        Returns:
+            The new row's id (stable packet id), or None if it was not stored.
         """
         try:
             if hasattr(packet_data, 'to_dict'):
@@ -1157,17 +1163,20 @@ class DatabaseHandler:
             )
         except (KeyError, TypeError, ValueError) as e:
             logger.error(f"Failed to log packet to database: malformed packet ({e})")
-            return
+            return None
         with self.lock:
             try:
                 self.cursor.execute(
                     f'INSERT INTO packets ({_PACKET_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     row,
                 )
+                rowid = self.cursor.lastrowid
                 self.conn.commit()
                 logger.debug("Packet logged to database.")
+                return rowid
             except sqlite3.Error as e:
                 logger.error(f"Failed to log packet to database: {e}")
+                return None
 
     # ── Packet queries ────────────────────────────────────────────
 
@@ -1196,23 +1205,9 @@ class DatabaseHandler:
             cur.execute(sql, params)
             return cur.fetchall()
 
-    def fetch_packets_filtered(self, node_filter=None, port_filter=None, limit=1000, backend=None,
-                               device_id=None, include_dm=True):
-        """Fetch packets from the database with optional filters.
-
-        Args:
-            node_filter: Only packets where from_id or to_id matches.
-            port_filter: Only packets with this port_name (comma-separated for several).
-            limit: Maximum number of packets (clamped to 1..5000).
-            backend: Only packets from this backend.
-            device_id: Only packets from this device.
-            include_dm: When False, direct text messages are excluded
-                (see ``is_dm_packet``).
-
-        Returns:
-            List of packet dictionaries, newest first.
-        """
-        limit = clamp_limit(limit)
+    @staticmethod
+    def _packet_filter_conditions(port_filter, backend, device_id, include_dm):
+        """WHERE fragments + parameters shared by the filtered fetch and count."""
         conditions = []
         params = []
 
@@ -1239,14 +1234,57 @@ class DatabaseHandler:
 
         if not include_dm:
             conditions.append(f'NOT {_DM_SQL}')
+        return conditions, params
 
+    def count_packets_filtered(self, node_filter=None, port_filter=None, backend=None,
+                               device_id=None, include_dm=True, cap=100000):
+        """Number of packets matching the same filters as
+        ``fetch_packets_filtered``, counted up to ``cap``.
+
+        Returns ``(count, capped)``; ``capped`` is True when at least ``cap``
+        rows match (the count stops there so a huge table is never scanned).
+        """
+        cap = max(1, int(cap))
+        conditions, params = self._packet_filter_conditions(port_filter, backend, device_id, include_dm)
+        if node_filter:
+            conditions.insert(0, '(from_id = ? OR to_id = ?)')
+            params = [node_filter, node_filter, *params]
+        where_clause = ' AND '.join(conditions) if conditions else '1=1'
+        sql = f'SELECT COUNT(*) FROM (SELECT 1 FROM packets WHERE {where_clause} LIMIT ?)'
+        try:
+            with self._reader() as cur:
+                cur.execute(sql, [*params, cap])
+                n = cur.fetchone()[0]
+        except sqlite3.Error as e:
+            logger.error(f"count_packets_filtered failed: {e}")
+            return 0, False
+        return n, n >= cap
+
+    def fetch_packets_filtered(self, node_filter=None, port_filter=None, limit=1000, backend=None,
+                               device_id=None, include_dm=True):
+        """Fetch packets from the database with optional filters.
+
+        Args:
+            node_filter: Only packets where from_id or to_id matches.
+            port_filter: Only packets with this port_name (comma-separated for several).
+            limit: Maximum number of packets (clamped to 1..5000).
+            backend: Only packets from this backend.
+            device_id: Only packets from this device.
+            include_dm: When False, direct text messages are excluded
+                (see ``is_dm_packet``).
+
+        Returns:
+            List of packet dictionaries, newest first.
+        """
+        limit = clamp_limit(limit)
+        conditions, params = self._packet_filter_conditions(port_filter, backend, device_id, include_dm)
         extra = (' AND ' + ' AND '.join(conditions)) if conditions else ''
 
         if node_filter:
             # Two index-ordered walks (from_id / to_id) instead of an OR that
             # reads every matching row before sorting.
             sql = (
-                f'SELECT {_PACKET_COLS} FROM ('
+                f'SELECT {_PACKET_COLS}, rid FROM ('
                 f'  SELECT * FROM (SELECT rowid AS rid, {_PACKET_COLS} FROM packets '
                 f'    WHERE from_id = ?{extra} ORDER BY timestamp DESC LIMIT ?)'
                 f'  UNION '
@@ -1257,7 +1295,7 @@ class DatabaseHandler:
             q_params = [node_filter, *params, limit, node_filter, *params, limit, limit]
         else:
             where_clause = ' AND '.join(conditions) if conditions else '1=1'
-            sql = (f'SELECT {_PACKET_COLS} FROM packets WHERE {where_clause} '
+            sql = (f'SELECT {_PACKET_COLS}, rowid FROM packets WHERE {where_clause} '
                    f'ORDER BY timestamp DESC LIMIT ?')
             q_params = [*params, limit]
 

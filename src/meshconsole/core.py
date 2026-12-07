@@ -468,7 +468,9 @@ class MeshtasticTool:
 
         # 1. Persist
         try:
-            self.db_handler.log_packet(packet_dict)
+            rowid = self.db_handler.log_packet(packet_dict)
+            if rowid:
+                packet_dict['id'] = rowid      # stable id, same as the DB path
         except Exception as e:
             logger.error(f"Failed to store packet: {e}")
 
@@ -519,10 +521,14 @@ class MeshtasticTool:
                 trail = []
             self._sse.publish({
                 'event': 'packet',
+                'id': packet_dict.get('id'),
                 'port_name': packet_dict.get('port_name', ''),
                 'backend': backend_str,
                 'from_id': packet_dict.get('from_id', ''),
                 'trail': trail,
+                # Consumed by the web layer: DM events are withheld from
+                # clients that are not signed in.
+                'dm': is_dm_packet(packet_dict),
             })
 
     def _record_nodeinfo(self, packet: UnifiedPacket, raw: dict, backend_str: str) -> None:

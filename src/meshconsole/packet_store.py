@@ -65,6 +65,8 @@ def hydrate_packet_row(row, resolve_name=lambda node_id: node_id) -> dict:
         'backend': (row[6] if len(row) > 6 else None) or 'meshtastic',
         'device_id': (row[7] if len(row) > 7 else None) or '',
     }
+    if len(row) > 8 and row[8] is not None:
+        packet['id'] = row[8]      # packets.rowid: stable id for this packet
 
     if packet['backend'] == 'meshcore':
         # MeshCore raw_packets store data at the top level
@@ -167,7 +169,7 @@ class RecentPackets:
         limit = max(1, int(limit))
         with db_handler.lock:
             db_handler.cursor.execute(
-                'SELECT * FROM packets ORDER BY timestamp DESC LIMIT ?', (limit,)
+                'SELECT *, rowid FROM packets ORDER BY timestamp DESC LIMIT ?', (limit,)
             )
             rows = db_handler.cursor.fetchall()
 

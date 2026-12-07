@@ -1,93 +1,323 @@
 """
 MeshConsole Web Server
 -----------------------
-Flask application and all HTTP routes, extracted from MeshtasticTool.start_web_server().
+Flask application and all HTTP routes.
 
 Usage:
     app = create_app(orchestrator)
-    app.run(host='127.0.0.1', port=5055)
+    orchestrator.serve_app(app)          # or any WSGI server
+
+Access model
+~~~~~~~~~~~~
+* Reading the public mesh feed is open by default (``[Security] public_read``).
+* Direct messages never leave the server without authentication.
+* Anything that transmits, changes a radio, exports the database or reads
+  DM threads requires authentication.  With no usable password configured
+  those routes are disabled, unless ``allow_unauthenticated_send = true``.
+* Every non-GET request must carry ``X-Requested-With: MeshConsole``.
 
 Author: M9WAV
 License: MIT
 """
 
-import configparser
+import base64
+import csv
 import gzip
 import hashlib
+import hmac
 import importlib.resources
+import io
+import ipaddress
 import json
 import logging
 import os
 import secrets
+import threading
 import time
+import uuid
 import zlib
 
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import Flask, render_template, jsonify, Response, request, session
-from flask_cors import CORS
+from flask.sessions import SecureCookieSessionInterface
 
-from meshconsole.database import decode_raw_packet
+from meshconsole.database import decode_raw_packet, is_dm_packet as _db_is_dm_packet
+from meshconsole.errors import MeshtasticToolError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.models import BackendType
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_FILE = 'config.ini'
+CSRF_HEADER = 'X-Requested-With'
+CSRF_VALUE = 'MeshConsole'
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https://*.tile.openstreetmap.org; font-src 'self'; "
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+
+DEFAULT_PASSWORDS = {'changeme', 'change-me', 'password'}
+ENV_SECRET_KEY = 'MESHCONSOLE_SECRET_KEY'
+SECRET_KEY_FILENAME = '.meshconsole_secret'
+
+# Longest text accepted for transmission, in UTF-8 bytes.
+MAX_MESSAGE_BYTES = {'meshtastic': 228, 'meshcore': 200}
+MAX_ID_LENGTH = 96
+_VALID_BACKENDS = ('meshtastic', 'meshcore')
+_SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
+
+# Routes that stay reachable when public_read is off.
+_ALWAYS_OPEN = frozenset({
+    'index', 'static', 'pwa_manifest', 'pwa_icon', 'pwa_service_worker',
+    'login', 'logout', 'auth_status', 'api_health',
+})
+
+_FALLBACK_SERVICE_WORKER = """// MeshConsole: no cached shell in this build.
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+    event.waitUntil(
+        caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n))))
+            .then(() => self.clients.claim())
+    );
+});
+"""
 
 
-class _ResponseCache:
-    """TTL cache with optional generation-aware invalidation."""
+# ── Small infrastructure ──────────────────────────────────────────
 
-    def __init__(self):
-        self._store = {}  # key -> (timestamp, response_json, generation)
+class BadRequest(ValueError):
+    """A request parameter failed validation (answered with HTTP 400)."""
+
+
+class ResponseCache:
+    """Bounded, thread-safe LRU cache of rendered responses.
+
+    Entries expire after their TTL; an entry stored with a ``generation``
+    stays valid for as long as the caller presents the same generation.
+    """
+
+    def __init__(self, max_entries: int = 64):
+        self._max = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._store: 'OrderedDict[str, tuple]' = OrderedDict()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
 
     def get(self, key, ttl, generation=None):
-        entry = self._store.get(key)
-        if not entry:
-            return None
-        # If generation is provided and unchanged, serve regardless of TTL
-        if generation is not None and len(entry) >= 3 and entry[2] == generation:
-            return entry[1]
-        if (time.time() - entry[0]) < ttl:
-            return entry[1]
-        return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            stored_at, value, stored_gen = entry
+            fresh = (now - stored_at) < ttl
+            if generation is not None:
+                fresh = fresh or stored_gen == generation
+            if not fresh:
+                del self._store[key]
+                return None
+            self._store.move_to_end(key)
+            return value
 
     def set(self, key, value, generation=None):
-        self._store[key] = (time.time(), value, generation)
+        with self._lock:
+            self._store[key] = (time.monotonic(), value, generation)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max:
+                self._store.popitem(last=False)
 
 
-# ── Authentication helpers ────────────────────────────────────────
-
-def hash_password(password):
-    """Hash a password for secure storage."""
-    return hashlib.sha256(password.encode('utf-8')).hexdigest()
+# Kept under its old private name for anything that imported it.
+_ResponseCache = ResponseCache
 
 
-def check_password(password, hashed):
-    """Check if password matches the stored hash."""
-    return hashlib.sha256(password.encode('utf-8')).hexdigest() == hashed
+class AttemptLimiter:
+    """Sliding-window counter per key (login failures per client address)."""
+
+    def __init__(self, max_attempts: int, window_seconds: float, clock=time.monotonic):
+        self.max_attempts = max_attempts
+        self.window = window_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._events: 'dict[str, deque]' = {}
+
+    def _trim(self, key, now):
+        q = self._events.get(key)
+        if q is None:
+            return None
+        while q and now - q[0] >= self.window:
+            q.popleft()
+        if not q:
+            del self._events[key]
+            return None
+        return q
+
+    def retry_after(self, key) -> int:
+        """Seconds until ``key`` may try again; 0 when it is not blocked."""
+        now = self._clock()
+        with self._lock:
+            q = self._trim(key, now)
+            if q is None or len(q) < self.max_attempts:
+                return 0
+            return max(1, int(self.window - (now - q[0])) + 1)
+
+    def record(self, key) -> None:
+        now = self._clock()
+        with self._lock:
+            if len(self._events) > 10000:       # bound memory under a flood
+                for k in list(self._events):
+                    self._trim(k, now)
+            self._events.setdefault(key, deque()).append(now)
+
+    def reset(self, key) -> None:
+        with self._lock:
+            self._events.pop(key, None)
 
 
-def _make_require_auth(config):
-    """Build a require_auth decorator bound to the given config."""
-    def require_auth(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            auth_password = config.get('Security', 'auth_password', fallback='')
-            if not auth_password:
-                return f(*args, **kwargs)
-            if not session.get('authenticated'):
-                return jsonify({'success': False, 'error': 'Authentication required', 'auth_required': True}), 401
-            auth_timeout = config.getint('Security', 'auth_timeout', fallback=60)
-            if 'auth_time' in session:
-                auth_time = datetime.fromisoformat(session['auth_time'])
-                if datetime.now() - auth_time > timedelta(minutes=auth_timeout):
-                    session.clear()
-                    return jsonify({'success': False, 'error': 'Session expired', 'auth_required': True}), 401
-            return f(*args, **kwargs)
-        return decorated_function
-    return require_auth
+class TokenBucket:
+    """Token bucket per key (airtime protection on transmit routes)."""
+
+    def __init__(self, capacity: float, per_seconds: float, clock=time.monotonic):
+        self.capacity = float(capacity)
+        self.rate = float(capacity) / float(per_seconds)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: 'dict[str, tuple[float, float]]' = {}
+
+    def take(self, key) -> int:
+        """Consume one token.  Returns 0 on success, else seconds to wait."""
+        now = self._clock()
+        with self._lock:
+            if len(self._buckets) > 10000:
+                self._buckets.clear()
+            tokens, stamp = self._buckets.get(key, (self.capacity, now))
+            tokens = min(self.capacity, tokens + (now - stamp) * self.rate)
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, now)
+                return 0
+            self._buckets[key] = (tokens, now)
+            return max(1, int((1.0 - tokens) / self.rate) + 1)
+
+
+# ── Password hashing ──────────────────────────────────────────────
+#
+# ``[Security] auth_password_hash`` holds:  scrypt$<n>$<r>$<p>$<salt>$<hash>
+# with salt and hash url-safe base64.  Create one with
+# ``meshconsole hash-password``.
+
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P, _SCRYPT_LEN = 2 ** 14, 8, 1, 32
+
+
+def hash_password(password: str) -> str:
+    """Return a salted scrypt hash string for ``auth_password_hash``."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode('utf-8'), salt=salt,
+                            n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_SCRYPT_LEN)
+    return 'scrypt${}${}${}${}${}'.format(
+        _SCRYPT_N, _SCRYPT_R, _SCRYPT_P,
+        base64.urlsafe_b64encode(salt).decode('ascii'),
+        base64.urlsafe_b64encode(digest).decode('ascii'))
+
+
+def verify_password_hash(password: str, stored: str) -> bool:
+    """Check ``password`` against a string produced by :func:`hash_password`."""
+    try:
+        scheme, n, r, p, salt_b64, hash_b64 = stored.strip().split('$')
+        if scheme != 'scrypt':
+            return False
+        n, r, p = int(n), int(r), int(p)
+        if not (2 <= n <= 2 ** 20 and 1 <= r <= 32 and 1 <= p <= 16):
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode('ascii'))
+        expected = base64.urlsafe_b64decode(hash_b64.encode('ascii'))
+        digest = hashlib.scrypt(password.encode('utf-8'), salt=salt,
+                                n=n, r=r, p=p, dklen=len(expected),
+                                maxmem=256 * 1024 * 1024)
+        return hmac.compare_digest(digest, expected)
+    except Exception:
+        return False
+
+
+def check_password(password: str, hashed: str) -> bool:
+    """Backward-compatible name for :func:`verify_password_hash`."""
+    return verify_password_hash(password, hashed)
+
+
+def is_valid_password_hash(stored: str) -> bool:
+    parts = (stored or '').strip().split('$')
+    return len(parts) == 6 and parts[0] == 'scrypt'
+
+
+def _load_secret_key(config, orchestrator) -> str:
+    """Session-signing key that survives restarts.
+
+    Order: ``MESHCONSOLE_SECRET_KEY`` env, ``[Security] secret_key``, then a
+    0600 file next to the database (created on first use).  Falls back to a
+    per-process random key if nothing can be persisted.
+    """
+    key = os.getenv(ENV_SECRET_KEY, '').strip() or config.get('Security', 'secret_key', fallback='').strip()
+    if key:
+        return key
+
+    db_file = getattr(getattr(orchestrator, 'db_handler', None), 'db_file', None)
+    if isinstance(db_file, str) and db_file and db_file != ':memory:' and not db_file.startswith('file:'):
+        path = os.path.join(os.path.dirname(os.path.abspath(db_file)), SECRET_KEY_FILENAME)
+        try:
+            with open(path, 'r', encoding='ascii') as f:
+                key = f.read().strip()
+            if len(key) >= 32:
+                return key
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"Cannot read session key file {path}: {e}")
+        key = secrets.token_hex(32)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='ascii') as f:
+                f.write(key + '\n')
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return key
+        except OSError as e:
+            logger.warning(
+                f"Cannot persist the session key to {path} ({e}); "
+                f"logins will not survive a restart. Set [Security] secret_key or {ENV_SECRET_KEY}.")
+            return key
+    return secrets.token_hex(32)
+
+
+class _SessionInterface(SecureCookieSessionInterface):
+    """Marks the session cookie Secure whenever the request arrived over
+    HTTPS (directly, or via a trusted proxy)."""
+
+    def get_cookie_secure(self, app):
+        try:
+            return bool(request.is_secure)
+        except RuntimeError:
+            return False
+
+
+def _is_loopback(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
+
+
+def _csv_safe(value):
+    """Neutralise spreadsheet formula injection in exported text cells."""
+    if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + value
+    return value
 
 
 def _generate_brand_icon(size: int) -> bytes:
@@ -144,48 +374,333 @@ def create_app(orchestrator):
     Returns:
         A configured Flask app ready to run.
     """
-    # Resolve template directory
+    from meshconsole import __version__
+
     try:
-        template_dir = importlib.resources.files('meshconsole') / 'templates'
-        app = Flask(__name__, template_folder=str(template_dir))
+        package_dir = str(importlib.resources.files('meshconsole'))
     except (TypeError, AttributeError):
-        template_dir = os.path.join(os.path.dirname(__file__), 'templates')
-        app = Flask(__name__, template_folder=template_dir)
+        package_dir = os.path.dirname(os.path.abspath(__file__))
+    template_dir = os.path.join(package_dir, 'templates')
+    static_dir = os.path.join(package_dir, 'static')
 
-    app.secret_key = secrets.token_hex(32)
+    app = Flask(__name__, template_folder=template_dir,
+                static_folder=static_dir, static_url_path='/static')
 
-    # Get config from orchestrator
     config = orchestrator.config
+    db = orchestrator.db_handler
 
-    # Configure CORS
-    cors_enabled = config.getboolean('Security', 'cors_enabled', fallback=False)
-    if cors_enabled:
-        cors_origins = config.get('Security', 'cors_origins', fallback='http://localhost,http://127.0.0.1').split(',')
-        CORS(app, resources={
-            r"/packets": {"origins": cors_origins},
-            r"/send-message": {"origins": cors_origins},
-            r"/traceroute": {"origins": cors_origins},
-            r"/stats": {"origins": cors_origins},
-            r"/export": {"origins": cors_origins},
-            r"/auth/*": {"origins": cors_origins}
-        })
+    def cfg(section, key, fallback=''):
+        try:
+            return (config.get(section, key, fallback=fallback) or '').strip()
+        except Exception:
+            return fallback
 
-    require_auth = _make_require_auth(config)
-    _cache = _ResponseCache()
+    def cfg_int(section, key, fallback):
+        try:
+            return int(cfg(section, key, str(fallback)) or fallback)
+        except ValueError:
+            return fallback
 
-    # ── Response compression ──────────────────────────────────
-    # The JSON feeds and the HTML shell are large and highly repetitive
-    # (the packet feed is ~6 MB raw, under 1 MB gzipped). Compress here so
-    # it works out of the box, with or without a reverse proxy in front.
-    _gzip_types = {'application/json', 'text/html', 'application/javascript',
-                   'text/css', 'text/plain', 'application/manifest+json'}
-    _gzip_memo = {}  # request path -> (crc32, length, compressed bytes)
+    def cfg_bool(section, key, fallback):
+        value = cfg(section, key, '').lower()
+        if value in ('1', 'true', 'yes', 'on'):
+            return True
+        if value in ('0', 'false', 'no', 'off'):
+            return False
+        return fallback
+
+    # ── Reverse proxy awareness ───────────────────────────────
+    trusted_proxies = max(0, cfg_int('Web', 'trusted_proxies', 0))
+    if trusted_proxies:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=trusted_proxies,
+                                x_proto=trusted_proxies, x_host=trusted_proxies)
+
+    # ── Sessions ──────────────────────────────────────────────
+    auth_timeout = max(1, cfg_int('Security', 'auth_timeout', 60))
+    app.secret_key = _load_secret_key(config, orchestrator)
+    app.session_interface = _SessionInterface()
+    app.config.update(
+        SESSION_COOKIE_NAME='meshconsole_session',
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE='Lax',
+        PERMANENT_SESSION_LIFETIME=timedelta(minutes=auth_timeout),
+        MAX_CONTENT_LENGTH=64 * 1024,
+        JSON_SORT_KEYS=False,
+    )
+
+    # ── Access model ──────────────────────────────────────────
+    password_plain = cfg('Security', 'auth_password')
+    password_hash = cfg('Security', 'auth_password_hash')
+    default_password = password_plain.lower() in DEFAULT_PASSWORDS
+    if default_password:
+        password_plain = ''
+    if password_hash and not is_valid_password_hash(password_hash):
+        logger.error("[Security] auth_password_hash is not a valid scrypt hash "
+                     "(create one with 'meshconsole hash-password'); ignoring it.")
+        password_hash = ''
+    auth_configured = bool(password_plain or password_hash)
+    allow_open_send = cfg_bool('Security', 'allow_unauthenticated_send', False)
+    # No password, and the operator explicitly accepted that: everyone is trusted.
+    open_access = (not auth_configured) and allow_open_send
+    transmit_enabled = auth_configured or open_access
+    public_read = cfg_bool('Security', 'public_read', True)
+
+    if open_access:
+        logger.warning(
+            "SECURITY: no password is set and allow_unauthenticated_send = true — "
+            "ANYONE who can reach this web UI can transmit on your radios and read direct messages.")
+    elif not auth_configured:
+        logger.warning(
+            "SECURITY: %s. Sending messages, traceroutes, channel changes, exports and "
+            "direct-message views are DISABLED until [Security] auth_password (or "
+            "auth_password_hash) is set to a real password.",
+            "auth_password is still the default" if default_password else "no auth_password is configured")
+
+    login_limiter = AttemptLimiter(max_attempts=5, window_seconds=300)
+    transmit_bucket = TokenBucket(capacity=max(1, cfg_int('Security', 'transmit_per_minute', 10)),
+                                  per_seconds=60)
+
+    def client_ip() -> str:
+        return request.remote_addr or 'unknown'
+
+    def is_authenticated() -> bool:
+        if open_access:
+            return True
+        if not auth_configured or not session.get('authenticated'):
+            return False
+        try:
+            started = float(session.get('auth_at', 0))
+        except (TypeError, ValueError):
+            started = 0.0
+        if time.time() - started > auth_timeout * 60:
+            session.clear()
+            return False
+        return True
+
+    def _auth_refusal():
+        if not auth_configured:
+            return jsonify({
+                'success': False,
+                'error': ('This feature is disabled because no password has been set. '
+                          'Set [Security] auth_password in config.ini and restart MeshConsole.'),
+                'transmit_enabled': False,
+            }), 403
+        return jsonify({'success': False, 'error': 'Authentication required', 'auth_required': True}), 401
+
+    def require_auth(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            if not is_authenticated():
+                return _auth_refusal()
+            return f(*args, **kwargs)
+        return decorated
+
+    def transmits(f):
+        """Auth plus an airtime rate limit, for routes that key the radio."""
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            if not is_authenticated():
+                return _auth_refusal()
+            wait = transmit_bucket.take(client_ip())
+            if wait:
+                resp = jsonify({'success': False,
+                                'error': f'Too many transmissions — try again in {wait}s',
+                                'retry_after': wait})
+                resp.status_code = 429
+                resp.headers['Retry-After'] = str(wait)
+                return resp
+            return f(*args, **kwargs)
+        return decorated
+
+    # ── CORS ──────────────────────────────────────────────────
+    if cfg_bool('Security', 'cors_enabled', False):
+        origins = [o.strip() for o in cfg('Security', 'cors_origins',
+                                          'http://localhost,http://127.0.0.1').split(',') if o.strip()]
+        try:
+            from flask_cors import CORS
+            CORS(app, origins=origins, supports_credentials=True,
+                 allow_headers=['Content-Type', CSRF_HEADER])
+        except ImportError:
+            logger.error("cors_enabled = true but Flask-CORS is not installed")
+
+    cache = ResponseCache(max_entries=96)
+
+    # ── Request helpers ───────────────────────────────────────
+
+    def int_arg(name, default, lo, hi):
+        """Integer query parameter clamped to ``lo..hi``; 400 on garbage."""
+        raw = request.args.get(name)
+        if raw is None or raw == '':
+            return default
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise BadRequest(f"'{name}' must be a whole number")
+        return max(lo, min(hi, value))
+
+    def str_arg(name, max_len=MAX_ID_LENGTH):
+        value = (request.args.get(name) or '').strip()
+        if len(value) > max_len:
+            raise BadRequest(f"'{name}' is too long")
+        return value
+
+    def backend_arg(name='backend'):
+        value = str_arg(name, 32).lower()
+        if value and value not in _VALID_BACKENDS:
+            raise BadRequest(f"'{name}' must be one of: {', '.join(_VALID_BACKENDS)}")
+        return value or None
+
+    def json_body() -> dict:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise BadRequest('Request body must be a JSON object')
+        return data
+
+    def body_str(data, key, *, required=True, max_len=MAX_ID_LENGTH):
+        value = data.get(key)
+        if value is None or value == '':
+            if required:
+                raise BadRequest(f"Missing '{key}'")
+            return None
+        if not isinstance(value, str):
+            raise BadRequest(f"'{key}' must be text")
+        value = value.strip()
+        if not value and required:
+            raise BadRequest(f"Missing '{key}'")
+        if len(value) > max_len:
+            raise BadRequest(f"'{key}' is too long")
+        return value or None
+
+    def body_int(data, key, lo, hi, *, default=None):
+        value = data.get(key, default)
+        if isinstance(value, bool) or value is None:
+            raise BadRequest(f"Missing or invalid '{key}'")
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            raise BadRequest(f"'{key}' must be a whole number")
+        if not lo <= value <= hi:
+            raise BadRequest(f"'{key}' must be between {lo} and {hi}")
+        return value
+
+    def body_message(data, backend_name, key='message'):
+        message = data.get(key)
+        if not isinstance(message, str) or not message.strip():
+            raise BadRequest('Message is empty')
+        limit = MAX_MESSAGE_BYTES.get(backend_name, min(MAX_MESSAGE_BYTES.values()))
+        size = len(message.encode('utf-8'))
+        if size > limit:
+            raise BadRequest(f'Message is too long ({size} bytes; the limit is {limit})')
+        return message
+
+    def dumps(obj) -> str:
+        return json.dumps(obj, default=orchestrator._json_serializer)
+
+    def json_response(payload: str, status=200):
+        return Response(payload, status=status, mimetype='application/json')
+
+    def server_error(what, exc, status=500, **extra):
+        """Log the real error under a short id; tell the client only the id."""
+        error_id = uuid.uuid4().hex[:8]
+        logger.error(f"{what} failed [{error_id}]: {exc}", exc_info=not isinstance(exc, (ConnectionError, TimeoutError)))
+        body = {'success': False, 'error': f'{what} failed (ref {error_id})', 'error_id': error_id}
+        body.update(extra)
+        return jsonify(body), status
+
+    def transmit_error(what, exc):
+        """Map a failed send to an honest status code."""
+        if isinstance(exc, UnknownDeviceError):
+            return jsonify({'success': False, 'error': 'No such device'}), 404
+        if isinstance(exc, TracerouteBusyError):
+            resp = jsonify({'success': False, 'error': 'Another traceroute is already running', 'busy': True})
+            resp.status_code = 409
+            resp.headers['Retry-After'] = '10'
+            return resp
+        if isinstance(exc, ConnectionError):
+            logger.warning(f"{what}: radio unavailable: {exc}")
+            return jsonify({'success': False, 'error': 'The radio is not connected right now'}), 503
+        if isinstance(exc, MeshtasticToolError):
+            logger.warning(f"{what} rejected: {exc}")
+            return jsonify({'success': False, 'error': 'The radio could not carry out this request'}), 502
+        return server_error(what, exc, status=502)
+
+    def local_offset_minutes() -> int:
+        offset = datetime.now().astimezone().utcoffset() or timedelta(0)
+        return int(offset.total_seconds() // 60)
+
+    def is_dm(packet) -> bool:
+        check = getattr(orchestrator, 'is_dm_packet', None)
+        try:
+            return bool(check(packet)) if check else _db_is_dm_packet(packet)
+        except Exception:
+            return _db_is_dm_packet(packet)
+
+    def backend_of(node_id: str) -> str:
+        return 'meshcore' if str(node_id).startswith('mc:') else 'meshtastic'
+
+    def contacts_of(backend):
+        snap = getattr(backend, 'contacts_snapshot', None)
+        if snap:
+            return snap()
+        try:
+            return list(getattr(backend, '_contacts', {}).items())
+        except RuntimeError:
+            return []
+
+    # ── Request / response hooks ──────────────────────────────
+
+    @app.errorhandler(BadRequest)
+    def _bad_request(e):
+        return jsonify({'success': False, 'error': str(e)}), 400
+
+    @app.errorhandler(413)
+    def _too_large(e):
+        return jsonify({'success': False, 'error': 'Request is too large'}), 413
+
+    @app.before_request
+    def _gatekeeper():
+        if request.method not in _SAFE_METHODS:
+            if request.headers.get(CSRF_HEADER) != CSRF_VALUE:
+                return jsonify({
+                    'success': False,
+                    'error': f'Missing {CSRF_HEADER} header',
+                    'csrf': True,
+                }), 403
+        if not public_read and request.endpoint not in _ALWAYS_OPEN and not is_authenticated():
+            return _auth_refusal()
+        return None
+
+    _gzip_types = {'application/json', 'text/html', 'application/javascript', 'text/javascript',
+                   'text/css', 'text/plain', 'application/manifest+json', 'image/svg+xml'}
+    _gzip_memo: 'OrderedDict[str, tuple]' = OrderedDict()
+    _gzip_lock = threading.Lock()
 
     @app.after_request
-    def _compress_response(resp):
+    def _finish_response(resp):
+        # Security headers on everything
+        resp.headers.setdefault('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+        resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        resp.headers.setdefault('Referrer-Policy', 'same-origin')
+        resp.headers.setdefault('X-Frame-Options', 'DENY')
+        resp.headers.setdefault('Permissions-Policy',
+                                'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)')
+
+        # App code revalidates on every load (ES module imports carry no
+        # version); pinned third-party files and fonts are immutable.
+        if request.endpoint == 'static' and resp.status_code in (200, 304):
+            path = request.path.lower()
+            if path.startswith('/static/vendor/') or path.endswith(('.woff2', '.woff', '.ttf', '.otf')):
+                resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            else:
+                resp.headers['Cache-Control'] = 'no-cache'
+        elif resp.mimetype == 'application/json' and 'Cache-Control' not in resp.headers:
+            resp.headers['Cache-Control'] = 'no-store'
+
+        # Compression: the JSON feeds are large and repetitive.
         if (resp.status_code != 200
                 or resp.direct_passthrough
-                or resp.is_streamed               # SSE /stream must not buffer
+                or resp.is_streamed               # SSE and exports must not buffer
                 or 'Content-Encoding' in resp.headers
                 or resp.mimetype not in _gzip_types
                 or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()):
@@ -193,31 +708,35 @@ def create_app(orchestrator):
         data = resp.get_data()
         if len(data) < 1024:
             return resp
-        # Cached endpoints return identical bytes for many requests in a
-        # row; a checksum is far cheaper than compressing them again.
+        # Cached endpoints return identical bytes many times in a row; a
+        # checksum is far cheaper than compressing them again.
         key = request.full_path
         crc = zlib.crc32(data)
-        memo = _gzip_memo.get(key)
-        if memo and memo[0] == crc and memo[1] == len(data):
-            compressed = memo[2]
-        else:
+        with _gzip_lock:
+            memo = _gzip_memo.get(key)
+            if memo and memo[0] == crc and memo[1] == len(data):
+                _gzip_memo.move_to_end(key)
+                compressed = memo[2]
+            else:
+                compressed = None
+        if compressed is None:
             compressed = gzip.compress(data, compresslevel=5)
-            if len(_gzip_memo) >= 64:
-                _gzip_memo.clear()
-            _gzip_memo[key] = (crc, len(data), compressed)
+            if len(key) <= 512:
+                with _gzip_lock:
+                    _gzip_memo[key] = (crc, len(data), compressed)
+                    _gzip_memo.move_to_end(key)
+                    while len(_gzip_memo) > 48:
+                        _gzip_memo.popitem(last=False)
         resp.set_data(compressed)
         resp.headers['Content-Encoding'] = 'gzip'
         resp.headers.add('Vary', 'Accept-Encoding')
         return resp
 
-    # ── Routes ────────────────────────────────────────────────
+    # ── Shell and PWA ─────────────────────────────────────────
 
     @app.route('/')
     def index():
-        from meshconsole import __version__
         rendered = render_template('index.html', version=__version__)
-        # Never cache the HTML shell — we iterate on it during tests and the
-        # SW would otherwise serve a stale copy until the next version bump.
         return Response(rendered, mimetype='text/html', headers={
             'Cache-Control': 'no-cache, no-store, must-revalidate',
             'Pragma': 'no-cache',
@@ -226,9 +745,7 @@ def create_app(orchestrator):
 
     @app.route('/manifest.webmanifest')
     def pwa_manifest():
-        """PWA manifest (v3.15.0). Lets users install MeshConsole as a
-        standalone app and registers the channel-URL share-target."""
-        return jsonify({
+        resp = jsonify({
             "name": "MeshConsole",
             "short_name": "MeshConsole",
             "description": "Live monitoring and control for Meshtastic and MeshCore mesh radio networks",
@@ -248,87 +765,82 @@ def create_app(orchestrator):
                 "params": {"title": "title", "text": "share", "url": "share"},
             },
         })
+        resp.mimetype = 'application/manifest+json'
+        resp.headers['Cache-Control'] = 'public, max-age=3600'
+        return resp
+
+    _icon_cache: dict = {}
 
     @app.route('/static/icon-<int:size>.png')
     def pwa_icon(size):
-        """Generate a brand-coloured PNG icon at request time so we don't
-        ship binary assets in the package. Cached aggressively by the SW."""
+        """Brand icon rendered on demand, so the package ships no binaries."""
         if size not in (192, 512):
             return Response(status=404)
-        png = _generate_brand_icon(size)
+        png = _icon_cache.get(size)
+        if png is None:
+            png = _icon_cache[size] = _generate_brand_icon(size)
         return Response(png, mimetype='image/png',
                         headers={'Cache-Control': 'public, max-age=86400'})
 
     @app.route('/service-worker.js')
     def pwa_service_worker():
-        """Tiny service worker — caches the app shell so the UI loads
-        instantly on repeat visits and survives brief network blips. Live
-        data still flows from /stream and the JSON endpoints, never cached.
-        """
-        # Bumping the cache name on each release invalidates the old shell.
-        from meshconsole import __version__
-        sw = """
-const CACHE = 'meshconsole-shell-VERSION';
-// Don't cache the HTML root — we want every visit to fetch the latest UI.
-// The SW still caches static assets like icons + the manifest.
-const SHELL = ['/manifest.webmanifest'];
+        """Serve static/sw.js with the release version stamped in, so each
+        release invalidates the previous cached shell."""
+        sw_path = os.path.join(static_dir, 'sw.js')
+        try:
+            with open(sw_path, 'r', encoding='utf-8') as f:
+                body = f.read().replace('__VERSION__', __version__)
+        except OSError:
+            body = _FALLBACK_SERVICE_WORKER
+        return Response(body, mimetype='application/javascript', headers={
+            'Cache-Control': 'no-cache',
+            'Service-Worker-Allowed': '/',
+        })
 
-self.addEventListener('install', (event) => {
-    event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
-    self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-    event.waitUntil(
-        caches.keys().then(names => Promise.all(
-            names.filter(n => n !== CACHE).map(n => caches.delete(n))
-        ))
-    );
-    self.clients.claim();
-});
-
-self.addEventListener('fetch', (event) => {
-    const req = event.request;
-    if (req.method !== 'GET') return;
-    const url = new URL(req.url);
-    // Never cache live data, control endpoints, SSE, or the HTML root.
-    if (url.pathname === '/' || url.pathname.endsWith('.html')) return;
-    const live = ['/packets','/nodes','/stats','/stream','/cinema/','/channels',
-                  '/network-map-data','/mesh-graph','/conversations','/messages',
-                  '/auth/','/send-','/api/'];
-    if (live.some(p => url.pathname.startsWith(p))) return;
-    // App shell: cache-first, then network. Mismatched cache reads fall back
-    // to network so a stale entry never wedges the UI.
-    event.respondWith(
-        caches.match(req).then(hit => hit || fetch(req).then(resp => {
-            if (resp && resp.ok && url.origin === location.origin) {
-                const clone = resp.clone();
-                caches.open(CACHE).then(c => c.put(req, clone));
-            }
-            return resp;
-        }).catch(() => hit))
-    );
-});
-""".replace('VERSION', __version__)
-        return Response(sw, mimetype='application/javascript')
+    # ── Authentication ────────────────────────────────────────
 
     @app.route('/auth/login', methods=['POST'])
     def login():
-        try:
-            data = request.get_json()
-            password = data.get('password', '')
-            auth_password = config.get('Security', 'auth_password', fallback='')
-            if not auth_password:
-                return jsonify({'success': False, 'error': 'Authentication not configured'}), 400
-            if password == auth_password:
-                session['authenticated'] = True
-                session['auth_time'] = datetime.now().isoformat()
-                return jsonify({'success': True, 'message': 'Authentication successful'})
-            else:
-                return jsonify({'success': False, 'error': 'Invalid password'}), 401
-        except Exception as e:
-            logger.error(f"Authentication error: {e}")
-            return jsonify({'success': False, 'error': 'Authentication failed'}), 500
+        if not auth_configured:
+            return jsonify({
+                'success': False,
+                'error': ('No password has been set on this MeshConsole. '
+                          'Set [Security] auth_password in config.ini and restart.'),
+            }), 403
+
+        ip = client_ip()
+        wait = login_limiter.retry_after(ip)
+        if wait:
+            resp = jsonify({'success': False,
+                            'error': f'Too many failed attempts — try again in {wait}s',
+                            'retry_after': wait})
+            resp.status_code = 429
+            resp.headers['Retry-After'] = str(wait)
+            return resp
+
+        password = json_body().get('password')
+        if not isinstance(password, str) or not password or len(password) > 1024:
+            login_limiter.record(ip)
+            return jsonify({'success': False, 'error': 'Invalid password'}), 401
+
+        ok = False
+        if password_hash:
+            ok = verify_password_hash(password, password_hash)
+        if not ok and password_plain:
+            ok = hmac.compare_digest(password.encode('utf-8'), password_plain.encode('utf-8'))
+
+        if not ok:
+            login_limiter.record(ip)
+            logger.warning(f"Failed login from {ip}")
+            return jsonify({'success': False, 'error': 'Invalid password'}), 401
+
+        login_limiter.reset(ip)
+        session.clear()
+        session.permanent = True
+        session['authenticated'] = True
+        session['auth_at'] = time.time()
+        logger.info(f"Login from {ip}")
+        return jsonify({'success': True, 'message': 'Authentication successful'})
 
     @app.route('/auth/logout', methods=['POST'])
     def logout():
@@ -337,222 +849,290 @@ self.addEventListener('fetch', (event) => {
 
     @app.route('/auth/status')
     def auth_status():
-        auth_password = config.get('Security', 'auth_password', fallback='')
-        auth_required = bool(auth_password)
-        if not auth_required:
-            return jsonify({'auth_required': False, 'authenticated': True})
-        authenticated = session.get('authenticated', False)
-        if authenticated and 'auth_time' in session:
-            auth_timeout = config.getint('Security', 'auth_timeout', fallback=60)
-            auth_time = datetime.fromisoformat(session['auth_time'])
-            if datetime.now() - auth_time > timedelta(minutes=auth_timeout):
-                session.clear()
-                authenticated = False
-        return jsonify({'auth_required': auth_required, 'authenticated': authenticated})
+        return jsonify({
+            # False only when the operator runs with no password on purpose.
+            'auth_required': not open_access,
+            'authenticated': is_authenticated(),
+            'auth_configured': auth_configured,
+            'transmit_enabled': transmit_enabled,
+            'public_read': public_read,
+        })
 
-    @app.route('/packets')
-    def get_packets():
-        max_packets = orchestrator.max_packets_memory
-        limit = int(request.args.get('limit', max_packets))
-        offset = int(request.args.get('offset', 0))
-        port_filter = request.args.get('port_filter', '')
-        node_filter = request.args.get('node_filter', '')
-        backend_filter = request.args.get('backend', '')
-        device_filter = request.args.get('device_id', '')
-        unique_locations = request.args.get('unique_locations', '') == '1'
+    # ── Health ────────────────────────────────────────────────
 
-        if node_filter or port_filter or unique_locations or backend_filter or device_filter:
-            effective_port_filter = 'POSITION_APP,NODEINFO_APP,NODEINFO' if unique_locations else (port_filter or None)
-            db_limit = max_packets if unique_locations else (offset + limit)
-            packets = orchestrator.db_handler.fetch_packets_filtered(
-                node_filter=node_filter or None,
-                port_filter=effective_port_filter,
-                limit=db_limit,
-                backend=backend_filter or None,
-                device_id=device_filter or None,
-            )
+    @app.route('/api/health')
+    def api_health():
+        get_health = getattr(orchestrator, 'get_health', None)
+        health = dict(get_health()) if get_health else {
+            'status': 'ok' if getattr(orchestrator, 'is_connected', False) else 'degraded',
+            'version': __version__,
+            'uptime_seconds': 0,
+            'backends': [],
+            'sse_clients': 0,
+            'time': {
+                'utc': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'utc_offset_minutes': local_offset_minutes(),
+            },
+        }
+        authed = is_authenticated()
+        if not public_read and not authed:
+            return jsonify({'status': health.get('status'), 'version': health.get('version', __version__)})
 
-            if unique_locations:
-                seen_locations = {}
-                for packet in packets:
-                    lat = packet.get('latitude')
-                    lon = packet.get('longitude')
-                    if lat is not None and lon is not None:
-                        location_key = (round(lat, 5), round(lon, 5))
-                        if location_key not in seen_locations:
-                            seen_locations[location_key] = packet
-                packets = list(seen_locations.values())
+        if not authed:
+            # Error strings can name serial ports and hosts.
+            health['backends'] = [{k: v for k, v in b.items() if k != 'last_error'}
+                                  for b in health.get('backends', [])]
 
-            # Bulk-resolve node names in one pass instead of per-packet
-            all_ids = set()
-            for packet in packets:
-                all_ids.add(packet.get('from_id', ''))
-                all_ids.add(packet.get('to_id', ''))
-            all_ids.discard('')
-            name_map = orchestrator.resolve_node_names_bulk(all_ids)
-            for packet in packets:
-                packet['from_name'] = name_map.get(packet.get('from_id', ''), packet.get('from_id', ''))
-                packet['to_name'] = name_map.get(packet.get('to_id', ''), packet.get('to_id', ''))
+        database = {'size_bytes': 0, 'packets': 0, 'messages': 0,
+                    'retention_days': 0, 'oldest_packet': None}
+        db_info = getattr(db, 'db_info', None)
+        if db_info:
+            try:
+                info = db_info()
+                retention = info.get('retention') or {}
+                database = {
+                    'size_bytes': info.get('size_bytes', 0),
+                    'packets': info.get('packets', 0),
+                    'messages': info.get('messages', 0),
+                    'retention_days': retention.get('max_age_days', 0) or 0,
+                    'oldest_packet': info.get('oldest_packet'),
+                }
+            except Exception as e:
+                logger.debug(f"db_info unavailable: {e}")
+        health['database'] = database
+        return json_response(dumps(health))
 
-            total_packets = len(packets)
-            paginated_packets = packets[offset:offset + limit]
-        else:
-            with orchestrator.latest_packets_lock:
-                packets = list(orchestrator.latest_packets)
-            total_packets = len(packets)
-            packets = packets[::-1]
-            paginated_packets = packets[offset:offset + limit]
+    # ── Packets ───────────────────────────────────────────────
 
-        # Ensure all packets have top-level latitude/longitude for inline maps
-        for packet in paginated_packets:
+    def _enrich_packets(packets):
+        """Add map coordinates and decoded MeshCore routing to packet dicts.
+
+        Only top-level keys are added; nested structures are shared with
+        the live feed and must not be modified.
+        """
+        for packet in packets:
+            raw = packet.get('raw_packet')
+            if not isinstance(raw, dict):
+                raw = {}
+
             if not packet.get('latitude'):
-                raw = packet.get('raw_packet', {})
                 port = packet.get('port_name', '')
-                be = packet.get('backend', '')
                 if port in ('POSITION_APP', 'POSITION'):
-                    pos = raw.get('decoded', {}).get('position', {})
+                    pos = (raw.get('decoded') or {}).get('position') or {}
                     lat = pos.get('latitude', pos.get('latitudeI', 0) / 1e7 if 'latitudeI' in pos else None)
                     lon = pos.get('longitude', pos.get('longitudeI', 0) / 1e7 if 'longitudeI' in pos else None)
                     if lat and lon:
                         packet['latitude'] = lat
                         packet['longitude'] = lon
                         packet['altitude'] = pos.get('altitude', 0)
-                elif port in ('NODEINFO', 'NODEINFO_APP') and be == 'meshcore':
+                elif port in ('NODEINFO', 'NODEINFO_APP') and packet.get('backend') == 'meshcore':
                     lat = raw.get('adv_lat') or raw.get('latitude')
                     lon = raw.get('adv_lon') or raw.get('longitude')
                     if lat and lon:
                         packet['latitude'] = lat
                         packet['longitude'] = lon
 
-        # Enrich MeshCore packets with decoded route data + target resolution
-        for packet in paginated_packets:
-            raw = packet.get('raw_packet', {})
-            if packet.get('backend') == 'meshcore' and isinstance(raw, dict):
-                path = raw.get('path', '')
-                if path and len(path) >= 4:
-                    hash_size = raw.get('path_hash_size', 1) or 1
-                    packet['route_hops'] = orchestrator.decode_route(path, hash_size)
+            if packet.get('backend') != 'meshcore':
+                continue
+            try:
+                _enrich_meshcore_route(packet, raw)
+            except Exception as e:
+                logger.debug(f"Route enrichment skipped: {e}")
 
-                # Resolve routing target from pkt_payload.
-                # pkt_payload first 20 bytes = SHA256(target_pubkey)[:20]
-                pkt_payload = raw.get('pkt_payload', '')
-                pt = raw.get('payload_typename', '')
-                if pt in ('REQ', 'RESPONSE', 'ANON_REQ') and pkt_payload and len(pkt_payload) >= 2:
-                    # Byte 0 = target 1-byte hash, Byte 1 = sender 1-byte hash (REQ/RESPONSE)
-                    # ANON_REQ: Byte 0 = target hash, Bytes 1-64 = sender full pubkey
-                    # Build a mini route: [target_hash] + the RX path hops for context
-                    rx_path = raw.get('path', '')
-                    rx_hs = raw.get('path_hash_size', 1) or 1
-                    context_path = pkt_payload[:2] + rx_path[:rx_hs * 2 * 3]  # target + up to 3 nearby hops
-                    target_hops = orchestrator.decode_route(context_path, 1)
-                    target_info = {'name': None, 'candidates': 0, 'confidence': 0}
-                    if target_hops and target_hops[0]['candidates'] == 1:
-                        target_info = {
-                            'name': target_hops[0]['candidate_names'][0],
-                            'candidates': 1,
-                            'confidence': target_hops[0].get('confidence', 1.0),
-                        }
-                    elif target_hops and target_hops[0]['candidates'] > 1:
-                        hop = target_hops[0]
-                        target_info = {
-                            'name': hop.get('name'),
-                            'candidates': hop['candidates'],
-                            'confidence': hop.get('confidence', 0.3),
-                            'candidate_names': hop.get('candidate_names', []),
-                        }
+    def _enrich_meshcore_route(packet, raw):
+        path = raw.get('path', '')
+        if not isinstance(path, str):
+            path = ''
+        hash_size = raw.get('path_hash_size', 1) or 1
+        if path and len(path) >= 4:
+            packet['route_hops'] = orchestrator.decode_route(path, hash_size)
 
-                    # Resolve sender
-                    sender_info = None
-                    if pt == 'ANON_REQ' and len(pkt_payload) >= 66:
-                        # Bytes 1-64 (hex chars 2-66) = sender full pubkey
-                        sender_pk = pkt_payload[2:66].lower()
-                        sender_prefix = sender_pk[:12]
-                        for b in orchestrator.backends:
-                            if b.backend_type.value != 'meshcore':
-                                continue
-                            for pfx, contact in getattr(b, '_contacts', {}).items():
-                                fk = (contact.get('_full_pub_key', '') or '').lower()
-                                if fk and fk[:12] == sender_prefix:
-                                    sender_info = contact.get('adv_name', '') or pfx
-                                    break
-                            if sender_info:
-                                break
-                        if not sender_info:
-                            sender_info = sender_prefix
-                    elif pt in ('REQ', 'RESPONSE') and len(pkt_payload) >= 4:
-                        # Use RX path context for geo-aware sender resolution
-                        sender_hash = pkt_payload[2:4].lower()
-                        sender_context = sender_hash + rx_path[:rx_hs * 2 * 3]
-                        s_hops = orchestrator.decode_route(sender_context, 1)
-                        if s_hops and s_hops[0]['candidates'] >= 1:
-                            hop = s_hops[0]
-                            if hop['candidates'] == 1 or hop.get('confidence', 0) >= 0.5:
-                                sender_info = hop.get('name') or hop['candidate_names'][0]
+        # Routing target / sender, from the first bytes of the payload:
+        # byte 0 = target hash; byte 1 = sender hash (REQ/RESPONSE) or
+        # bytes 1-32 = sender public key (ANON_REQ).
+        pkt_payload = raw.get('pkt_payload', '')
+        ptype = raw.get('payload_typename', '')
+        if ptype not in ('REQ', 'RESPONSE', 'ANON_REQ') or not isinstance(pkt_payload, str) or len(pkt_payload) < 2:
+            return
 
-                    packet['target_node'] = target_info
-                    if sender_info:
-                        packet['sender_node'] = sender_info
+        nearby = path[:hash_size * 2 * 3]            # up to three RX hops for context
+        target_hops = orchestrator.decode_route(pkt_payload[:2] + nearby, 1)
+        target_info = {'name': None, 'candidates': 0, 'confidence': 0}
+        if target_hops:
+            hop = target_hops[0]
+            if hop['candidates'] == 1:
+                target_info = {
+                    'name': hop['candidate_names'][0],
+                    'candidates': 1,
+                    'confidence': hop.get('confidence', 1.0),
+                }
+            elif hop['candidates'] > 1:
+                target_info = {
+                    'name': hop.get('name'),
+                    'candidates': hop['candidates'],
+                    'confidence': hop.get('confidence', 0.3),
+                    'candidate_names': hop.get('candidate_names', []),
+                }
+            if hop.get('node_id'):
+                target_info['node_id'] = hop['node_id']
 
+        sender_info = None
+        if ptype == 'ANON_REQ' and len(pkt_payload) >= 66:
+            sender_prefix = pkt_payload[2:66].lower()[:12]
+            for b in orchestrator.backends:
+                if b.backend_type.value != 'meshcore':
+                    continue
+                for pfx, contact in contacts_of(b):
+                    full_key = (contact.get('_full_pub_key', '') or '').lower()
+                    if full_key and full_key[:12] == sender_prefix:
+                        sender_info = contact.get('adv_name', '') or pfx
+                        break
+                if sender_info:
+                    break
+            if not sender_info:
+                sender_info = sender_prefix
+        elif ptype in ('REQ', 'RESPONSE') and len(pkt_payload) >= 4:
+            s_hops = orchestrator.decode_route(pkt_payload[2:4].lower() + nearby, 1)
+            if s_hops and s_hops[0]['candidates'] >= 1:
+                hop = s_hops[0]
+                if hop['candidates'] == 1 or hop.get('confidence', 0) >= 0.5:
+                    sender_info = hop.get('name') or hop['candidate_names'][0]
+
+        packet['target_node'] = target_info
+        if sender_info:
+            packet['sender_node'] = sender_info
+
+    def _name_packets(packets):
+        ids = set()
+        for packet in packets:
+            ids.add(packet.get('from_id', ''))
+            ids.add(packet.get('to_id', ''))
+        ids.discard('')
+        ids.discard(None)
+        if not ids:
+            return
+        names = orchestrator.resolve_node_names_bulk(ids)
+        for packet in packets:
+            packet['from_name'] = names.get(packet.get('from_id', ''), packet.get('from_id', ''))
+            packet['to_name'] = names.get(packet.get('to_id', ''), packet.get('to_id', ''))
+
+    def _live_packets():
+        """Copies of the in-memory feed, newest first."""
+        snapshot = getattr(orchestrator, 'snapshot_packets', None)
+        if snapshot:
+            packets, _total = snapshot(newest_first=True)
+            return packets
+        with orchestrator.latest_packets_lock:
+            packets = [dict(p) for p in orchestrator.latest_packets]
+        packets.reverse()
+        return packets
+
+    @app.route('/packets')
+    def get_packets():
+        max_packets = max(1, int(orchestrator.max_packets_memory))
+        limit = int_arg('limit', min(max_packets, 1000), 1, 1000)
+        offset = int_arg('offset', 0, 0, 100000)
+        port_filter = str_arg('port_filter', 256)
+        node_filter = str_arg('node_filter')
+        backend_filter = backend_arg()
+        device_filter = str_arg('device_id')
+        unique_locations = request.args.get('unique_locations', '') == '1'
+        authed = is_authenticated()
+
+        filtered = bool(node_filter or port_filter or unique_locations or backend_filter or device_filter)
+        if filtered:
+            effective_ports = 'POSITION_APP,NODEINFO_APP,NODEINFO' if unique_locations else (port_filter or None)
+            db_limit = max_packets if unique_locations else (offset + limit)
+            packets = db.fetch_packets_filtered(
+                node_filter=node_filter or None,
+                port_filter=effective_ports,
+                limit=db_limit,
+                backend=backend_filter,
+                device_id=device_filter or None,
+                include_dm=authed,
+            )
+            if unique_locations:
+                seen = {}
+                for packet in packets:
+                    lat, lon = packet.get('latitude'), packet.get('longitude')
+                    if lat is not None and lon is not None:
+                        seen.setdefault((round(lat, 5), round(lon, 5)), packet)
+                packets = list(seen.values())
+        else:
+            packets = _live_packets()
+
+        if not authed:
+            # Belt and braces: nothing private leaves on any path.
+            packets = [p for p in packets if not is_dm(p)]
+
+        total = len(packets)
+        total_capped = False
+        counter = getattr(db, 'count_packets_filtered', None)
+        if filtered and not unique_locations and counter:
+            # How many rows match in all, not just how many were fetched.
+            count_key = f"pkt-count:{node_filter}:{port_filter}:{backend_filter}:{device_filter}:{int(authed)}"
+            cached_count = cache.get(count_key, ttl=20)
+            if cached_count is None:
+                cached_count = counter(
+                    node_filter=node_filter or None, port_filter=port_filter or None,
+                    backend=backend_filter, device_id=device_filter or None,
+                    include_dm=authed, cap=100000)
+                cache.set(count_key, cached_count)
+            total, total_capped = max(cached_count[0], total), bool(cached_count[1])
+
+        page = packets[offset:offset + limit]
+        if filtered:
+            _name_packets(page)
+        _enrich_packets(page)
         try:
-            response_data = {
-                'packets': paginated_packets,
-                'total': total_packets,
-                'filtered': bool(port_filter or node_filter or unique_locations or backend_filter)
-            }
-            packets_json = json.dumps(response_data, default=orchestrator._json_serializer)
-        except TypeError as e:
-            logger.error(f"Failed to serialize packets: {e}")
-            return jsonify({'error': 'Failed to serialize packets'}), 500
-        return Response(packets_json, mimetype='application/json')
+            payload = {'packets': page, 'total': total, 'filtered': filtered}
+            if total_capped:
+                payload['total_capped'] = True
+            body = dumps(payload)
+        except (TypeError, ValueError) as e:
+            return server_error('Reading packets', e)
+        return json_response(body)
+
+    # ── Nodes ─────────────────────────────────────────────────
 
     @app.route('/nodes')
     def get_nodes():
+        backend_filter = backend_arg()
+        cache_key = f"nodes:{backend_filter or ''}"
+        cached = cache.get(cache_key, ttl=15)
+        if cached:
+            return json_response(cached)
         try:
-            backend_filter = request.args.get('backend', '')
-
-            cache_key = f"nodes:{backend_filter}"
-            cached = _cache.get(cache_key, ttl=15)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            rows = orchestrator.db_handler.fetch_latest_per_node(
-                ('NODEINFO_APP', 'NODEINFO'), backend=backend_filter or None)
+            rows = db.fetch_latest_per_node(('NODEINFO_APP', 'NODEINFO'), backend=backend_filter)
 
             nodes_by_id = {}
-            db_names = {}  # fallback names from raw_packet
             for row in rows:
                 try:
                     node_id = row[0]
                     raw_packet = decode_raw_packet(row[1])
-                    node_backend = row[3] if len(row) > 3 and row[3] else ('meshcore' if node_id.startswith('mc:') else 'meshtastic')
-
+                    node_backend = row[3] if len(row) > 3 and row[3] else backend_of(node_id)
                     if node_backend == 'meshcore':
-                        db_name = (
-                            raw_packet.get('adv_name', '')
-                            or raw_packet.get('name', '')
-                            or node_id
-                        )
-                        db_short = ''
-                        hw_model = ''
+                        db_name = raw_packet.get('adv_name', '') or raw_packet.get('name', '') or node_id
+                        db_short = hw_model = role = ''
                     else:
-                        user = raw_packet.get('decoded', {}).get('user', {})
+                        user = (raw_packet.get('decoded') or {}).get('user') or {}
                         db_name = user.get('longName', node_id)
                         db_short = user.get('shortName', '')
                         hw_model = user.get('hwModel', '')
-
-                    db_names[node_id] = db_name
+                        role = user.get('role', '') or ''
                     nodes_by_id[node_id] = {
                         'id': node_id,
-                        'longName': db_name,  # will be overridden by live name below
+                        'longName': db_name,
                         'shortName': db_short,
                         'hwModel': hw_model,
                         'lastSeen': row[2],
                         'backend': node_backend,
                     }
+                    if role:
+                        nodes_by_id[node_id]['role'] = role
                 except Exception:
                     continue
 
-            # Bulk-resolve live names and short names
             live_names = orchestrator.resolve_node_names_bulk(list(nodes_by_id.keys()), db_fallback=False)
             short_names = orchestrator.node_short_name_map
             for node_id, node in nodes_by_id.items():
@@ -563,134 +1143,358 @@ self.addEventListener('fetch', (event) => {
                 if live_short:
                     node['shortName'] = live_short
 
-            # Also pull live nodes from ALL backend contacts caches
-            # (they may not have NODEINFO packets in DB yet)
-            all_backends = getattr(orchestrator, 'backends', [])
-            for b in all_backends:
+            # Nodes the radios know about that have not announced themselves yet
+            for b in getattr(orchestrator, 'backends', []):
                 if backend_filter and b.backend_type.value != backend_filter:
                     continue
                 if not b.is_connected:
                     continue
                 try:
-                    live_nodes = b.get_nodes()
-                    for node_id, unified_node in live_nodes.items():
-                        if node_id not in nodes_by_id:
+                    for node_id, unified in b.get_nodes().items():
+                        existing = nodes_by_id.get(node_id)
+                        if existing is None:
                             nodes_by_id[node_id] = {
                                 'id': node_id,
-                                'longName': unified_node.display_name or node_id,
-                                'shortName': unified_node.short_name or '',
+                                'longName': unified.display_name or node_id,
+                                'shortName': unified.short_name or '',
                                 'hwModel': '',
-                                'lastSeen': unified_node.last_seen or '',
+                                'lastSeen': unified.last_seen or '',
                                 'backend': b.backend_type.value,
                                 'device_id': b.device_id,
                             }
-                        else:
-                            # Update name from live cache if the DB one is just the raw ID
-                            existing = nodes_by_id[node_id]
-                            if existing['longName'] in (node_id, '', None) and unified_node.display_name:
-                                existing['longName'] = unified_node.display_name
+                        elif existing['longName'] in (node_id, '', None) and unified.display_name:
+                            existing['longName'] = unified.display_name
                 except Exception as e:
                     logger.debug(f"Error fetching nodes from {b.backend_type.value}: {e}")
 
-            # Filter out invalid/ghost nodes and the local node
-            local_id = orchestrator.local_node_id
+            local_ids = set(_local_ids())
             valid_nodes = []
             for node in nodes_by_id.values():
                 nid = node['id']
-                # Skip the local node (it's us, not a network peer)
-                if local_id and nid == local_id:
-                    continue
-                # Skip non-node IDs
+                if nid in local_ids:
+                    continue        # that's us, not a peer
                 if nid in ('channel', 'broadcast', 'self', 'mc:unknown', 'mc:mesh'):
                     continue
-                # Skip mc: nodes with purely numeric suffixes (pkt_hash artifacts)
-                mc_suffix = nid.removeprefix('mc:')
-                if nid.startswith('mc:') and mc_suffix.isdigit():
-                    continue
+                if nid.startswith('mc:') and nid[3:].isdigit():
+                    continue        # packet-hash artefacts
                 valid_nodes.append(node)
 
-            resp_json = json.dumps({'nodes': valid_nodes})
-            _cache.set(cache_key, resp_json)
-            return Response(resp_json, mimetype='application/json')
+            body = dumps({'nodes': valid_nodes})
+            cache.set(cache_key, body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error fetching nodes: {e}")
-            return jsonify({'error': str(e)}), 500
+            return server_error('Reading nodes', e, nodes=[])
 
-    @app.route('/send-message', methods=['POST'])
-    @require_auth
-    def send_message_api():
+    def _local_ids():
+        ids = []
+        getter = getattr(orchestrator, 'get_local_node_ids', None)
+        if getter:
+            try:
+                ids = list(getter())
+            except Exception:
+                ids = []
+        local = getattr(orchestrator, 'local_node_id', None)
+        if local and local not in ids:
+            ids.append(local)
+        return ids
+
+    # ── Per-node detail ───────────────────────────────────────
+
+    def _node_neighbors(node_id):
+        """Topology neighbours of a MeshCore node, strongest link first."""
+        if not node_id.startswith('mc:'):
+            return []
+        key = node_id[3:].lower()
+        cache_key = f"neigh:{key}"
+        cached = cache.get(cache_key, ttl=120)
+        if cached is not None:
+            return json.loads(cached)
+        neighbors = []
         try:
-            data = request.get_json()
-            destination = data.get('destination')
-            message = data.get('message')
-            device_id = data.get('device_id')  # v3.2.0: optional routing
+            graph = orchestrator.get_mesh_graph_data(focus_node=key, max_hops=1)
+            names = {n['id']: n.get('name') or n['id'] for n in graph.get('nodes', [])}
+            me = next((nid for nid in names if str(nid).lower().startswith(key)), None)
+            if me is not None:
+                for link in graph.get('links', []):
+                    src, dst = link.get('source'), link.get('target')
+                    other = dst if src == me else src if dst == me else None
+                    if other is None:
+                        continue
+                    other_s = str(other)
+                    is_key = len(other_s) >= 12 and all(c in '0123456789abcdef' for c in other_s[:12].lower())
+                    neighbors.append({
+                        'id': f"mc:{other_s[:12].lower()}" if is_key else None,
+                        'name': names.get(other, other_s),
+                        'count': link.get('count', 0),
+                    })
+                neighbors.sort(key=lambda n: n['count'], reverse=True)
+                neighbors = neighbors[:20]
+        except Exception as e:
+            logger.debug(f"Neighbour lookup failed for {node_id}: {e}")
+        cache.set(cache_key, json.dumps(neighbors))
+        return neighbors
 
-            if not destination or not message:
-                return jsonify({'success': False, 'error': 'Missing destination or message'}), 400
+    @app.route('/api/node/<path:node_id>/telemetry')
+    def api_node_telemetry(node_id):
+        if len(node_id) > MAX_ID_LENGTH:
+            raise BadRequest('Node id is too long')
+        hours = int_arg('hours', 24, 1, 720)
+        cache_key = f"tele:{node_id}:{hours}"
+        cached = cache.get(cache_key, ttl=30)
+        if cached:
+            return json_response(cached)
+        try:
+            points = db.fetch_node_telemetry(node_id, hours=hours, max_points=500)
+        except Exception as e:
+            return server_error('Reading telemetry', e, points=[])
+        body = dumps({'node_id': node_id, 'hours': hours, 'points': points})
+        cache.set(cache_key, body)
+        return json_response(body)
 
-            orchestrator.send_message(destination, message, device_id=device_id)
-            # Log sent message to DB for thread view
-            local_id = orchestrator.local_node_id or 'self'
-            if device_id:
-                for b in orchestrator.backends:
-                    if b.device_id == device_id and b.local_node_id:
-                        local_id = b.local_node_id
+    @app.route('/api/node/<path:node_id>')
+    def api_node(node_id):
+        if len(node_id) > MAX_ID_LENGTH:
+            raise BadRequest('Node id is too long')
+        authed = is_authenticated()
+        try:
+            summary = db.fetch_node_summary(node_id)
+            info = summary.get('last_nodeinfo') or {}
+
+            live = None
+            for b in getattr(orchestrator, 'backends', []):
+                try:
+                    if b.is_connected:
+                        live = b.get_nodes().get(node_id)
+                except Exception:
+                    live = None
+                if live is not None:
+                    break
+
+            if summary.get('last_seen') is None and live is None:
+                return jsonify({'success': False, 'error': 'Unknown node'}), 404
+
+            resolved = orchestrator.resolve_node_name(node_id)
+            name = resolved if resolved and resolved != node_id else (
+                info.get('name') or (live.display_name if live else '') or node_id)
+            short_name = (orchestrator.node_short_name_map.get(node_id, '')
+                          or info.get('short_name') or (live.short_name if live else '') or '')
+
+            position = summary.get('last_position')
+            if position is None and live is not None and live.latitude and live.longitude:
+                position = {'lat': live.latitude, 'lon': live.longitude, 'alt': None,
+                            'ts': live.last_seen or None}
+
+            # Latest reading of each metric over the last day
+            telemetry = None
+            fields = ('battery', 'voltage', 'channel_util', 'air_util_tx', 'snr', 'rssi')
+            points = db.fetch_node_telemetry(node_id, hours=24, max_points=500)
+            if points:
+                latest = dict.fromkeys(fields)
+                for point in reversed(points):
+                    for field in fields:
+                        if latest[field] is None and point.get(field) is not None:
+                            latest[field] = point[field]
+                    if all(v is not None for v in latest.values()):
                         break
-            backend_str = 'meshcore' if destination.startswith('mc:') else 'meshtastic'
-            orchestrator.db_handler.log_message(
+                if any(v is not None for v in latest.values()):
+                    telemetry = {**latest, 'ts': points[-1].get('ts')}
+
+            recent = db.fetch_packets_filtered(node_filter=node_id, limit=20, include_dm=authed)
+            if not authed:
+                recent = [p for p in recent if not is_dm(p)]
+            _name_packets(recent)
+            _enrich_packets(recent)
+
+            body = dumps({
+                'id': node_id,
+                'name': name,
+                'short_name': short_name,
+                'backend': info.get('backend') or backend_of(node_id),
+                'hw_model': info.get('hw_model') or '',
+                'role': info.get('role') or '',
+                'first_seen': summary.get('first_seen'),
+                'last_seen': summary.get('last_seen') or (live.last_seen if live else None),
+                'position': position,
+                'telemetry': telemetry,
+                'packets_24h': summary.get('packets_24h', 0),
+                'port_counts': summary.get('port_counts', {}),
+                'neighbors': _node_neighbors(node_id),
+                'recent_packets': recent,
+            })
+            return json_response(body)
+        except Exception as e:
+            return server_error('Reading node', e)
+
+    # ── Sending ───────────────────────────────────────────────
+
+    def _send_direct(destination, data):
+        """Send a DM and record it in the thread history once it is away."""
+        device_id = body_str(data, 'device_id', required=False)
+        message = body_message(data, backend_of(destination))
+        try:
+            backend = orchestrator.send_message(destination, message, device_id=device_id)
+        except Exception as e:
+            return transmit_error('Sending the message', e)
+
+        local_id = getattr(backend, 'local_node_id', None)
+        if not local_id and device_id:
+            for b in orchestrator.backends:
+                if b.device_id == device_id and b.local_node_id:
+                    local_id = b.local_node_id
+                    break
+        try:
+            db.log_message(
                 timestamp=datetime.now().isoformat(),
-                from_id=local_id,
+                from_id=local_id or orchestrator.local_node_id or 'self',
                 to_id=destination,
                 port_name='TEXT_MESSAGE',
                 message=message,
-                backend=backend_str,
-                device_id=device_id or '',
+                backend=backend_of(destination),
+                device_id=device_id or getattr(backend, 'device_id', '') or '',
             )
-            return jsonify({'success': True, 'message': 'Message sent successfully'})
         except Exception as e:
-            logger.error(f"Error sending message via API: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
+            logger.error(f"Sent message could not be recorded: {e}")
+        return jsonify({'success': True, 'message': 'Message sent successfully'})
+
+    @app.route('/send-message', methods=['POST'])
+    @transmits
+    def send_message_api():
+        data = json_body()
+        destination = body_str(data, 'destination')
+        return _send_direct(destination, data)
+
+    @app.route('/conversations/<path:node_id>/send', methods=['POST'])
+    @transmits
+    def send_thread_reply(node_id):
+        if len(node_id) > MAX_ID_LENGTH:
+            raise BadRequest('Node id is too long')
+        return _send_direct(node_id, json_body())
+
+    @app.route('/send-channel', methods=['POST'])
+    @transmits
+    def send_channel_message_api():
+        data = json_body()
+        channel_idx = body_int(data, 'channel', 0, 255)
+        device_id = body_str(data, 'device_id', required=False)
+        backend_name = 'meshcore'
+        if device_id:
+            for b in orchestrator.backends:
+                if b.device_id == device_id:
+                    backend_name = b.backend_type.value
+                    break
+        message = body_message(data, backend_name)
+        try:
+            orchestrator.send_channel_message(channel_idx, message, device_id=device_id)
+        except Exception as e:
+            return transmit_error('Sending the channel message', e)
+        cache.set('channels-list', None)   # show the new activity promptly
+        return jsonify({'success': True, 'message': 'Channel message sent'})
+
+    @app.route('/set-channel', methods=['POST'])
+    @transmits
+    def set_channel_api():
+        data = json_body()
+        channel_idx = body_int(data, 'channel', 0, 255)
+        channel_name = body_str(data, 'name', max_len=64)
+        device_id = body_str(data, 'device_id', required=False)
+        try:
+            orchestrator.set_channel(channel_idx, channel_name, device_id=device_id)
+        except Exception as e:
+            return transmit_error('Changing the channel', e)
+        cache.set('channels-list', None)
+        return jsonify({'success': True})
+
+    @app.route('/meshcore/flood-advert', methods=['POST'])
+    @transmits
+    def flood_advert():
+        data = request.get_json(silent=True)
+        data = data if isinstance(data, dict) else {}
+        device_id = body_str(data, 'device_id', required=False)
+        try:
+            result = orchestrator.send_flood_advertisement(device_id=device_id)
+        except Exception as e:
+            return transmit_error('Sending the advertisement', e)
+        if isinstance(result, dict) and not result.get('success', True):
+            return jsonify(result), 503
+        return jsonify(result)
+
+    @app.route('/traceroute', methods=['POST'])
+    @transmits
+    def traceroute_api():
+        data = json_body()
+        destination = body_str(data, 'destination')
+        hop_limit = body_int(data, 'hopLimit', 1, 10, default=7)
+        device_id = body_str(data, 'device_id', required=False)
+        try:
+            run = getattr(orchestrator, 'run_traceroute', None)
+            if run:
+                results = run(destination, hop_limit=hop_limit, device_id=device_id)
+            else:   # minimal orchestrators
+                orchestrator.clear_traceroute_results()
+                orchestrator.send_traceroute(destination, hop_limit)
+                deadline = time.time() + (10 if destination.startswith('mc:') else 30)
+                while not orchestrator.traceroute_completed and time.time() < deadline:
+                    time.sleep(0.1)
+                results = orchestrator.get_traceroute_results() or {
+                    'success': False, 'timeout': True,
+                    'error': 'Traceroute timed out — node may be unreachable or out of range'}
+        except Exception as e:
+            return transmit_error('Traceroute', e)
+        if isinstance(results, dict) and results.get('timeout'):
+            return json_response(dumps(results), status=504)
+        return json_response(dumps(results))
+
+    @app.route('/traceroute-results')
+    @require_auth
+    def get_traceroute_results():
+        try:
+            results = orchestrator.get_traceroute_results()
+        except Exception as e:
+            return server_error('Reading traceroute results', e)
+        if results:
+            return json_response(dumps(results))
+        return jsonify({'success': False, 'error': 'No traceroute results available'})
+
+    # ── Channels ──────────────────────────────────────────────
 
     @app.route('/channels')
     def get_channels():
-        """Return available MeshCore channels with activity data."""
+        """Channels known to the radios, with their latest activity."""
+        cached = cache.get('channels-list', ttl=10)
+        if cached:
+            return json_response(cached)
         try:
-            cached = _cache.get('channels-list', ttl=10)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            # Live channel configs from devices
             live_channels = []
             for b in orchestrator.backends:
                 if b.is_connected and hasattr(b, 'get_channels'):
                     btype = 'meshcore' if b.backend_type == BackendType.MESHCORE else 'meshtastic'
                     dev_name = getattr(b, '_device_name', '') or b.device_id
                     for ch in b.get_channels():
+                        ch = dict(ch)
                         ch['device_id'] = b.device_id
                         ch['device_name'] = dev_name
                         ch['backend'] = btype
                         live_channels.append(ch)
 
-            # Channel activity from database (split by backend)
-            db_channels = orchestrator.db_handler.fetch_channel_conversations()
-            activity_map = {}
-            for c in db_channels:
-                key = f"{c['channel_name']}:{c.get('backend', '')}"
-                activity_map[key] = c
+            db_channels = db.fetch_channel_conversations()
+            activity = {f"{c['channel_name']}:{c.get('backend', '')}": c for c in db_channels}
 
-            # Merge: combine same-backend devices, but keep different backends separate
+            # Same channel on several radios of one backend is one entry;
+            # the same name on different backends stays separate.
             merged = {}
             for lc in live_channels:
-                name = lc['name']
-                btype = lc.get('backend', '')
+                name, btype = lc['name'], lc.get('backend', '')
                 key = f"{name}:{btype}"
+                device = {'id': lc.get('device_id', ''),
+                          'name': lc.get('device_name', lc.get('device_id', '')),
+                          'backend': btype}
                 if key not in merged:
-                    act = activity_map.get(f"{name}:{btype}", {})
+                    act = activity.get(key, {})
                     merged[key] = {
                         'name': name,
                         'index': lc['index'],
                         'device_id': lc.get('device_id', ''),
-                        'devices': [{'id': lc.get('device_id', ''), 'name': lc.get('device_name', lc.get('device_id', '')), 'backend': btype}],
+                        'devices': [device],
                         'backend': btype,
                         'message_count': act.get('message_count', 0),
                         'last_timestamp': act.get('last_timestamp', ''),
@@ -698,13 +1502,13 @@ self.addEventListener('fetch', (event) => {
                         'last_sender_id': act.get('last_sender_id', ''),
                     }
                 else:
-                    merged[key]['devices'].append({'id': lc.get('device_id', ''), 'name': lc.get('device_name', lc.get('device_id', '')), 'backend': btype})
+                    merged[key]['devices'].append(device)
 
-            # Include DB-only channels (device disconnected but history exists)
+            # History for channels whose radio is not connected right now
             for dbc in db_channels:
-                db_key = f"{dbc['channel_name']}:{dbc.get('backend', '')}"
-                if db_key not in merged and not any(m['name'] == dbc['channel_name'] and m.get('backend') == dbc.get('backend') for m in merged.values()):
-                    merged[db_key] = {
+                key = f"{dbc['channel_name']}:{dbc.get('backend', '')}"
+                if key not in merged:
+                    merged[key] = {
                         'name': dbc['channel_name'],
                         'index': -1,
                         'device_id': '',
@@ -716,300 +1520,172 @@ self.addEventListener('fetch', (event) => {
                         'last_sender_id': dbc.get('last_sender_id', ''),
                     }
 
-            # Sort by last activity, resolve sender names
-            channel_list = sorted(merged.values(),
-                                  key=lambda c: c.get('last_timestamp', ''),
-                                  reverse=True)
-            # Only resolve node-style IDs, not bare names from MeshCore
-            node_ids = [c['last_sender_id'] for c in channel_list
-                        if c.get('last_sender_id', '').startswith(('mc:', '!'))]
-            name_map = orchestrator.resolve_node_names_bulk(list(set(node_ids))) if node_ids else {}
+            channel_list = sorted(merged.values(), key=lambda c: c.get('last_timestamp') or '', reverse=True)
+            node_ids = {c['last_sender_id'] for c in channel_list
+                        if (c.get('last_sender_id') or '').startswith(('mc:', '!'))}
+            name_map = orchestrator.resolve_node_names_bulk(list(node_ids)) if node_ids else {}
             for c in channel_list:
                 sid = c.get('last_sender_id', '')
                 c['last_sender_name'] = name_map.get(sid, sid)
 
-            resp_json = json.dumps({'channels': channel_list})
-            _cache.set('channels-list', resp_json)
-            return Response(resp_json, mimetype='application/json')
+            body = dumps({'channels': channel_list})
+            cache.set('channels-list', body)
+            return json_response(body)
         except Exception as e:
-            return jsonify({'channels': [], 'error': str(e)}), 500
+            return server_error('Reading channels', e, channels=[])
 
     @app.route('/channel-messages/<path:channel_name>')
     def get_channel_messages(channel_name):
-        """Return messages for a specific channel."""
+        if len(channel_name) > 128:
+            raise BadRequest('Channel name is too long')
+        limit = int_arg('limit', 1000, 1, 1000)
+        hours = int_arg('hours', 48, 1, 720)
+        search = str_arg('search', 128) or None
+        backend = backend_arg()
+
+        cache_key = f"ch-msgs:{channel_name}:{limit}:{hours}:{search or ''}:{backend or ''}"
+        cached = cache.get(cache_key, ttl=15)
+        if cached:
+            return json_response(cached)
         try:
-            limit = int(request.args.get('limit', 1000))
-            hours = int(request.args.get('hours', 48))
-            search = request.args.get('search', '').strip() or None
-            backend = request.args.get('backend', '').strip() or None
-
-            cache_key = f"ch-msgs:{channel_name}:{hours}:{search or ''}:{backend or ''}"
-            cached = _cache.get(cache_key, ttl=15)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            messages = orchestrator.db_handler.fetch_channel_messages(
-                channel_name, limit=limit, hours=hours, search=search, backend=backend
-            )
-            # Only resolve IDs that look like node addresses (mc: or !)
-            # MeshCore channel senders like "Major Distraction" are already names
-            node_ids = [m['from_id'] for m in messages
-                        if m['from_id'].startswith(('mc:', '!', 'channel'))]
-            name_map = orchestrator.resolve_node_names_bulk(list(set(node_ids))) if node_ids else {}
-            local_ids = set(orchestrator.get_local_node_ids())
+            messages = db.fetch_channel_messages(
+                channel_name, limit=limit, hours=hours, search=search, backend=backend)
+            # MeshCore channel senders are already names; only resolve real ids
+            node_ids = {m['from_id'] for m in messages
+                        if (m.get('from_id') or '').startswith(('mc:', '!', 'channel'))}
+            name_map = orchestrator.resolve_node_names_bulk(list(node_ids)) if node_ids else {}
+            local_ids = set(_local_ids())
             for m in messages:
                 m['from_name'] = name_map.get(m['from_id'], m['from_id'])
                 m['is_self'] = m['from_id'] in local_ids
-            resp_json = json.dumps({'channel_name': channel_name, 'messages': messages})
-            _cache.set(cache_key, resp_json)
-            return Response(resp_json, mimetype='application/json')
+            body = dumps({'channel_name': channel_name, 'messages': messages})
+            cache.set(cache_key, body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error fetching channel messages: {e}")
-            return jsonify({'messages': [], 'error': str(e)}), 500
+            return server_error('Reading channel messages', e, messages=[])
 
-    @app.route('/send-channel', methods=['POST'])
-    @require_auth
-    def send_channel_message_api():
-        """Send a message to a MeshCore channel."""
-        try:
-            data = request.get_json()
-            channel_idx = data.get('channel')
-            message = data.get('message')
-            device_id = data.get('device_id')
-
-            if channel_idx is None or not message:
-                return jsonify({'success': False, 'error': 'Missing channel or message'}), 400
-
-            orchestrator.send_channel_message(int(channel_idx), message, device_id=device_id)
-            return jsonify({'success': True, 'message': 'Channel message sent'})
-        except Exception as e:
-            logger.error(f"Error sending channel message: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
-
-    @app.route('/set-channel', methods=['POST'])
-    @require_auth
-    def set_channel_api():
-        """Set a MeshCore channel name."""
-        try:
-            data = request.get_json()
-            channel_idx = data.get('channel')
-            channel_name = data.get('name', '').strip()
-            device_id = data.get('device_id')
-
-            if channel_idx is None or not channel_name:
-                return jsonify({'success': False, 'error': 'Missing channel index or name'}), 400
-
-            orchestrator.set_channel(int(channel_idx), channel_name, device_id=device_id)
-            return jsonify({'success': True})
-        except Exception as e:
-            logger.error(f"Error setting channel: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
-
-    # ── Conversations / Private Messaging ────────────────────
+    # ── Direct messages ───────────────────────────────────────
 
     @app.route('/conversations')
     @require_auth
     def get_conversations():
-        """Return list of conversation threads."""
         try:
-            local_ids = orchestrator.get_local_node_ids()
-            conversations = orchestrator.db_handler.fetch_conversations(local_ids)
-            # Bulk-resolve node names
-            conv_ids = [c['node_id'] for c in conversations]
-            name_map = orchestrator.resolve_node_names_bulk(conv_ids)
+            conversations = db.fetch_conversations(_local_ids())
+            name_map = orchestrator.resolve_node_names_bulk([c['node_id'] for c in conversations])
             for conv in conversations:
                 conv['node_name'] = name_map.get(conv['node_id'], conv['node_id'])
-            return jsonify({'conversations': conversations})
+            return json_response(dumps({'conversations': conversations}))
         except Exception as e:
-            logger.error(f"Error fetching conversations: {e}")
-            return jsonify({'conversations': [], 'error': str(e)}), 500
+            return server_error('Reading conversations', e, conversations=[])
 
     @app.route('/conversations/<path:node_id>')
     @require_auth
     def get_thread(node_id):
-        """Return messages for a conversation thread."""
+        if len(node_id) > MAX_ID_LENGTH:
+            raise BadRequest('Node id is too long')
+        limit = int_arg('limit', 50, 1, 500)
         try:
-            local_ids = orchestrator.get_local_node_ids()
-            limit = int(request.args.get('limit', 50))
-            messages = orchestrator.db_handler.fetch_thread(node_id, local_ids, limit)
-            # Bulk-resolve names
-            msg_ids = set()
+            messages = db.fetch_thread(node_id, _local_ids(), limit)
+            ids = {node_id}
             for msg in messages:
-                msg_ids.add(msg['from_id'])
-                msg_ids.add(msg['to_id'])
-            msg_ids.add(node_id)
-            name_map = orchestrator.resolve_node_names_bulk(msg_ids)
+                ids.add(msg['from_id'])
+                ids.add(msg['to_id'])
+            name_map = orchestrator.resolve_node_names_bulk(ids)
             for msg in messages:
                 msg['from_name'] = name_map.get(msg['from_id'], msg['from_id'])
                 msg['to_name'] = name_map.get(msg['to_id'], msg['to_id'])
-            return jsonify({'messages': messages, 'node_id': node_id,
-                            'node_name': name_map.get(node_id, node_id)})
+            return json_response(dumps({'messages': messages, 'node_id': node_id,
+                                        'node_name': name_map.get(node_id, node_id)}))
         except Exception as e:
-            logger.error(f"Error fetching thread: {e}")
-            return jsonify({'messages': [], 'error': str(e)}), 500
+            return server_error('Reading conversation', e, messages=[])
 
-    @app.route('/conversations/<path:node_id>/send', methods=['POST'])
-    @require_auth
-    def send_thread_reply(node_id):
-        """Send a reply in a conversation thread."""
-        try:
-            data = request.get_json()
-            message = data.get('message', '')
-            device_id = data.get('device_id')
-            if not message:
-                return jsonify({'success': False, 'error': 'Empty message'}), 400
-            orchestrator.send_message(node_id, message, device_id=device_id)
-            # Log sent message to DB so it appears in the thread
-            local_id = orchestrator.local_node_id or 'self'
-            if device_id:
-                for b in orchestrator.backends:
-                    if b.device_id == device_id and b.local_node_id:
-                        local_id = b.local_node_id
-                        break
-            backend_str = 'meshcore' if node_id.startswith('mc:') else 'meshtastic'
-            orchestrator.db_handler.log_message(
-                timestamp=datetime.now().isoformat(),
-                from_id=local_id,
-                to_id=node_id,
-                port_name='TEXT_MESSAGE',
-                message=message,
-                backend=backend_str,
-                device_id=device_id or '',
-            )
-            return jsonify({'success': True})
-        except Exception as e:
-            logger.error(f"Error sending thread reply: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
-
-    @app.route('/traceroute', methods=['POST'])
-    @require_auth
-    def traceroute_api():
-        try:
-            data = request.get_json()
-            destination = data.get('destination')
-            hop_limit = data.get('hopLimit', 10)
-
-            if not destination:
-                return jsonify({'success': False, 'error': 'Missing destination'}), 400
-
-            orchestrator.clear_traceroute_results()
-            orchestrator.send_traceroute(destination, hop_limit)
-
-            # For MeshCore, use a shorter timeout — direct connections won't
-            # produce PATH_RESPONSE events
-            is_meshcore = destination.startswith('mc:')
-            timeout = 10 if is_meshcore else 30
-            start_time = time.time()
-            while not orchestrator.traceroute_completed and (time.time() - start_time) < timeout:
-                time.sleep(0.1)
-
-            results = orchestrator.get_traceroute_results()
-            if results:
-                return jsonify(results)
-            else:
-                return jsonify({
-                    'success': False,
-                    'error': 'Traceroute timed out — node may be unreachable or out of range',
-                    'timeout': True
-                })
-        except Exception as e:
-            logger.error(f"Error running traceroute via API: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
-
-    @app.route('/traceroute-results')
-    def get_traceroute_results():
-        try:
-            results = orchestrator.get_traceroute_results()
-            if results:
-                return jsonify(results)
-            else:
-                return jsonify({'success': False, 'error': 'No traceroute results available'})
-        except Exception as e:
-            logger.error(f"Error fetching traceroute results: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
+    # ── Status ────────────────────────────────────────────────
 
     @app.route('/status')
     def get_status():
         try:
             now = datetime.now()
-            server_uptime = int((now - orchestrator.server_start_time).total_seconds()) if orchestrator.server_start_time else 0
-            connection_uptime = int((now - orchestrator.connection_start_time).total_seconds()) if orchestrator.connection_start_time else 0
+            started = orchestrator.server_start_time
+            connected_at = orchestrator.connection_start_time
             connected = orchestrator.is_connected
-
             response = {
                 'connected': connected,
-                'server_start': orchestrator.server_start_time.isoformat() if orchestrator.server_start_time else None,
-                'connection_start': orchestrator.connection_start_time.isoformat() if orchestrator.connection_start_time else None,
-                'server_uptime_seconds': server_uptime,
-                'connection_uptime_seconds': connection_uptime,
+                'version': __version__,
+                'utc_offset_minutes': local_offset_minutes(),
+                'server_start': started.isoformat() if started else None,
+                'connection_start': connected_at.isoformat() if connected_at else None,
+                'server_uptime_seconds': int((now - started).total_seconds()) if started else 0,
+                'connection_uptime_seconds': int((now - connected_at).total_seconds()) if connected_at else 0,
                 'local_node_id': orchestrator.local_node_id,
             }
-
-            # Per-backend status
             if hasattr(orchestrator, 'get_backend_status'):
                 response['backends'] = orchestrator.get_backend_status()
                 response['backend_mode'] = getattr(orchestrator, 'backend_mode', 'meshtastic')
             else:
-                response['backends'] = {
-                    'meshtastic': {
-                        'connected': connected,
-                        'local_node_id': orchestrator.local_node_id,
-                    }
-                }
+                response['backends'] = {'meshtastic': {'connected': connected,
+                                                       'local_node_id': orchestrator.local_node_id}}
                 response['backend_mode'] = 'meshtastic'
-
-            # v3.2.0: also include flat list for multi-device UI
             if hasattr(orchestrator, 'get_backend_status_list'):
                 response['backends_list'] = orchestrator.get_backend_status_list()
-
-            return jsonify(response)
+            return json_response(dumps(response))
         except Exception as e:
-            logger.error(f"Error fetching status: {e}")
-            return jsonify({'error': str(e), 'connected': False}), 500
-
-    # ── Flood advertisement endpoints ─────────────────────────
+            return server_error('Reading status', e, connected=False)
 
     @app.route('/meshcore/devices')
     def meshcore_devices():
-        """Return connected MeshCore devices (for flood advertisement UI)."""
         try:
-            devices = orchestrator.get_meshcore_devices()
-            return jsonify({'devices': devices})
+            return json_response(dumps({'devices': orchestrator.get_meshcore_devices()}))
         except Exception as e:
-            logger.error(f"Error fetching MeshCore devices: {e}")
-            return jsonify({'devices': [], 'error': str(e)}), 500
+            return server_error('Reading devices', e, devices=[])
 
-    @app.route('/meshcore/flood-advert', methods=['POST'])
-    @require_auth
-    def flood_advert():
-        """Send a flooded advertisement from a MeshCore device."""
+    @app.route('/stats/devices')
+    def get_device_stats():
+        cached = cache.get('stats-devices', ttl=10)
+        if cached:
+            return json_response(cached)
         try:
-            data = request.get_json() or {}
-            device_id = data.get('device_id')
-            result = orchestrator.send_flood_advertisement(device_id=device_id)
-            return jsonify(result)
+            body = dumps({'devices': orchestrator.get_device_telemetry()})
+            cache.set('stats-devices', body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error sending flood advertisement: {e}")
-            return jsonify({'success': False, 'error': str(e)}), 500
+            return server_error('Reading device statistics', e, devices=[])
+
+    # ── Alerts ────────────────────────────────────────────────
+
+    @app.route('/api/alerts')
+    @require_auth
+    def api_alerts():
+        get_config = getattr(orchestrator, 'get_alert_config', None)
+        get_events = getattr(orchestrator, 'get_alert_events', None)
+        rules = dict(get_config()) if get_config else {}
+        enabled = bool(rules.pop('enabled', False))
+        webhook_configured = bool(rules.pop('webhook_configured', False))
+        events = get_events() if get_events else []
+        return json_response(dumps({
+            'enabled': enabled,
+            'webhook_configured': webhook_configured,
+            'rules': rules,
+            'events': events,
+        }))
+
+    # ── Map and topology ──────────────────────────────────────
 
     @app.route('/network-map-data')
     def network_map_data():
-        """Return all nodes with their last known coordinates for the map."""
+        """All nodes with their last known coordinates."""
+        cached = cache.get('network-map-data', ttl=30)
+        if cached:
+            return json_response(cached)
         try:
-            cached = _cache.get('network-map-data', ttl=30)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
             nodes_with_coords = []
             seen_ids = set()
 
-            # Source 1: live MeshCore contacts with coordinates
+            # Live contacts first: freshest names and positions
             for b in getattr(orchestrator, 'backends', []):
                 if not b.is_connected:
                     continue
                 try:
-                    live_nodes = b.get_nodes()
-                    for node_id, un in live_nodes.items():
+                    for node_id, un in b.get_nodes().items():
                         if node_id in seen_ids:
                             continue
                         if un.latitude and un.longitude:
@@ -1026,48 +1702,39 @@ self.addEventListener('fetch', (event) => {
                 except Exception:
                     pass
 
-            # Source 2: most recent position/nodeinfo per node from DB
-            rows = orchestrator.db_handler.fetch_latest_per_node(
-                ('POSITION_APP', 'NODEINFO', 'NODEINFO_APP'))
-
-            # First pass: collect nodes with coordinates and their DB-level names
-            pending_nodes = []
-            for row in rows:
+            # Then the newest position / announcement per node from history
+            local_ids = set(_local_ids())
+            pending = []
+            for row in db.fetch_latest_per_node(('POSITION_APP', 'NODEINFO', 'NODEINFO_APP')):
                 from_id = row[0]
                 if from_id in seen_ids:
                     continue
                 try:
                     raw = decode_raw_packet(row[1])
-                    pkt_backend = row[3] if len(row) > 3 else 'meshtastic'
-
-                    lat = lon = None
-                    name = from_id
+                    pkt_backend = (row[3] if len(row) > 3 else None) or 'meshtastic'
                     if pkt_backend == 'meshcore':
                         lat = raw.get('adv_lat') or raw.get('latitude')
                         lon = raw.get('adv_lon') or raw.get('longitude')
                         name = raw.get('adv_name', '') or from_id
                     else:
-                        pos = raw.get('decoded', {}).get('position', {})
-                        lat = pos.get('latitude')
-                        lon = pos.get('longitude')
-                        user = raw.get('decoded', {}).get('user', {})
-                        name = user.get('longName', '') or from_id
-
+                        decoded = raw.get('decoded') or {}
+                        pos = decoded.get('position') or {}
+                        lat, lon = pos.get('latitude'), pos.get('longitude')
+                        name = (decoded.get('user') or {}).get('longName', '') or from_id
                     if lat and lon and abs(float(lat)) > 0.01:
                         seen_ids.add(from_id)
-                        pending_nodes.append({
+                        pending.append({
                             'id': from_id, 'db_name': name,
                             'lat': float(lat), 'lon': float(lon),
                             'backend': pkt_backend, 'last_seen': row[2] or '',
-                            'is_local': from_id == orchestrator.local_node_id,
+                            'is_local': from_id in local_ids,
                         })
-                except (json.JSONDecodeError, ValueError, TypeError):
+                except (ValueError, TypeError, AttributeError):
                     continue
 
-            # Bulk-resolve live names for all pending nodes
-            if pending_nodes:
-                live_names = orchestrator.resolve_node_names_bulk([n['id'] for n in pending_nodes], db_fallback=False)
-                for n in pending_nodes:
+            if pending:
+                live_names = orchestrator.resolve_node_names_bulk([n['id'] for n in pending], db_fallback=False)
+                for n in pending:
                     live_name = live_names.get(n['id'], n['id'])
                     nodes_with_coords.append({
                         'id': n['id'],
@@ -1078,9 +1745,10 @@ self.addEventListener('fetch', (event) => {
                         'is_local': n['is_local'],
                     })
 
-            # Add local node if it has coordinates and wasn't found
+            # Our own radios, even without a position
             for b in getattr(orchestrator, 'backends', []):
                 if b.local_node_id and b.local_node_id not in seen_ids:
+                    seen_ids.add(b.local_node_id)
                     nodes_with_coords.append({
                         'id': b.local_node_id,
                         'name': getattr(b, '_device_name', '') or b.local_node_id,
@@ -1090,237 +1758,316 @@ self.addEventListener('fetch', (event) => {
                         'is_local': True,
                     })
 
-            resp_json = json.dumps({'nodes': nodes_with_coords}, default=orchestrator._json_serializer)
-            _cache.set('network-map-data', resp_json)
-            return Response(resp_json, mimetype='application/json')
+            body = dumps({'nodes': nodes_with_coords})
+            cache.set('network-map-data', body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error fetching network map data: {e}")
-            return jsonify({'nodes': [], 'error': str(e)}), 500
+            return server_error('Reading the map', e, nodes=[])
 
     @app.route('/mesh-graph')
     def get_mesh_graph():
-        """Return graph data for D3.js mesh topology visualization."""
+        max_nodes = int_arg('max_nodes', 80, 0, 500)
+        min_count = int_arg('min_count', 2, 0, 1000)
+        max_hops = int_arg('max_hops', 2, 1, 6)
+        device_ids = str_arg('device_ids', 512)
+        device_id_list = sorted({d.strip() for d in device_ids.split(',') if d.strip()})[:16] or None
+        focus_node = str_arg('focus_node') or None
+
+        cache_key = f"graph:{max_nodes}:{min_count}:{','.join(device_id_list or [])}:{focus_node}:{max_hops}"
+        generation = orchestrator.route_analyzer._graph_generation
+        cached = cache.get(cache_key, ttl=30, generation=generation)
+        if cached:
+            return json_response(cached)
         try:
-            max_nodes = int(request.args.get('max_nodes', 80))
-            min_count = int(request.args.get('min_count', 2))
-            device_ids = request.args.get('device_ids', '')
-            device_id_list = [d.strip() for d in device_ids.split(',') if d.strip()] if device_ids else None
-            focus_node = request.args.get('focus_node', '').strip() or None
-            max_hops = int(request.args.get('max_hops', 2))
-
-            cache_key = f"graph:{max_nodes}:{min_count}:{device_ids}:{focus_node}:{max_hops}"
-            gen = orchestrator.route_analyzer._graph_generation
-            cached = _cache.get(cache_key, ttl=30, generation=gen)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            graph_data = orchestrator.get_mesh_graph_data(
+            graph = orchestrator.get_mesh_graph_data(
                 max_nodes=max_nodes, min_count=min_count, device_ids=device_id_list,
-                focus_node=focus_node, max_hops=max_hops,
-            )
-            resp_json = json.dumps(graph_data, default=orchestrator._json_serializer)
-            _cache.set(cache_key, resp_json, generation=gen)
-            return Response(resp_json, mimetype='application/json')
+                focus_node=focus_node, max_hops=max_hops)
+            body = dumps(graph)
+            cache.set(cache_key, body, generation=generation)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error fetching mesh graph data: {e}")
-            return jsonify({'error': str(e), 'nodes': [], 'links': []}), 500
+            return server_error('Building the mesh graph', e, nodes=[], links=[])
+
+    # ── Statistics ────────────────────────────────────────────
 
     @app.route('/stats')
     def get_stats():
+        backend_filter = backend_arg()
+        cache_key = f"stats:{backend_filter or ''}"
+        cached = cache.get(cache_key, ttl=15)
+        if cached:
+            return json_response(cached)
         try:
-            backend_filter = request.args.get('backend', None)
+            packet_count, node_count, port_usage = db.fetch_packet_stats(backend=backend_filter)
+            hours, hourly_packets, hourly_messages = db.fetch_hourly_stats(backend=backend_filter)
 
-            cache_key = f"stats:{backend_filter or ''}"
-            cached = _cache.get(cache_key, ttl=15)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            packet_count, node_count, port_usage = orchestrator.db_handler.fetch_packet_stats(backend=backend_filter)
-            hours, hourly_packets, hourly_messages = orchestrator.db_handler.fetch_hourly_stats(backend=backend_filter)
-
-            today = datetime.now().date()
+            today = datetime.now().date().isoformat()
             messages_today = 0
-            # Copy list under lock, then process outside to minimize lock hold time
             with orchestrator.latest_packets_lock:
-                packets_snapshot = list(orchestrator.latest_packets)
-            for packet in packets_snapshot:
+                snapshot = list(orchestrator.latest_packets)
+            for packet in snapshot:
                 try:
-                    packet_date = datetime.fromisoformat(packet['timestamp']).date()
-                    if packet_date == today and packet['port_name'] in ('TEXT_MESSAGE_APP', 'TEXT_MESSAGE'):
-                        if not backend_filter or packet.get('backend') == backend_filter:
-                            messages_today += 1
+                    if (packet['port_name'] in ('TEXT_MESSAGE_APP', 'TEXT_MESSAGE')
+                            and str(packet['timestamp'])[:10] == today
+                            and (not backend_filter or packet.get('backend') == backend_filter)):
+                        messages_today += 1
                 except Exception:
                     pass
 
-            port_usage_dict = {port: count for port, count in port_usage}
-
-            network_health = orchestrator.db_handler.fetch_network_health(backend=backend_filter)
-            # Resolve busiest node name
+            network_health = db.fetch_network_health(backend=backend_filter)
             if network_health.get('busiest_node'):
                 network_health['busiest_node_name'] = orchestrator.resolve_node_name(
                     network_health['busiest_node'])
 
-            resp_data = {
+            body = dumps({
                 'totalPackets': packet_count,
                 'totalNodes': node_count,
                 'messagesToday': messages_today,
-                'portUsage': port_usage_dict,
-                'hourlyData': {
-                    'hours': hours,
-                    'packets': hourly_packets,
-                    'messages': hourly_messages
-                },
+                'portUsage': {port: count for port, count in port_usage},
+                'hourlyData': {'hours': hours, 'packets': hourly_packets, 'messages': hourly_messages},
                 'networkHealth': network_health,
-            }
-            resp_json = json.dumps(resp_data)
-            _cache.set(cache_key, resp_json)
-            return Response(resp_json, mimetype='application/json')
+            })
+            cache.set(cache_key, body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error fetching stats via API: {e}")
-            return jsonify({'error': str(e)}), 500
+            return server_error('Reading statistics', e)
+
+    # ── Export ────────────────────────────────────────────────
+
+    _export_lock = threading.Lock()
 
     @app.route('/export')
+    @require_auth
     def export_data_api():
+        export_format = request.args.get('format', 'json')
+        if export_format not in ('json', 'csv'):
+            raise BadRequest("'format' must be json or csv")
+        hours = int_arg('hours', 48, 1, 720)
+
+        # Exports are heavy; one at a time is plenty.
+        if not _export_lock.acquire(blocking=False):
+            resp = jsonify({'success': False, 'error': 'Another export is in progress'})
+            resp.status_code = 429
+            resp.headers['Retry-After'] = '15'
+            return resp
         try:
-            export_format = request.args.get('format', 'json')
-
-            if export_format not in ['json', 'csv']:
-                return jsonify({'error': 'Invalid format. Use json or csv.'}), 400
-
-            packets = orchestrator.db_handler.fetch_packets(hours=48)
-
-            if export_format == 'json':
-                data = []
-                for packet in packets:
-                    data.append({
-                        'timestamp': packet[0],
-                        'from_id': packet[1],
-                        'to_id': packet[2],
-                        'port_name': packet[3],
-                        'payload': packet[4],
-                        'raw_packet': decode_raw_packet(packet[5])
-                    })
-
-                response_data = json.dumps(data, default=orchestrator._json_serializer, indent=2)
-                response = Response(response_data, mimetype='application/json')
-                response.headers['Content-Disposition'] = 'attachment; filename=meshtastic-data.json'
-
-            elif export_format == 'csv':
-                import io
-                import csv
-
-                output = io.StringIO()
-                writer = csv.writer(output)
-                writer.writerow(['timestamp', 'from_id', 'to_id', 'port_name', 'payload', 'raw_packet'])
-
-                for packet in packets:
-                    writer.writerow(packet)
-
-                response_data = output.getvalue()
-                response = Response(response_data, mimetype='text/csv')
-                response.headers['Content-Disposition'] = 'attachment; filename=meshtastic-data.csv'
-
-            return response
-
+            rows = db.fetch_packets(hours=hours)
         except Exception as e:
-            logger.error(f"Error exporting data via API: {e}")
-            return jsonify({'error': str(e)}), 500
+            _export_lock.release()
+            return server_error('Export', e)
 
-    # ── Server-Sent Events ────────────────────────────────
+        columns = ('timestamp', 'from_id', 'to_id', 'port_name', 'payload', 'backend', 'device_id', 'raw_packet')
+        serializer = orchestrator._json_serializer
+
+        def record(row):
+            return {
+                'timestamp': row[0],
+                'from_id': row[1],
+                'to_id': row[2],
+                'port_name': row[3],
+                'payload': row[4],
+                'backend': (row[6] if len(row) > 6 else None) or 'meshtastic',
+                'device_id': (row[7] if len(row) > 7 else '') or '',
+                'raw_packet': decode_raw_packet(row[5]),
+            }
+
+        released = threading.Event()
+
+        def release():
+            if not released.is_set():
+                released.set()
+                _export_lock.release()
+
+        def generate_json():
+            try:
+                yield '['
+                first = True
+                for row in rows:
+                    try:
+                        chunk = json.dumps(record(row), default=serializer)
+                    except Exception:
+                        continue
+                    yield chunk if first else ',\n' + chunk
+                    first = False
+                yield ']\n'
+            finally:
+                release()
+
+        def generate_csv():
+            try:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(columns)
+                for i, row in enumerate(rows):
+                    try:
+                        rec = record(row)
+                        rec['raw_packet'] = json.dumps(rec['raw_packet'], default=serializer)
+                        writer.writerow([_csv_safe(rec[c]) for c in columns])
+                    except Exception:
+                        continue
+                    if i % 200 == 199:
+                        yield buf.getvalue()
+                        buf.seek(0)
+                        buf.truncate(0)
+                yield buf.getvalue()
+            finally:
+                release()
+
+        stamp = datetime.now().strftime('%Y%m%d-%H%M')
+        if export_format == 'json':
+            response = Response(generate_json(), mimetype='application/json')
+        else:
+            response = Response(generate_csv(), mimetype='text/csv')
+        response.headers['Content-Disposition'] = f'attachment; filename=meshconsole-{stamp}.{export_format}'
+        response.headers['Cache-Control'] = 'no-store'
+        response.call_on_close(release)
+        return response
+
+    # ── Server-Sent Events ────────────────────────────────────
+
+    sse_per_ip = max(1, cfg_int('Web', 'sse_max_per_ip', 8))
+    _sse_lock = threading.Lock()
+    _sse_by_ip: dict = {}
 
     @app.route('/stream')
     def sse_stream():
-        """SSE endpoint for real-time packet push.
+        """Live packet notifications.
 
-        Connections auto-close after 60s to prevent thread exhaustion
-        in gunicorn threaded mode. The browser's EventSource auto-reconnects.
+        A connection lasts 60 seconds (the browser reconnects by itself) so
+        a parked client can never hold a server thread for long.
         """
+        ip = client_ip()
+        # A loopback peer is a local user or a reverse proxy in front of
+        # everyone: a per-address cap would throttle all clients at once.
+        counted = not _is_loopback(ip)
+
+        def busy(message):
+            resp = jsonify({'success': False, 'error': message})
+            resp.status_code = 503
+            resp.headers['Retry-After'] = '15'
+            return resp
+
+        if counted:
+            with _sse_lock:
+                if _sse_by_ip.get(ip, 0) >= sse_per_ip:
+                    return busy('Too many live connections from this address')
+                _sse_by_ip[ip] = _sse_by_ip.get(ip, 0) + 1
+
+        q = orchestrator.subscribe_sse()
+        done = threading.Event()
+
+        def finish():
+            if done.is_set():
+                return
+            done.set()
+            if q is not None:
+                orchestrator.unsubscribe_sse(q)
+            if counted:
+                with _sse_lock:
+                    remaining = _sse_by_ip.get(ip, 1) - 1
+                    if remaining > 0:
+                        _sse_by_ip[ip] = remaining
+                    else:
+                        _sse_by_ip.pop(ip, None)
+
+        if q is None:
+            finish()
+            return busy('Too many live connections')
+
+        hide_dm = not is_authenticated()
+
         def generate():
-            q = orchestrator.subscribe_sse()
             start = time.time()
             try:
-                # Send something straight away so the response headers go
-                # out and the browser sees the stream as open, instead of
-                # waiting up to 10 s for the first packet or heartbeat.
+                # Something straight away, so the browser sees the stream open.
                 yield ": connected\n\n"
                 while time.time() - start < 60:
                     try:
                         msg = q.get(timeout=10)
-                        yield f"data: {json.dumps(msg)}\n\n"
                     except Exception:
                         yield ": heartbeat\n\n"
+                        continue
+                    if isinstance(msg, dict) and 'dm' in msg:
+                        if msg['dm'] and hide_dm:
+                            continue
+                        msg = {k: v for k, v in msg.items() if k != 'dm'}
+                    yield f"data: {json.dumps(msg, default=str)}\n\n"
             except GeneratorExit:
                 pass
             finally:
-                orchestrator.unsubscribe_sse(q)
+                finish()
 
-        return Response(generate(), mimetype='text/event-stream',
-                        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+        response = Response(generate(), mimetype='text/event-stream',
+                            headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+        response.call_on_close(finish)
+        return response
 
-    # ── Mesh Cinema (v3.15.0) ─────────────────────────────
+    # ── Mesh Cinema ───────────────────────────────────────────
+
+    def _parse_ts(name, default):
+        raw = (request.args.get(name) or '').strip()
+        if not raw:
+            return default
+        try:
+            value = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        except ValueError:
+            raise BadRequest(f"'{name}' must be an ISO-8601 timestamp")
+        if value.tzinfo is not None:
+            # Stored timestamps are server-local and naive
+            value = value.astimezone().replace(tzinfo=None)
+        return value
 
     @app.route('/cinema/window')
     def cinema_window():
-        """Time-windowed packet + node data for Mesh Cinema replay.
+        """Time-windowed packets and node positions for Mesh Cinema replay.
 
-        Query params:
-          start: ISO-8601 timestamp (default: 1h ago)
-          end:   ISO-8601 timestamp (default: now)
-          max_packets: cap (default 5000) — protects mobile clients from
-                       windows that select hundreds of thousands of rows
-          backend: 'meshcore' | 'meshtastic' | None (both)
-
-        Returns:
-          {
-            'start': ISO,
-            'end': ISO,
-            'nodes': [{full_key, name, lat, lon, backend, hash_byte}, ...],
-            'packets': [
-              {ts, from_id, to_id, port_name, backend,
-               hops: [{name?, lat?, lon?, hash}, ...]}
-            ],
-            'truncated': bool,
-          }
+        Query: start, end (ISO-8601; default the last hour), max_packets
+        (default 5000), backend.
         """
+        now = datetime.now().replace(second=0, microsecond=0) + timedelta(minutes=1)
+        start = _parse_ts('start', now - timedelta(hours=1))
+        end = _parse_ts('end', now)
+        if end < start:
+            raise BadRequest("'end' is before 'start'")
+        if end - start > timedelta(days=31):
+            raise BadRequest('The window may span at most 31 days')
+        max_packets = int_arg('max_packets', 5000, 1, 20000)
+        backend_param = backend_arg()
+        authed = is_authenticated()
+
+        start_s, end_s = start.isoformat(), end.isoformat()
+        cache_key = f"cinema:{start_s}:{end_s}:{max_packets}:{backend_param or '-'}:{int(authed)}"
+        cached = cache.get(cache_key, ttl=15)
+        if cached:
+            return json_response(cached)
         try:
-            now = datetime.now()
-            start_param = request.args.get('start', (now - timedelta(hours=1)).isoformat())
-            end_param = request.args.get('end', now.isoformat())
-            max_packets = max(1, min(20000, int(request.args.get('max_packets', 5000))))
-            backend_param = request.args.get('backend')
-
-            cache_key = f"cinema:{start_param}:{end_param}:{max_packets}:{backend_param or '-'}"
-            cached = _cache.get(cache_key, ttl=15)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            params: list = [start_param, end_param]
+            params = [start_s, end_s]
             backend_clause = ''
-            if backend_param in ('meshcore', 'meshtastic'):
+            if backend_param:
                 backend_clause = ' AND backend = ?'
                 params.append(backend_param)
-
-            with orchestrator.db_handler.lock:
-                orchestrator.db_handler.cursor.execute(
-                    f"""SELECT timestamp, from_id, to_id, port_name, backend, raw_packet
-                        FROM packets
-                        WHERE timestamp >= ? AND timestamp <= ?{backend_clause}
-                        ORDER BY timestamp ASC
-                        LIMIT ?""",
-                    (*params, max_packets + 1),
-                )
-                rows = orchestrator.db_handler.cursor.fetchall()
+            sql = (f"SELECT timestamp, from_id, to_id, port_name, backend, raw_packet, rowid "
+                   f"FROM packets WHERE timestamp >= ? AND timestamp <= ?{backend_clause} "
+                   f"ORDER BY timestamp ASC LIMIT ?")
+            reader = getattr(db, '_reader', None)
+            if reader:
+                with reader() as cur:
+                    cur.execute(sql, (*params, max_packets + 1))
+                    rows = cur.fetchall()
+            else:
+                with db.lock:
+                    db.cursor.execute(sql, (*params, max_packets + 1))
+                    rows = db.cursor.fetchall()
 
             truncated = len(rows) > max_packets
             rows = rows[:max_packets]
 
-            # Index nodes_live for fast hop coord lookup
-            nodes_by_name: dict[str, dict] = {}
-            nodes_by_full: dict[str, dict] = {}
-            nodes_out: list[dict] = []
-            for n in orchestrator.db_handler.fetch_nodes_live():
+            nodes_by_name = {}
+            nodes_by_prefix = {}
+            nodes_out = []
+            for n in db.fetch_nodes_live():
                 if n['has_gps'] and n['lat'] is not None and n['lon'] is not None:
-                    nodes_by_full[n['full_key']] = n
+                    nodes_by_prefix.setdefault(n['full_key'][:12].lower(), n)
                     if n['name']:
                         nodes_by_name.setdefault(n['name'], n)
                     nodes_out.append({
@@ -1331,37 +2078,35 @@ self.addEventListener('fetch', (event) => {
                         'hash_byte': n['hash_byte'],
                     })
 
-            packets: list[dict] = []
-            for ts, from_id, to_id, port_name, backend, raw in rows:
-                rp = decode_raw_packet(raw)
-                hops: list[dict] = []
-
-                # MeshCore: decode the path hex into named hops with coords
+            packets = []
+            for ts, from_id, to_id, port_name, backend, raw, rowid in rows:
+                if not authed and _db_is_dm_packet({'port_name': port_name, 'to_id': to_id}):
+                    continue
+                hops = []
+                from_coord = None
                 if backend == 'meshcore':
+                    rp = decode_raw_packet(raw)
                     path_hex = rp.get('path', '') if isinstance(rp, dict) else ''
                     hash_size = (rp.get('path_hash_size') or 1) if isinstance(rp, dict) else 1
-                    if path_hex and len(path_hex) >= 2 * hash_size:
+                    if isinstance(path_hex, str) and len(path_hex) >= 2 * hash_size:
                         for hop in orchestrator.decode_route(path_hex, hash_size):
                             hop_name = hop.get('name')
                             coord = nodes_by_name.get(hop_name) if hop_name else None
                             hops.append({
                                 'name': hop_name,
                                 'hash': hop.get('hash'),
+                                'node_id': hop.get('node_id'),
                                 'lat': coord['lat'] if coord else None,
                                 'lon': coord['lon'] if coord else None,
                                 'confidence': hop.get('confidence', 0),
                             })
-
-                # Sender coords (when known) help the renderer place the line origin
-                from_coord = None
-                if backend == 'meshcore':
-                    fk_prefix = (from_id or '').replace('mc:', '').lower()
-                    for fk, n in nodes_by_full.items():
-                        if fk.startswith(fk_prefix):
-                            from_coord = (n['lat'], n['lon'])
-                            break
+                    prefix = (from_id or '').replace('mc:', '').lower()[:12]
+                    sender = nodes_by_prefix.get(prefix) if len(prefix) == 12 else None
+                    if sender:
+                        from_coord = (sender['lat'], sender['lon'])
 
                 packets.append({
+                    'id': rowid,
                     'ts': ts,
                     'from_id': from_id,
                     'to_id': to_id,
@@ -1372,35 +2117,16 @@ self.addEventListener('fetch', (event) => {
                     'from_lon': from_coord[1] if from_coord else None,
                 })
 
-            resp = json.dumps({
-                'start': start_param,
-                'end': end_param,
+            body = dumps({
+                'start': start_s,
+                'end': end_s,
                 'nodes': nodes_out,
                 'packets': packets,
                 'truncated': truncated,
             })
-            _cache.set(cache_key, resp)
-            return Response(resp, mimetype='application/json')
+            cache.set(cache_key, body)
+            return json_response(body)
         except Exception as e:
-            logger.error(f"Error in /cinema/window: {e}")
-            return jsonify({'error': str(e), 'nodes': [], 'packets': []}), 500
-
-    # ── Device telemetry ──────────────────────────────────
-
-    @app.route('/stats/devices')
-    def get_device_stats():
-        """Return per-device telemetry for enhanced Stats page."""
-        try:
-            cached = _cache.get('stats-devices', ttl=10)
-            if cached:
-                return Response(cached, mimetype='application/json')
-
-            devices = orchestrator.get_device_telemetry()
-            resp_json = json.dumps({'devices': devices})
-            _cache.set('stats-devices', resp_json)
-            return Response(resp_json, mimetype='application/json')
-        except Exception as e:
-            logger.error(f"Error fetching device stats: {e}")
-            return jsonify({'devices': [], 'error': str(e)}), 500
+            return server_error('Loading the replay window', e, nodes=[], packets=[])
 
     return app
