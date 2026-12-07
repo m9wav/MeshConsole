@@ -1,15 +1,17 @@
 /* Lazy loaders for the vendored third-party libraries (classic scripts that
- * define a global; loaded from /static so they satisfy script-src 'self'). */
+ * define a global; same origin, so they satisfy script-src 'self').  Their
+ * addresses are worked out from this module's own, which keeps them in the
+ * same versioned folder as everything else. */
 
-const VERSION = (document.querySelector('meta[name="app-version"]') || {}).content || '';
 const pending = new Map();
+const vendor = (path) => new URL(`../../vendor/${path}`, import.meta.url).href;
 
 function loadScript(src, globalName) {
     if (window[globalName]) return Promise.resolve(window[globalName]);
     if (pending.has(src)) return pending.get(src);
     const p = new Promise((resolve, reject) => {
         const s = document.createElement('script');
-        s.src = `${src}${VERSION ? '?v=' + encodeURIComponent(VERSION) : ''}`;
+        s.src = src;
         s.async = true;
         s.onload = () => (window[globalName] ? resolve(window[globalName]) : reject(new Error(`${globalName} failed to initialise`)));
         s.onerror = () => { pending.delete(src); reject(new Error(`Could not load ${src}`)); };
@@ -21,12 +23,12 @@ function loadScript(src, globalName) {
 
 /** Leaflet 1.9.4 → resolves to the global `L`. (CSS is linked in index.html.) */
 export function loadLeaflet() {
-    return loadScript('/static/vendor/leaflet/leaflet.js', 'L');
+    return loadScript(vendor('leaflet/leaflet.js'), 'L');
 }
 
 /** D3 7.9.0 → resolves to the global `d3`. */
 export function loadD3() {
-    return loadScript('/static/vendor/d3/d3.min.js', 'd3');
+    return loadScript(vendor('d3/d3.min.js'), 'd3');
 }
 
 export const TILE_URL = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';

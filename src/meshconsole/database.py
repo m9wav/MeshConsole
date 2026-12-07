@@ -1543,10 +1543,14 @@ class DatabaseHandler:
 
             info['packets'], info['messages'] = (
                 counts() if self._is_memory else self._cached('db_counts', 60, counts))
+            # One at a time: SQLite answers a lone MIN or MAX from the end of
+            # the index, but scans the whole index when asked for both at once.
             with self._reader() as cur:
-                cur.execute('SELECT MIN(timestamp), MAX(timestamp) FROM packets')
-                row = cur.fetchone()
-            info['oldest_packet'], info['newest_packet'] = row[0], row[1]
+                cur.execute('SELECT MIN(timestamp) FROM packets')
+                oldest = cur.fetchone()[0]
+                cur.execute('SELECT MAX(timestamp) FROM packets')
+                newest = cur.fetchone()[0]
+            info['oldest_packet'], info['newest_packet'] = oldest, newest
         except sqlite3.Error as e:
             logger.error(f"db_info failed: {e}")
         return info

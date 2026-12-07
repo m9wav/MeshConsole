@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.1 (2026-12-07)
+
+- **Return visits load at once.** Scripts, styles and fonts are now served from an address that includes their version, so browsers keep them for good. After the first visit, opening the dashboard fetches only the page and its data; before, about 60 small files were re-checked on every page view. Behind a reverse proxy that reaches MeshConsole over a slow or lossy link, those checks could stall a page for seconds or stop it loading.
+- The installed app (service worker) answers those files from its own cache, so the interface also opens when the server is briefly unreachable.
+- `/api/health` no longer scans the packet index, which took a noticeable fraction of a second on large databases.
+
 ## 4.0.0 (2026-12-07)
 
 A rebuild of the interface, the server and the radio handling. Existing `config.ini` files and databases work unchanged; see "Upgrading" at the end.

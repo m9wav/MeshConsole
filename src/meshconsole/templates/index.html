@@ -11,20 +11,20 @@
     <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" type="image/png" href="/static/icon-192.png">
     <link rel="apple-touch-icon" href="/static/icon-192.png">
-    <script src="/static/js/theme-init.js?v={{ version }}"></script>
-    <link rel="preload" href="/static/vendor/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/static/css/tokens.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/base.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/components.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/shell.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/live.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/nodes.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/settings.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/chat.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/topology.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/stats.css?v={{ version }}">
-    <link rel="stylesheet" href="/static/css/views/tools.css?v={{ version }}">
+    <script src="{{ assets }}/js/theme-init.js"></script>
+    <link rel="preload" href="{{ assets }}/vendor/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="{{ assets }}/css/tokens.css">
+    <link rel="stylesheet" href="{{ assets }}/css/base.css">
+    <link rel="stylesheet" href="{{ assets }}/css/components.css">
+    <link rel="stylesheet" href="{{ assets }}/css/shell.css">
+    <link rel="stylesheet" href="{{ assets }}/vendor/leaflet/leaflet.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/live.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/nodes.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/settings.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/chat.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/topology.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/stats.css">
+    <link rel="stylesheet" href="{{ assets }}/css/views/tools.css">
 </head>
 <body>
     <a class="skip-link" href="#view">Skip to content</a>
@@ -63,6 +63,6 @@
     <div class="toasts" id="toasts" role="region" aria-live="polite" aria-label="Notifications"></div>
 
     <noscript><p class="noscript">MeshConsole needs JavaScript to show live mesh traffic.</p></noscript>
-    <script type="module" src="/static/js/app.js?v={{ version }}"></script>
+    <script type="module" src="{{ assets }}/js/app.js"></script>
 </body>
 </html>

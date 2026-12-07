@@ -75,9 +75,77 @@ _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 
 # Routes that stay reachable when public_read is off.
 _ALWAYS_OPEN = frozenset({
-    'index', 'static', 'pwa_manifest', 'pwa_icon', 'pwa_service_worker',
+    'index', 'static', 'static_versioned', 'pwa_manifest', 'pwa_icon', 'pwa_service_worker',
     'login', 'logout', 'auth_status', 'auth_setup', 'api_health',
 })
+
+# The two routes that serve files from the static folder.
+_STATIC_ENDPOINTS = ('static', 'static_versioned')
+
+
+class AssetVersion:
+    """A short token naming the exact set of static files being served.
+
+    The page loads its scripts and styles from ``/static/v-<token>/...``.
+    Because the token is derived from the files' contents, such an address
+    never changes meaning, so browsers may keep the response for good and a
+    return visit fetches none of them.  An upgrade (or an edited file)
+    produces a new token and therefore new addresses.
+
+    The contents are only re-read when a file's size or modification time
+    changes; that is checked at most every ``check_every`` seconds.
+    """
+
+    def __init__(self, folder, release: str, check_every: float = 2.0):
+        self._folder = folder                # a callable: tests swap the folder
+        self._release = release
+        self._check_every = check_every
+        self._lock = threading.Lock()
+        self._checked = 0.0
+        self._signature = None
+        self._token = release
+
+    def _scan(self):
+        folder = self._folder()
+        entries = []
+        for root, dirs, files in os.walk(folder):
+            dirs.sort()
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                entries.append((os.path.relpath(full, folder).replace(os.sep, '/'),
+                                full, st.st_size, st.st_mtime_ns))
+        return folder, entries
+
+    @property
+    def token(self) -> str:
+        now = time.monotonic()
+        with self._lock:
+            if self._signature is not None and now - self._checked < self._check_every:
+                return self._token
+            self._checked = now
+            try:
+                folder, entries = self._scan()
+            except OSError:
+                return self._token
+            signature = (folder, tuple((rel, size, mtime) for rel, _full, size, mtime in entries))
+            if signature != self._signature:
+                digest = hashlib.sha256()
+                for rel, full, _size, _mtime in entries:
+                    digest.update(rel.encode('utf-8', 'replace') + b'\0')
+                    try:
+                        with open(full, 'rb') as f:
+                            for chunk in iter(lambda: f.read(65536), b''):
+                                digest.update(chunk)
+                    except OSError:
+                        pass
+                    digest.update(b'\0')
+                self._signature = signature
+                self._token = f'{self._release}-{digest.hexdigest()[:10]}'
+            return self._token
 
 # Addresses first-run setup accepts: this machine, RFC 1918 / unique-local
 # networks and link-local.  Spelled out rather than ``ip.is_private``, which
@@ -512,6 +580,7 @@ def create_app(orchestrator):
 
     app = Flask(__name__, template_folder=template_dir,
                 static_folder=static_dir, static_url_path='/static')
+    assets = AssetVersion(lambda: app.static_folder, __version__)
 
     config = orchestrator.config
     db = orchestrator.db_handler
@@ -899,11 +968,18 @@ def create_app(orchestrator):
         resp.headers.setdefault('Permissions-Policy',
                                 'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)')
 
-        # App code revalidates on every load (ES module imports carry no
-        # version); pinned third-party files and fonts are immutable.
-        if request.endpoint == 'static' and resp.status_code in (200, 304):
-            path = request.path.lower()
-            if path.startswith('/static/vendor/') or path.endswith(('.woff2', '.woff', '.ttf', '.otf')):
+        # Files under the current /static/v-<token>/ never change, so the
+        # browser keeps them and a return visit asks for none of them.  The
+        # same goes for pinned third-party files and fonts.  Anything else
+        # (the unversioned address, or a token from a previous build) is
+        # revalidated on each use.
+        if request.endpoint in _STATIC_ENDPOINTS and resp.status_code in (200, 304):
+            view_args = request.view_args or {}
+            filename = (view_args.get('filename') or '').lower()
+            current = (request.endpoint == 'static_versioned'
+                       and view_args.get('token') == assets.token)
+            if (current or filename.startswith('vendor/')
+                    or filename.endswith(('.woff2', '.woff', '.ttf', '.otf'))):
                 resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
             else:
                 resp.headers['Cache-Control'] = 'no-cache'
@@ -913,12 +989,12 @@ def create_app(orchestrator):
         # Compression for our own scripts and styles.  They are sent as files
         # (not buffered), so they get their own path: the compressed bytes are
         # remembered per file version and the file is only read when it changed.
-        if (request.endpoint == 'static' and resp.status_code == 200
+        if (request.endpoint in _STATIC_ENDPOINTS and resp.status_code == 200
                 and resp.mimetype in _gzip_types
                 and 'Content-Encoding' not in resp.headers
                 and 'gzip' in request.headers.get('Accept-Encoding', '').lower()):
             version = resp.headers.get('ETag') or resp.headers.get('Last-Modified') or ''
-            key = request.path
+            key = (request.view_args or {}).get('filename') or request.path   # one copy per file
             with _gzip_lock:
                 memo = _static_gzip.get(key)
             if memo and version and memo[0] == version:
@@ -982,12 +1058,19 @@ def create_app(orchestrator):
 
     @app.route('/')
     def index():
-        rendered = render_template('index.html', version=__version__)
+        rendered = render_template('index.html', version=__version__,
+                                   assets=f'/static/v-{assets.token}')
         return Response(rendered, mimetype='text/html', headers={
             'Cache-Control': 'no-cache, no-store, must-revalidate',
             'Pragma': 'no-cache',
             'Expires': '0',
         })
+
+    @app.route('/static/v-<token>/<path:filename>')
+    def static_versioned(token, filename):
+        """The static files again, at an address that names their version
+        (see AssetVersion).  The cache policy is set in _finish_response."""
+        return app.send_static_file(filename)
 
     @app.route('/manifest.webmanifest')
     def pwa_manifest():
@@ -1030,12 +1113,12 @@ def create_app(orchestrator):
 
     @app.route('/service-worker.js')
     def pwa_service_worker():
-        """Serve static/sw.js with the release version stamped in, so each
-        release invalidates the previous cached shell."""
+        """Serve static/sw.js with the asset version stamped in, so each
+        build invalidates the previous cached shell."""
         sw_path = os.path.join(static_dir, 'sw.js')
         try:
             with open(sw_path, 'r', encoding='utf-8') as f:
-                body = f.read().replace('__VERSION__', __version__)
+                body = f.read().replace('__VERSION__', assets.token)
         except OSError:
             body = _FALLBACK_SERVICE_WORKER
         return Response(body, mimetype='application/javascript', headers={

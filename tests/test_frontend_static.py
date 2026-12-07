@@ -55,9 +55,20 @@ def _strip_js_comments(source):
 _GENERATED = re.compile(r'/static/icon-(?:192|512)\.png')
 
 
+# index.html writes its scripts, styles and fonts as ``{{ assets }}/...``; the
+# server fills that in with ``/static/v-<token>``, which serves the same files.
+_ASSETS = '{{ assets }}/'
+
+
+def _is_static_ref(value):
+    return value.startswith(('/static/', _ASSETS))
+
+
 def _static_file_exists(url):
     """Does a ``/static/...`` URL resolve to a shipped file (or a generated icon)?"""
     path = url.split('?', 1)[0].split('#', 1)[0]
+    if path.startswith(_ASSETS):
+        path = '/static/' + path[len(_ASSETS):]
     if _GENERATED.fullmatch(path):
         return "'/static/icon-<int:size>.png'" in _read(os.path.join(PKG, 'web.py'))
     return os.path.isfile(os.path.join(STATIC, *path[len('/static/'):].split('/')))
@@ -122,7 +133,7 @@ class TestIndexTemplate:
         assert page.js_urls == []
 
     def test_every_referenced_file_exists(self, page):
-        static_refs = [value for _tag, _name, value in page.refs if value.startswith('/static/')]
+        static_refs = [value for _tag, _name, value in page.refs if _is_static_ref(value)]
         assert len(static_refs) >= 10, "expected the stylesheet and script references"
         missing = [value for value in static_refs if not _static_file_exists(value)]
         assert missing == [], f"index.html references files that do not exist: {missing}"
@@ -131,13 +142,40 @@ class TestIndexTemplate:
         """The CSP allows only same-origin scripts and styles."""
         for tag, _name, value in page.refs:
             if tag in ('script', 'link'):
-                assert value.startswith('/'), f"<{tag}> loads from another origin: {value}"
+                assert value.startswith(('/', _ASSETS)), f"<{tag}> loads from another origin: {value}"
+                assert not value.startswith('//'), f"<{tag}> loads from another origin: {value}"
 
-    def test_scripts_and_styles_carry_the_version(self, page):
-        """A release must not be served a previous release's cached assets."""
+    def test_scripts_styles_and_fonts_use_the_versioned_address(self, page):
+        """Everything the page loads is cached for good, so its address must
+        name the version: a release must never be served another's files."""
+        checked = 0
         for tag, _name, value in page.refs:
-            if value.startswith('/static/') and value.split('?')[0].endswith(('.js', '.css')):
-                assert '?v={{ version }}' in value, f"{value} is not cache-busted with the version"
+            if value.split('?')[0].endswith(('.js', '.css', '.woff2')):
+                assert value.startswith(_ASSETS), f"{value} is not under the versioned address"
+                assert '?' not in value, f"{value}: the version belongs in the path, not a query"
+                checked += 1
+        assert checked >= 10
+
+    def test_vendored_libraries_are_loaded_from_the_versioned_folder(self):
+        source = _read(os.path.join(JS, 'lib', 'libs.js'))
+        assert "new URL(`../../vendor/${path}`, import.meta.url)" in source
+        names = re.findall(r'''vendor\('([^']+)'\)''', source)
+        assert len(names) >= 2
+        for name in names:
+            assert os.path.isfile(os.path.join(STATIC, 'vendor', *name.split('/'))), name
+
+    def test_modules_reach_each_other_relatively(self):
+        """A root-relative import would leave the versioned address and be
+        revalidated on every page view."""
+        offenders = []
+        for path in JS_FILES + CSS_FILES:
+            if os.sep + 'vendor' + os.sep in path or path.endswith('sw.js'):
+                continue
+            for value in re.findall(r'''(?:from|import)\s*\(?\s*['"](/[^'"]+)['"]''', _read(path)):
+                offenders.append((os.path.relpath(path, STATIC), value))
+            for value in re.findall(r'''url\(\s*['"]?(/[^'")]+)''', _read(path)):
+                offenders.append((os.path.relpath(path, STATIC), value))
+        assert offenders == []
 
 
 # ── JavaScript modules ────────────────────────────────────────────
@@ -225,5 +263,6 @@ class TestServiceWorker:
         source = _strip_js_comments(_read(os.path.join(STATIC, 'sw.js')))
         assert 'self.location.origin' in source           # cross-origin (map tiles) is left alone
         assert "'/static/'" in source
+        assert '/static/v-${VERSION}/' in source          # versioned files are answered from the cache
         for live in ('/packets', '/stream', '/api/', '/nodes', '/auth/'):
             assert live not in source, f"sw.js mentions the live route {live}"

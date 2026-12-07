@@ -5,6 +5,7 @@ A small fake orchestrator plus a real temp-file DatabaseHandler drive the
 Flask test client; no radios are involved.
 """
 
+import time
 import configparser
 import csv
 import io
@@ -356,6 +357,96 @@ class TestShellAndHeaders:
         assert 'immutable' in client.get('/static/font.woff2').headers['Cache-Control']
         assert client.get('/static/../web.py').status_code == 404
 
+    def _asset_base(self, client):
+        import re as _re
+        found = _re.search(r'(/static/v-[^/"]+)/js/app\.js', client.get('/').get_data(as_text=True))
+        assert found, "the page does not load app.js from a versioned address"
+        return found.group(1)
+
+    def test_page_loads_its_files_from_a_versioned_address(self, tmp_db):
+        _, _, client = make(tmp_db)
+        html = client.get('/').get_data(as_text=True)
+        base = self._asset_base(client)
+        assert base.startswith(f'/static/v-{__version__}-')
+        assert '{{' not in html
+        import re as _re
+        refs = _re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
+        loaded = [r for r in refs if r.endswith(('.js', '.css', '.woff2'))]
+        assert len(loaded) >= 10 and all(r.startswith(base + '/') for r in loaded)
+
+        script = client.get(f'{base}/js/app.js')
+        assert script.status_code == 200 and 'javascript' in script.mimetype
+        assert script.headers['Cache-Control'] == 'public, max-age=31536000, immutable'
+        assert client.get(f'{base}/css/tokens.css').status_code == 200
+        assert client.get(f'{base}/vendor/fonts/inter-latin-wght-normal.woff2').status_code == 200
+        # the worker is told the same version, and the same address still works without it
+        assert base[len('/static/v-'):] in client.get('/service-worker.js').get_data(as_text=True)
+        assert client.get('/static/js/app.js').get_data() == script.get_data()
+
+    def test_versioned_address_cache_policy(self, tmp_db, tmp_path):
+        import gzip as _gzip, os as _os
+        _, app, client = make(tmp_db)
+        app.static_folder = str(tmp_path)
+        (tmp_path / 'js').mkdir()
+        script = tmp_path / 'js' / 'app.js'
+        source = 'export const answer = 42;\n' * 400
+        script.write_text(source)
+        app_assets = web.AssetVersion(lambda: app.static_folder, __version__, check_every=0)
+        token = app_assets.token
+        assert token.startswith(__version__ + '-') and token == app_assets.token      # stable
+
+        # the running app agrees once its own check interval has passed
+        deadline = time.time() + 5
+        while True:
+            resp = client.get(f'/static/v-{token}/js/app.js', headers={'Accept-Encoding': 'gzip'})
+            if 'immutable' in resp.headers['Cache-Control'] or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        assert resp.headers['Cache-Control'] == 'public, max-age=31536000, immutable'
+        assert resp.headers['Content-Encoding'] == 'gzip'
+        assert int(resp.headers['Content-Length']) == len(resp.data)
+        assert _gzip.decompress(resp.data).decode() == source
+
+        # an address from another build still answers, but is never kept for good
+        old = client.get('/static/v-0.0.0-deadbeef00/js/app.js')
+        assert old.status_code == 200 and old.headers['Cache-Control'] == 'no-cache'
+        assert old.get_data(as_text=True) == source
+        assert client.get(f'/static/v-{token}/js/missing.js').status_code == 404
+        assert client.get(f'/static/v-{token}/../web.py').status_code == 404
+        assert client.get(f'/static/v-{token}/js/../../../web.py').status_code == 404
+
+        # editing a file gives it a new address; the old one stops being permanent
+        script.write_text(source + 'export const more = 1;\n')
+        _os.utime(script, (1_900_000_000, 1_900_000_000))
+        changed = app_assets.token
+        assert changed != token and changed.startswith(__version__ + '-')
+        deadline = time.time() + 5
+        while True:
+            stale = client.get(f'/static/v-{token}/js/app.js')
+            if stale.headers['Cache-Control'] == 'no-cache' or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        assert stale.headers['Cache-Control'] == 'no-cache'
+        assert stale.get_data(as_text=True).endswith('export const more = 1;\n')
+        assert 'immutable' in client.get(f'/static/v-{changed}/js/app.js').headers['Cache-Control']
+
+    def test_asset_version_is_about_content_not_timestamps(self, tmp_path):
+        import os as _os
+        a, b = tmp_path / 'a', tmp_path / 'b'
+        for folder, stamp in ((a, 1_700_000_000), (b, 1_800_000_000)):
+            (folder / 'js').mkdir(parents=True)
+            (folder / 'js' / 'app.js').write_text('export const x = 1;')
+            (folder / 'app.css').write_text('body { margin: 0 }')
+            _os.utime(folder / 'js' / 'app.js', (stamp, stamp))
+        one = web.AssetVersion(lambda: str(a), '9.9.9').token
+        two = web.AssetVersion(lambda: str(b), '9.9.9').token
+        assert one == two and one.startswith('9.9.9-')
+        assert web.AssetVersion(lambda: str(a), '9.9.10').token != one
+        (b / 'app.css').write_text('body { margin: 1px }')
+        assert web.AssetVersion(lambda: str(b), '9.9.9').token != one
+        # a folder that does not exist still yields a usable token
+        assert web.AssetVersion(lambda: str(tmp_path / 'nope'), '9.9.9').token.startswith('9.9.9-')
+
     def test_static_scripts_and_styles_are_compressed(self, tmp_db, tmp_path):
         import gzip as _gzip
         _, app, client = make(tmp_db)
@@ -408,7 +499,8 @@ class TestShellAndHeaders:
         (tmp_path / 'templates' / 'index.html').write_text('v{{ version }}')
         _, _, client2 = make(tmp_db)
         body = client2.get('/service-worker.js').get_data(as_text=True)
-        assert body == f"const CACHE = 'mc-{__version__}';"
+        assert body.startswith(f"const CACHE = 'mc-{__version__}-") and body.endswith("';")
+        assert '__VERSION__' not in body
         assert client2.get('/').get_data(as_text=True) == f'v{__version__}'
 
 
@@ -740,7 +832,11 @@ class TestPrivateMode:
                         .replace('<path:channel_name>', 'Public'))
             assert client.get(path).status_code == 401, path
 
-        assert client.get('/').status_code == 200
+        shell = client.get('/')
+        assert shell.status_code == 200
+        import re as _re
+        script = _re.search(r'src="(/static/v-[^"]+/js/app\.js)"', shell.get_data(as_text=True)).group(1)
+        assert client.get(script).status_code == 200          # the sign-in page needs its scripts
         assert client.get('/static/icon-192.png').status_code == 200
         assert client.get('/manifest.webmanifest').status_code == 200
         assert client.get('/service-worker.js').status_code == 200
