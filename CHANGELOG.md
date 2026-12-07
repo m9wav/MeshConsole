@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.2 (2026-12-07)
+
+- **Maps open by themselves.** A node's details and a position packet's details now show the map straight away; the extra "Show on map" click is gone.
+- **Expand maps** in Live: a new toolbar button puts a map under every packet in the list that carries a position. Only the rows on screen load a map, and the choice is kept in the address (`maps=1`) so it can be bookmarked. It combines with the filters: with "Unique locations" it shows where every node last reported from.
+- **New brand mark**, matching the logo: four linked nodes and two radio waves, in the side rail, the phone's top bar and the app icon. The rail now also carries "by M9WAV", the version and a link to the source on GitHub; the same credit is in the phone's "More" sheet and in Settings.
+
 ## 4.0.1 (2026-12-07)
 
 - **Return visits load at once.** Scripts, styles and fonts are now served from an address that includes their version, so browsers keep them for good. After the first visit, opening the dashboard fetches only the page and its data; before, about 60 small files were re-checked on every page view. Behind a reverse proxy that reaches MeshConsole over a slow or lossy link, those checks could stall a page for seconds or stop it loading.

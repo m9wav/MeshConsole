@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole?v=4.0.1" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole?v=4.0.1" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole?v=4.0.2" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole?v=4.0.2" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -121,9 +121,9 @@ To use a configuration file somewhere else, put `--config` before the command, a
 | ![Topology map](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/topology.png) | ![Chat](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/chat.png) |
 | ![Stats](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/stats.png) | ![Node details](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/node.png) |
 
-- **Live** shows every packet as it arrives, one line each. Filter by network, radio, packet type or node; the filter lives in the address bar, so you can bookmark or share it. Click a row for the decoded packet, its route with per-hop confidence, a map if it carries a position, and the raw JSON.
+- **Live** shows every packet as it arrives, one line each. Filter by network, radio, packet type or node; the filter lives in the address bar, so you can bookmark or share it. Click a row for the decoded packet, its route with per-hop confidence, a map if it carries a position, and the raw JSON. **Expand maps** puts a map under every position packet in the list itself.
 - **Chat** holds channels and direct messages. Channels from Meshtastic and MeshCore are kept apart even when they share a name. Direct messages need a login.
-- **Nodes** is a sortable, searchable table of everything heard, with honest online, quiet and offline states.
+- **Nodes** is a sortable, searchable table of everything heard, with honest online, quiet and offline states. Click a node name anywhere for its details: last heard, where it is on the map, telemetry history and recent packets.
 - **Topology** has three modes: a clustered **map** with link lines and live packet trails, a force-directed **graph** of MeshCore routes with neighbourhood focus, and **Cinema**, which replays any time window of mesh activity.
 - **Stats** covers packet rates, traffic by type, the split between networks, each radio's own telemetry, and the state of the database.
 - **Tools** (login required) has traceroute with a hop-by-hop result, MeshCore flood adverts, export to JSON or CSV, and recent alerts.
