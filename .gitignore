@@ -139,3 +139,6 @@ scripts
 # Raspberry Pi image build artefacts
 pi-image/.cache/
 pi-image/out/
+
+# Front-end sources (the Python "lib/" ignore above must not hide these)
+!src/meshconsole/static/**
