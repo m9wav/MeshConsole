@@ -735,3 +735,20 @@ class TestDecodeRouteNodeIds:
         for t in threads:
             t.join(30)
         assert errors == []
+
+
+class TestOwnStationName:
+    def test_a_radios_own_id_resolves_to_its_station_name(self, tool):
+        b = add_fake(tool, 'meshcore:fake', BackendType.MESHCORE)
+        b._device_name = 'Hilltop Station'
+        local = b.local_node_id
+        assert local
+        names = tool.resolve_node_names_bulk([local, 'mc:someoneelse00'], db_fallback=False)
+        assert names[local] == 'Hilltop Station'
+        assert names['mc:someoneelse00'] == 'mc:someoneelse00'
+
+    def test_no_name_known_yet_leaves_the_id(self, tool):
+        b = add_fake(tool, 'meshcore:fake', BackendType.MESHCORE)
+        b._device_name = ''
+        local = b.local_node_id
+        assert tool.resolve_node_names_bulk([local], db_fallback=False)[local] == local

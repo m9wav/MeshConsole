@@ -1316,15 +1316,37 @@ def create_app(orchestrator):
             packet['from_name'] = names.get(packet.get('from_id', ''), packet.get('from_id', ''))
             packet['to_name'] = names.get(packet.get('to_id', ''), packet.get('to_id', ''))
 
+    def _own_names() -> dict:
+        """``{local node id: station name}`` for the radios whose name is known."""
+        ids = _local_ids()
+        if not ids:
+            return {}
+        try:
+            names = orchestrator.resolve_node_names_bulk(ids, db_fallback=False)
+        except Exception:
+            return {}
+        return {i: n for i, n in names.items() if n and n != i}
+
     def _live_packets():
         """Copies of the in-memory feed, newest first."""
         snapshot = getattr(orchestrator, 'snapshot_packets', None)
         if snapshot:
             packets, _total = snapshot(newest_first=True)
-            return packets
-        with orchestrator.latest_packets_lock:
-            packets = [dict(p) for p in orchestrator.latest_packets]
-        packets.reverse()
+        else:
+            with orchestrator.latest_packets_lock:
+                packets = [dict(p) for p in orchestrator.latest_packets]
+            packets.reverse()
+        # The feed is loaded from the database before the radios have
+        # connected, so our own packets may still be labelled with a bare ID.
+        own = _own_names()
+        if own:
+            for packet in packets:
+                name = own.get(packet.get('from_id'))
+                if name:
+                    packet['from_name'] = name
+                name = own.get(packet.get('to_id'))
+                if name:
+                    packet['to_name'] = name
         return packets
 
     @app.route('/packets')

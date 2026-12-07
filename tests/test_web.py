@@ -575,6 +575,25 @@ def _all_text(resp):
     return resp.get_data(as_text=True)
 
 
+class TestOwnStationNameInFeed:
+    def test_packets_loaded_before_the_radio_connected_get_the_station_name(self, seeded):
+        db, rows = seeded
+        mine = dict(rows[0], from_id='!0000aaaa', from_name='0000aaaa', to_id='^all', to_name='all',
+                    port_name='ROUTING')
+        theirs = dict(rows[0], from_id='!99998888', from_name='Someone', to_id='!0000aaaa',
+                      to_name='0000aaaa', port_name='ROUTING')
+        orch, _, client = make(db, feed=[mine, theirs])
+        orch.resolve_node_names_bulk = lambda ids, db_fallback=True: {
+            i: ('Hilltop Station' if i == '!0000aaaa' else i) for i in ids}
+        got = client.get('/packets').get_json()['packets']
+        by_from = {p['from_id']: p for p in got}
+        assert by_from['!0000aaaa']['from_name'] == 'Hilltop Station'
+        assert by_from['!99998888']['to_name'] == 'Hilltop Station'
+        assert by_from['!99998888']['from_name'] == 'Someone'
+        # the shared feed itself is not modified
+        assert mine['from_name'] == '0000aaaa'
+
+
 class TestDmNonDisclosure:
     def _clients(self, seeded):
         db, rows = seeded

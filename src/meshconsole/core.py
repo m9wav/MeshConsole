@@ -891,6 +891,15 @@ class MeshtasticTool:
                     if name and name != nid:
                         name_map[nid] = name
 
+        # Our own radios: they are not in their own contact lists, and packets
+        # stored before a radio's name was known carry only its ID.
+        for b in self.backends:
+            local = b.local_node_id
+            if local and local in unique_ids and local not in name_map:
+                own = self._device_name(b)
+                if own and own != local:
+                    name_map[local] = own
+
         for nid in unique_ids:
             if nid in name_map:
                 result[nid] = name_map[nid]
