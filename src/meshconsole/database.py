@@ -1387,8 +1387,10 @@ class DatabaseHandler:
         if not ports:
             return []
         placeholders = ','.join('?' * len(ports))
-        inner_filter = ' AND backend = ?' if backend else ''
-        params = ports + ([backend] if backend else [])
+        # The backend is filtered on the fetched rows below, not here: adding
+        # it to the inner query stops it being answered from the index alone.
+        inner_filter = ''
+        params = ports
         with self._reader() as cur:
             cur.execute(f'''
                 SELECT p.from_id, p.raw_packet, p.timestamp, p.backend
@@ -1653,11 +1655,14 @@ class DatabaseHandler:
             return summary
         try:
             with self._reader() as cur:
-                cur.execute('SELECT MIN(timestamp), MAX(timestamp) FROM packets WHERE from_id = ?', (node_id,))
-                row = cur.fetchone()
-                summary['first_seen'], summary['last_seen'] = row[0], row[1]
-                if row[1] is None:
+                # Two single-aggregate queries: each is one index seek, whereas
+                # MIN and MAX together read every packet the node ever sent.
+                cur.execute('SELECT MAX(timestamp) FROM packets WHERE from_id = ?', (node_id,))
+                summary['last_seen'] = cur.fetchone()[0]
+                if summary['last_seen'] is None:
                     return summary
+                cur.execute('SELECT MIN(timestamp) FROM packets WHERE from_id = ?', (node_id,))
+                summary['first_seen'] = cur.fetchone()[0]
                 cur.execute(
                     'SELECT port_name, COUNT(*) FROM packets '
                     'WHERE from_id = ? AND timestamp >= ? GROUP BY port_name',
@@ -1667,13 +1672,23 @@ class DatabaseHandler:
                 summary['packets_24h'] = sum(summary['port_counts'].values())
 
                 def latest(ports):
-                    cur.execute(
-                        f"SELECT timestamp, raw_packet, backend FROM packets "
-                        f"WHERE port_name IN ({','.join('?' * len(ports))}) AND from_id = ? "
-                        f"ORDER BY timestamp DESC LIMIT 1",
-                        [*ports, node_id],
-                    )
-                    return cur.fetchone()
+                    # One seek per port on (port_name, from_id, timestamp); an
+                    # IN (...) here made SQLite walk the log backwards looking
+                    # for a match, which never ends early for a node that has
+                    # no such packet.
+                    newest = None
+                    for port in ports:
+                        cur.execute(
+                            "SELECT timestamp, raw_packet, backend FROM packets "
+                            "INDEXED BY idx_packets_port_from_ts "
+                            "WHERE port_name = ? AND from_id = ? "
+                            "ORDER BY timestamp DESC LIMIT 1",
+                            (port, node_id),
+                        )
+                        row = cur.fetchone()
+                        if row and (newest is None or (row[0] or '') > (newest[0] or '')):
+                            newest = row
+                    return newest
 
                 info_row = latest(_NODEINFO_PORTS)
                 pos_row = latest(_POSITION_PORTS)

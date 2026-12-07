@@ -20,6 +20,7 @@ Author: M9WAV
 License: MIT
 """
 
+import sqlite3
 import base64
 import csv
 import gzip
@@ -1367,22 +1368,31 @@ def create_app(orchestrator):
         timestamp index, however large the packet log is; the window covers
         the 24 hours within which the UI calls a node online or quiet.
         """
-        sql = 'SELECT from_id, MAX(timestamp) FROM packets WHERE timestamp >= ?'
+        # Without the hint SQLite walks the whole from_id index to satisfy the
+        # GROUP BY (seconds on a large log); the time index reads one day.
+        sql = ('SELECT from_id, MAX(timestamp) FROM packets {hint} '
+               'WHERE timestamp >= ?')
         params = [(datetime.now() - timedelta(hours=hours)).isoformat()]
         if backend:
             sql += ' AND backend = ?'
             params.append(backend)
         sql += ' GROUP BY from_id'
-        try:
+
+        def run(statement):
             reader = getattr(db, '_reader', None)
             if reader:
                 with reader() as cur:
-                    cur.execute(sql, params)
-                    rows = cur.fetchall()
-            else:
-                with db.lock:
-                    db.cursor.execute(sql, params)
-                    rows = db.cursor.fetchall()
+                    cur.execute(statement, params)
+                    return cur.fetchall()
+            with db.lock:
+                db.cursor.execute(statement, params)
+                return db.cursor.fetchall()
+
+        try:
+            try:
+                rows = run(sql.format(hint='' if backend else 'INDEXED BY idx_packets_timestamp'))
+            except sqlite3.OperationalError:
+                rows = run(sql.format(hint=''))
         except Exception as e:
             logger.debug(f"Last-heard lookup failed: {e}")
             return {}
