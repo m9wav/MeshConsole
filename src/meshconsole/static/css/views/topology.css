@@ -1,1 +1,665 @@
-/* Topology view styles (owned by the Topology view module). */
+@import url("cinema.css");
+
+/* Topology view: Map + Graph modes (Cinema's own styles live in cinema.css). */
+
+.tp-head {
+    gap: var(--sp-2) var(--sp-3);
+}
+
+.tp-seg {
+    flex: none;
+}
+
+.tp-seg button .icon {
+    font-size: 15px;
+}
+
+.tp-tools {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    flex: 1;
+    min-width: 0;
+}
+
+.tp-tools:empty {
+    display: none;
+}
+
+.tp-tools .grow {
+    flex: 1;
+    min-width: 0;
+}
+
+.tp-search {
+    width: 230px;
+    flex: 0 1 230px;
+}
+
+.tp-count {
+    font-size: var(--text-xs);
+    white-space: nowrap;
+}
+
+.tp-tools [aria-busy="true"] .icon {
+    animation: tp-spin 0.9s linear infinite;
+}
+
+@keyframes tp-spin {
+    to { transform: rotate(360deg); }
+}
+
+.tp-range {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    height: var(--control-h);
+    font-size: var(--text-sm);
+}
+
+.tp-range[hidden] {
+    display: none;
+}
+
+.tp-range input[type="range"] {
+    width: 130px;
+    accent-color: var(--accent);
+    height: 24px;
+    cursor: pointer;
+}
+
+.tp-range output {
+    min-width: 3ch;
+    color: var(--text);
+    font-size: var(--text-sm);
+}
+
+.tp-range .select {
+    width: 64px;
+}
+
+/* ── Stage ─────────────────────────────────────────────────────────────── */
+.tp-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    background: var(--surface-inset);
+}
+
+.tp-mode {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.tp-mode > .state {
+    flex: 1;
+}
+
+.tp-map,
+.tp-graph {
+    position: absolute;
+    inset: 0;
+}
+
+.tp-map {
+    z-index: 0;                 /* keeps Leaflet's panes below the overlay controls */
+    outline-offset: -2px;
+}
+
+.tp-graph {
+    background:
+        linear-gradient(var(--grid-line) 1px, transparent 1px) 0 0 / 32px 32px,
+        linear-gradient(90deg, var(--grid-line) 1px, transparent 1px) 0 0 / 32px 32px,
+        var(--bg);
+    overflow: hidden;
+}
+
+.tp-graph canvas {
+    display: block;
+    touch-action: none;
+    cursor: grab;
+    outline-offset: -3px;
+}
+
+.tp-graph canvas:active {
+    cursor: grabbing;
+}
+
+.tp-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    overflow: auto;
+}
+
+.tp-overlay[hidden] {
+    display: none;
+}
+
+.tp-loading .skeleton {
+    height: 10px;
+}
+
+/* ── Floating controls ─────────────────────────────────────────────────── */
+.tp-ctl {
+    position: absolute;
+    top: var(--sp-3);
+    right: var(--sp-3);
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--border);
+    box-shadow: var(--shadow-2);
+    overflow: hidden;
+}
+
+.tp-ctl[hidden],
+.tp-legend[hidden] {
+    display: none;
+}
+
+.tp-ctl .btn {
+    border: 0;
+    border-radius: 0;
+    background: var(--surface-2);
+    width: 36px;
+    height: 36px;
+}
+
+.tp-ctl .btn:hover {
+    background: var(--surface-3);
+}
+
+.tp-ctl .btn:focus-visible {
+    outline-offset: -2px;
+}
+
+.tp-legend {
+    position: absolute;
+    left: var(--sp-3);
+    bottom: calc(var(--sp-3) + 18px);
+    z-index: 4;
+    max-width: calc(100% - 2 * var(--sp-3));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--surface-2) 92%, transparent);
+    backdrop-filter: blur(6px);
+    box-shadow: var(--shadow-2);
+    font-size: var(--text-xs);
+    color: var(--text-2);
+}
+
+.tp-mode-graph .tp-legend {
+    bottom: var(--sp-3);
+}
+
+.tp-legend-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 28px;
+    padding: 0 var(--sp-3);
+    color: var(--text-2);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.tp-legend-toggle:hover {
+    color: var(--text);
+}
+
+.tp-legend-list {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    margin: 0;
+    padding: 2px var(--sp-3) var(--sp-3);
+    list-style: none;
+}
+
+.tp-legend[data-open="true"] .tp-legend-list {
+    display: flex;
+}
+
+.tp-mode-graph[data-focus="true"] [data-legend-global],
+.tp-mode-graph:not([data-focus="true"]) [data-legend-focus] {
+    display: none;
+}
+
+.tp-legend-list li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    white-space: nowrap;
+}
+
+.tp-key {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.5px solid var(--surface-1);
+    box-sizing: border-box;
+}
+
+.tp-key-mt { background: var(--mt); }
+.tp-key-mc { background: var(--mc); }
+.tp-key-warn { background: var(--warn); }
+.tp-key-info { background: color-mix(in srgb, var(--mc) 45%, var(--bg)); }
+.tp-key-unknown { background: var(--text-3); }
+.tp-key-local { background: var(--accent); border-color: var(--text); }
+
+.tp-key-cluster {
+    width: 16px;
+    height: 16px;
+    margin: -2px;
+    border: 1.5px solid var(--accent-line);
+    background: var(--surface-3);
+    color: var(--text);
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.tp-key-trunk,
+.tp-key-link,
+.tp-key-live,
+.tp-key-weight {
+    width: 16px;
+    height: 0;
+    margin: 0 -2px;
+    border: 0;
+    border-radius: 2px;
+}
+
+.tp-key-trunk { border-top: 3px solid var(--accent); }
+.tp-key-link { border-top: 2px solid var(--mc); opacity: 0.7; }
+.tp-key-live { border-top: 3px solid var(--ok); box-shadow: 0 0 0 2px var(--ok-soft); }
+.tp-key-weight { border-top: 4px solid var(--text-2); opacity: 0.7; }
+
+/* ── Map: clusters, tooltips, popup ────────────────────────────────────── */
+.tp-cluster {
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    border: 2px solid var(--accent-line);
+    background: color-mix(in srgb, var(--surface-2) 90%, transparent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--surface-1) 55%, transparent), var(--shadow-1);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform var(--dur-fast) var(--ease);
+}
+
+.tp-cluster:hover {
+    transform: scale(1.08);
+}
+
+.tp-cluster-mt { border-color: var(--mt); }
+.tp-cluster-mc { border-color: var(--mc); }
+.tp-cluster-mix { border-color: var(--accent); }
+
+.leaflet-marker-icon:focus-visible .tp-cluster {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+
+.tp-tip {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: var(--text-xs);
+    line-height: 1.35;
+    max-width: 260px;
+}
+
+.tp-tip strong {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.tp-tip-sub {
+    opacity: 0.75;
+    white-space: nowrap;
+}
+
+.leaflet-tooltip.tp-tooltip {
+    padding: 5px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--text);
+    color: var(--bg);
+    box-shadow: var(--shadow-2);
+    font-family: var(--font-ui);
+}
+
+.leaflet-tooltip.tp-tooltip::before {
+    display: none;
+}
+
+.tp-popup .leaflet-popup-content-wrapper {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    color: var(--text);
+    box-shadow: var(--shadow-2);
+}
+
+.tp-popup .leaflet-popup-content {
+    margin: var(--sp-3);
+    font-family: var(--font-ui);
+    font-size: var(--text-sm);
+    line-height: var(--leading);
+}
+
+.tp-popup .leaflet-popup-tip {
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    box-shadow: none;
+}
+
+.tp-popup a.leaflet-popup-close-button {
+    top: 4px;
+    right: 4px;
+    width: 26px;
+    height: 26px;
+    color: var(--text-3);
+    font-size: 18px;
+    line-height: 26px;
+}
+
+.tp-popup a.leaflet-popup-close-button:hover {
+    color: var(--text);
+    background: none;
+}
+
+.tp-pop {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 190px;
+}
+
+.tp-pop-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding-right: 22px;
+}
+
+.tp-pop-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.tp-pop-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    color: var(--text-2);
+    font-size: var(--text-xs);
+}
+
+.tp-pop-coord,
+.tp-pop-links {
+    color: var(--text-3);
+    font-size: var(--text-xs);
+}
+
+.tp-pop-actions {
+    display: flex;
+    gap: var(--sp-2);
+    margin-top: 4px;
+}
+
+/* ── Graph: hover tip, selection card, neighbourhood banner ─────────────── */
+.tp-hover {
+    position: absolute;
+    z-index: 5;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--text);
+    color: var(--bg);
+    box-shadow: var(--shadow-2);
+    pointer-events: none;
+}
+
+.tp-hover[hidden] {
+    display: none;
+}
+
+.tp-banner {
+    position: absolute;
+    top: var(--sp-3);
+    left: var(--sp-3);
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px var(--sp-2);
+    max-width: calc(100% - 72px);
+    padding: 6px 6px 6px var(--sp-3);
+    border: 1px solid var(--accent-line);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--surface-2) 94%, transparent);
+    backdrop-filter: blur(6px);
+    box-shadow: var(--shadow-2);
+    font-size: var(--text-sm);
+}
+
+.tp-banner[hidden] {
+    display: none;
+}
+
+.tp-banner strong {
+    overflow-wrap: anywhere;
+}
+
+.tp-card {
+    position: absolute;
+    right: var(--sp-3);
+    bottom: var(--sp-3);
+    z-index: 4;
+    width: min(300px, calc(100% - 2 * var(--sp-3)));
+    padding: var(--sp-3);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    box-shadow: var(--shadow-2);
+    font-size: var(--text-sm);
+}
+
+.tp-card[hidden] {
+    display: none;
+}
+
+.tp-card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+}
+
+.tp-card-name {
+    flex: 1;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.tp-card-id {
+    font-size: var(--text-xs);
+    margin-top: 2px;
+    overflow-wrap: anywhere;
+}
+
+.tp-card-facts {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 3px var(--sp-3);
+    margin: var(--sp-3) 0;
+    font-size: var(--text-xs);
+}
+
+.tp-card-facts dt {
+    color: var(--text-3);
+}
+
+.tp-card-facts dd {
+    margin: 0;
+    color: var(--text);
+    text-align: right;
+}
+
+.tp-card-actions {
+    display: flex;
+    gap: var(--sp-2);
+}
+
+.tp-devs {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.tp-dev {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-height: 28px;
+    cursor: pointer;
+}
+
+.tp-dev input {
+    accent-color: var(--accent);
+    width: 16px;
+    height: 16px;
+}
+
+/* ── Mobile ────────────────────────────────────────────────────────────── */
+@media (max-width: 860px) {
+    .tp-head {
+        padding: var(--sp-2) var(--sp-3);
+    }
+
+    .tp-seg {
+        width: 100%;
+    }
+
+    .tp-seg button {
+        flex: 1;
+        justify-content: center;
+        height: 36px;
+    }
+
+    .tp-tools {
+        flex: 1 1 100%;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+    }
+
+    .tp-tools::-webkit-scrollbar {
+        display: none;
+    }
+
+    .tp-tools > * {
+        flex: none;
+    }
+
+    .tp-tools .grow {
+        display: none;
+    }
+
+    .tp-tools .input,
+    .tp-tools .select,
+    .tp-tools .btn {
+        height: 40px;
+    }
+
+    .tp-tools .btn-icon {
+        width: 40px;
+    }
+
+    .tp-search {
+        width: 190px;
+        flex: none;
+    }
+
+    .tp-range {
+        height: 40px;
+    }
+
+    .tp-range input[type="range"] {
+        width: 140px;
+        height: 40px;
+    }
+
+    .tp-ctl .btn {
+        width: 44px;
+        height: 44px;
+    }
+
+    .tp-legend-toggle {
+        min-height: 36px;
+    }
+
+    .tp-card-head .btn {
+        width: 40px;
+        height: 40px;
+        margin: -8px -8px 0 0;
+    }
+
+    .tp-card-actions .btn,
+    .tp-pop-actions .btn,
+    .tp-banner .btn {
+        height: 40px;
+        padding: 0 var(--sp-3);
+        font-size: var(--text-sm);
+    }
+
+    .tp-card {
+        left: var(--sp-3);
+        right: var(--sp-3);
+        width: auto;
+    }
+
+    .tp-mode-graph .tp-legend[data-open="true"] {
+        z-index: 3;
+    }
+
+    .tp-banner {
+        max-width: calc(100% - 76px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tp-tools [aria-busy="true"] .icon {
+        animation: none;
+    }
+
+    .tp-cluster {
+        transition: none;
+    }
+}

@@ -1,0 +1,673 @@
+/* Mesh Cinema (Topology → Cinema mode). Owned by views/topology/cinema.js.
+   The host container must have a definite height (a flex child with min-height: 0). */
+
+.cin {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    min-width: 0;
+    background: var(--bg);
+}
+
+.cin-grow {
+    flex: 1;
+}
+
+/* ── Window bar ────────────────────────────────────────────────────────── */
+.cin-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2) var(--sp-3);
+    padding: var(--sp-2) var(--sp-4);
+    min-height: 48px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+}
+
+.cin-presets {
+    flex: none;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.cin-presets::-webkit-scrollbar {
+    display: none;
+}
+
+.cin-presets button {
+    white-space: nowrap;
+}
+
+.cin-custom {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+}
+
+.cin-custom[hidden] {
+    display: none;
+}
+
+.cin-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-3);
+}
+
+.cin-field .input {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    letter-spacing: 0;
+    text-transform: none;
+    width: 190px;
+}
+
+.cin-net {
+    width: auto;
+}
+
+/* ── Stage ─────────────────────────────────────────────────────────────── */
+.cin-stage {
+    position: relative;
+    flex: 1;
+    min-height: 220px;
+    overflow: hidden;
+    background: var(--surface-inset);
+    isolation: isolate;
+}
+
+.cin-stage:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+}
+
+.cin-canvas,
+.cin-map,
+.cin-layer,
+.cin-vignette,
+.cin-overlay {
+    position: absolute;
+    inset: 0;
+}
+
+.cin-map {
+    z-index: 0;
+}
+
+/* leaflet.css loads after components.css and resets this to #ddd */
+.cin-map.leaflet-container {
+    background: var(--surface-inset);
+}
+
+.cin-layer {
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    transition: opacity var(--dur-fast) linear;
+}
+
+.cin-layer-nodes {
+    z-index: 450;
+}
+
+.cin-layer-fx {
+    z-index: 460;
+}
+
+.cin-canvas.is-zooming .cin-layer {
+    opacity: 0;
+}
+
+.cin-canvas.is-pointing .leaflet-container {
+    cursor: pointer;
+}
+
+.cin-tip {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 470;
+    max-width: 260px;
+    padding: 3px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--text-xs);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-shadow: var(--shadow-2);
+}
+
+.cin-tip[hidden] {
+    display: none;
+}
+
+.cin-vignette {
+    z-index: 480;
+    pointer-events: none;
+    background:
+        radial-gradient(ellipse at center, transparent 52%, rgba(3, 5, 9, 0.5) 100%),
+        linear-gradient(to top, rgba(3, 5, 9, 0.42), transparent 22%);
+}
+
+[data-theme="light"] .cin-vignette {
+    background:
+        radial-gradient(ellipse at center, transparent 58%, rgba(30, 41, 59, 0.16) 100%),
+        linear-gradient(to top, rgba(30, 41, 59, 0.12), transparent 20%);
+}
+
+/* dim the base map a touch so the traffic is the brightest thing on screen */
+[data-theme="dark"] .cin-map .leaflet-tile-pane {
+    opacity: 0.78;
+}
+
+[data-theme="light"] .cin-map .leaflet-tile-pane {
+    filter: saturate(0.55) contrast(0.94);
+}
+
+.cin-hud {
+    position: absolute;
+    top: var(--sp-3);
+    right: var(--sp-3);
+    z-index: 490;
+    min-width: 168px;
+    padding: 10px 14px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--surface-1) 78%, transparent);
+    -webkit-backdrop-filter: blur(10px) saturate(1.2);
+    backdrop-filter: blur(10px) saturate(1.2);
+    box-shadow: var(--shadow-2);
+    pointer-events: none;
+    text-align: right;
+}
+
+.cin-clock {
+    font-family: var(--font-mono);
+    font-size: 1.875rem;
+    font-weight: 600;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    white-space: nowrap;
+}
+
+.cin.is-playing .cin-clock {
+    color: var(--accent);
+}
+
+.cin-date {
+    display: flex;
+    justify-content: flex-end;
+    align-items: baseline;
+    gap: var(--sp-2);
+    margin-top: 6px;
+    font-size: var(--text-xs);
+    color: var(--text-2);
+    white-space: nowrap;
+}
+
+.cin-rate {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.cin-rate:empty {
+    display: none;
+}
+
+.cin-legend {
+    position: absolute;
+    left: var(--sp-3);
+    top: 84px;
+    z-index: 490;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--surface-1) 78%, transparent);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    font-size: var(--text-2xs);
+    color: var(--text-2);
+    pointer-events: none;
+}
+
+.cin-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.cin-key::before {
+    content: "";
+    width: 14px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--mc);
+}
+
+.cin-key.is-mt::before {
+    background: var(--mt);
+}
+
+/* captions */
+.cin-captions {
+    position: absolute;
+    left: var(--sp-3);
+    bottom: var(--sp-4);
+    z-index: 490;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    max-width: min(560px, calc(100% - 2 * var(--sp-3)));
+    pointer-events: none;
+}
+
+.cin-cap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    padding: 6px 12px 6px 10px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--mc);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--surface-1) 86%, transparent);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    box-shadow: var(--shadow-2);
+    font-size: var(--text-sm);
+    color: var(--text);
+    animation: cin-cap-in var(--dur-slow) var(--ease) both, cin-cap-out 500ms linear 3s both;
+}
+
+.cin-cap.is-mt {
+    border-left-color: var(--mt);
+}
+
+.cin-cap > .icon {
+    flex: none;
+    color: var(--text-3);
+}
+
+.cin-cap-who {
+    flex: none;
+    max-width: 16ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+}
+
+.cin-cap-where {
+    flex: none;
+    max-width: 14ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--accent);
+}
+
+.cin-cap-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-2);
+}
+
+.cin-cap-text.is-quiet {
+    color: var(--text-3);
+    font-style: italic;
+}
+
+@keyframes cin-cap-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+}
+
+@keyframes cin-cap-out {
+    to { opacity: 0; }
+}
+
+/* overlay states */
+.cin-overlay {
+    z-index: 495;
+    display: grid;
+    place-items: center;
+    padding: var(--sp-4);
+    background: color-mix(in srgb, var(--bg) 70%, transparent);
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+}
+
+.cin-overlay[hidden] {
+    display: none;
+}
+
+.cin-overlay .state {
+    padding: var(--sp-5) var(--sp-6);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-1);
+    box-shadow: var(--shadow-2);
+}
+
+.cin-loading {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-5) var(--sp-6);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--surface-1);
+    box-shadow: var(--shadow-2);
+    text-align: center;
+    font-size: var(--text-sm);
+    max-width: 44ch;
+}
+
+.cin-loading [data-note] {
+    min-height: 1.4em;
+    font-size: var(--text-xs);
+}
+
+.cin-reel {
+    width: 28px;
+    height: 28px;
+    margin-bottom: var(--sp-1);
+    border-radius: 50%;
+    border: 3px solid var(--border-strong);
+    border-top-color: var(--accent);
+    animation: cin-spin 800ms linear infinite;
+}
+
+@keyframes cin-spin {
+    to { transform: rotate(360deg); }
+}
+
+/* ── Dock: transport + timeline ────────────────────────────────────────── */
+.cin-dock {
+    flex: none;
+    padding: var(--sp-2) var(--sp-4) calc(var(--sp-2) + 2px);
+    border-top: 1px solid var(--border);
+    background: var(--surface-1);
+}
+
+.cin-transport {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+}
+
+.cin-play {
+    border-radius: var(--radius-pill);
+    width: calc(var(--control-h) + 8px);
+    height: calc(var(--control-h) + 8px);
+}
+
+.cin-play > .icon {
+    font-size: 18px;
+}
+
+.cin-speed {
+    width: 86px;
+    font-family: var(--font-mono);
+}
+
+.cin-stats {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--text-3);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.cin-stats b {
+    font-weight: 600;
+    color: var(--text);
+}
+
+.cin-timeline {
+    position: relative;
+    height: 64px;
+    margin-top: var(--sp-2);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.cin-timeline[aria-disabled="true"] {
+    cursor: default;
+    opacity: 0.5;
+}
+
+.cin-timeline:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 3px;
+}
+
+.cin-timeline.is-dragging {
+    cursor: grabbing;
+}
+
+.cin-tl-svg {
+    display: block;
+    overflow: visible;
+}
+
+.cin-tl-bar.is-mc {
+    fill: var(--mc);
+}
+
+.cin-tl-bar.is-mt {
+    fill: var(--mt);
+}
+
+.cin-tl-bars.is-ahead {
+    opacity: 0.3;
+}
+
+.cin-tl-base,
+.cin-tl-tick {
+    stroke: var(--border-strong);
+    stroke-width: 1;
+    shape-rendering: crispEdges;
+}
+
+.cin-tl-label {
+    fill: var(--text-3);
+    font-family: var(--font-mono);
+    font-size: 10px;
+}
+
+.cin-tl-head line {
+    stroke: var(--accent);
+    stroke-width: 1.5;
+}
+
+.cin-tl-head circle {
+    fill: var(--accent);
+    stroke: var(--surface-1);
+    stroke-width: 2;
+}
+
+.cin-timeline.is-dragging .cin-tl-head circle,
+.cin-timeline:hover .cin-tl-head circle {
+    r: 6.5px;
+}
+
+.cin-tl-cut {
+    stroke: var(--warn);
+    stroke-width: 1.5;
+    stroke-dasharray: 3 3;
+}
+
+/* ── Small screens ─────────────────────────────────────────────────────── */
+@media (max-width: 860px) {
+    .cin-bar {
+        padding: var(--sp-2) var(--sp-3);
+        gap: var(--sp-2);
+    }
+
+    .cin-bar > .cin-grow {
+        display: none;
+    }
+
+    .cin-presets {
+        flex: 1 1 100%;
+    }
+
+    .cin-presets button {
+        flex: 1;
+        justify-content: center;
+        padding: 0 var(--sp-2);
+    }
+
+    /* the form dissolves into the bar: fields on one row, Load joins the network row */
+    .cin-custom {
+        display: contents;
+    }
+
+    .cin-field {
+        order: 1;
+        flex: 1 1 calc(50% - var(--sp-2));
+        min-width: 0;
+    }
+
+    .cin-field > span {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+
+    .cin-field .input {
+        width: 100%;
+        padding: 0 var(--sp-2);
+    }
+
+    .cin-net {
+        order: 3;
+        flex: 1 1 120px;
+        min-width: 120px;
+    }
+
+    .cin-bar > [data-act="reload"] {
+        order: 4;
+    }
+
+    .cin-custom .btn {
+        order: 5;
+    }
+
+    .cin-hud {
+        top: var(--sp-2);
+        right: var(--sp-2);
+        min-width: 0;
+        padding: 7px 10px 6px;
+    }
+
+    .cin-clock {
+        font-size: 1.375rem;
+    }
+
+    .cin-date {
+        margin-top: 4px;
+        font-size: var(--text-2xs);
+    }
+
+    .cin-legend {
+        display: none;
+    }
+
+    .cin-captions {
+        left: var(--sp-2);
+        bottom: var(--sp-3);
+        max-width: calc(100% - 2 * var(--sp-2));
+    }
+
+    .cin-cap {
+        font-size: var(--text-xs);
+        padding: 5px 9px 5px 8px;
+    }
+
+    .cin-dock {
+        padding: var(--sp-2) var(--sp-3) calc(var(--sp-2) + env(safe-area-inset-bottom, 0px) * 0);
+    }
+
+    .cin-transport {
+        flex-wrap: wrap;
+        row-gap: 6px;
+    }
+
+    .cin-transport > .cin-grow {
+        display: none;
+    }
+
+    .cin-speed {
+        flex: 1;
+        min-width: 72px;
+    }
+
+    .cin-stats {
+        order: 9;
+        flex: 1 1 100%;
+        justify-content: space-between;
+        gap: var(--sp-2);
+        font-size: var(--text-2xs);
+    }
+
+    .cin-timeline {
+        height: 52px;
+        margin-top: 4px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .cin-cap {
+        animation: none;
+    }
+
+    .cin-reel {
+        animation-duration: 2.4s;
+    }
+
+    .cin-layer {
+        transition: none;
+    }
+}
