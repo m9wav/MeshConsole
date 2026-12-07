@@ -26,6 +26,19 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+  pi-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Raspberry Pi image tests (setup daemon, portal, first boot)
+        run: |
+          python -m pip install pytest
+          docker pull -q debian:trixie-slim
+          python -m pytest pi-image/tests -q
+
   build:
     runs-on: ubuntu-latest
     steps:

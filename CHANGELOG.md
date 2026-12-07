@@ -1,137 +1,99 @@
 # Changelog
 
-## v3.2.0 (2026-03-18)
+## 4.0.0 (2026-12-07)
 
-Multi-device support -- connect unlimited devices of any backend type simultaneously.
+A rebuild of the interface, the server and the radio handling. Existing `config.ini` files and databases work unchanged; see "Upgrading" at the end.
 
-### New Features
+### New interface
 
-- **Multi-device architecture** -- replaced the fixed one-Meshtastic + one-MeshCore slot design with a `backends: list[MeshBackend]` that supports any number of devices. Run 2 Meshtastic + 1 MeshCore, 3 MeshCore, or any combination.
+- Rewritten front end: a full-width console layout, dark by default with a light theme, a density setting, a command palette (`Ctrl`/`⌘`+`K`) and proper phone support with bottom navigation.
+- Five destinations replace eleven tabs: **Live**, **Chat**, **Nodes**, **Topology** and **Stats**, plus **Tools** and **Settings**. Every view and filter has its own URL.
+- **Live** is a dense one-line-per-packet log. New packets are added without redrawing the list, there is a pause button and a "new packets" pill when you have scrolled away, and history loads as you scroll. Clicking a row opens the decoded packet, its route, a map for positions and the raw JSON.
+- **Node details from anywhere**: clicking any node name opens a drawer with last-heard state, position, telemetry history charts, neighbours and recent packets.
+- **Chat** merges channels and direct messages, with unread counts, drafts, a per-network byte counter, real sent/failed states with retry, and in-thread search. Channel management acts on the right network and radio when two share a channel name.
+- **Topology** combines the map (clustered, with link lines and live packet trails), the route graph (neighbourhood focus, radio filter) and **Mesh Cinema**, the time-window replay, now with a timeline, scrubbing and keyboard control.
+- **Stats** redrawn: packet rate over time, traffic by type, network split, per-radio telemetry and a server and database panel.
+- **Tools**: traceroute with a hop-by-hop result and session history, MeshCore flood advert, authenticated export, and alerts.
+- Route hops are a consistent component everywhere, with a popover showing candidates and confidence. Clicking a hop to filter by it now works reliably.
+- No CDN dependencies. Leaflet, D3, icons and fonts ship with MeshConsole; Bootstrap and Chart.js are gone. Only map tiles are fetched from elsewhere. Scripts and styles are served compressed.
+- Keyboard access, visible focus, screen-reader announcements for notices, reduced-motion support and AA contrast throughout.
 
-- **`--device` CLI flag** -- repeatable argument for specifying multiple devices:
-  ```
-  meshconsole listen --device meshtastic:usb:/dev/ttyACM0 --device meshcore:usb:/dev/ttyUSB0 --web
-  ```
+### Security and privacy
 
-- **Multi-device config format** -- new `[Devices]` section with numbered `[Device.N]` entries. Legacy `[Device]` + `[MeshCore]` format still works.
+- **Stored cross-site scripting fixed.** Node names, channel names and message text arrive from untrusted radios and were inserted into the page as HTML in many places. All output is now escaped by construction, and a strict Content-Security-Policy forbids inline script.
+- **Direct messages are no longer readable without signing in.** Previously they could be fetched through the packet feed, filtered packet queries and export.
+- **Sending fails closed.** With no password, or the placeholder `changeme`, transmit features are disabled instead of open. `allow_unauthenticated_send = true` restores the old behaviour for private machines.
+- Login is rate limited per address, compared in constant time, and can use a salted hash (`meshconsole hash-password`, `auth_password_hash`).
+- Sessions survive restarts; cookies are HttpOnly and SameSite, and Secure over HTTPS. All state-changing requests require a custom header, which blocks cross-site form posts.
+- Export, traceroute results and alerts require a login. `public_read = false` puts the whole dashboard behind the login.
+- Request parameters are validated and clamped, error responses no longer include internal details, and sending is rate limited to protect airtime.
+- `trusted_proxies` makes client addresses and HTTPS detection correct behind a reverse proxy; `trusted_proxy_ips` limits that trust to named proxies when the port is also reachable directly.
+- Optional first-run setup (`first_run_setup`, off by default): on a LAN-only box, the first visitor from the local network chooses the operator password in the browser. It can be changed in Settings; `meshconsole reset-password` clears it.
 
-- **Per-device identity** -- each backend instance gets a unique `device_id` (e.g. `meshtastic:!fa9dc488`, `meshcore:mc:293f0e7dc6da`). Shown in status bar, system info, and stored on packets.
+### Reliability
 
-- **Dynamic backend filter** -- web UI filter dropdown auto-populates from connected devices with per-type groups and individual device entries.
+- **Per-radio supervision.** Each radio has its own health check, failure debounce and reconnect backoff. A radio that is missing at start-up no longer stops MeshConsole; it is retried in the background while the dashboard and the other radios run.
+- Meshtastic link loss is now actually detected (the previous check could never fire) and reconnects promptly.
+- A radio whose link keeps dropping is retried with growing delays rather than on every drop, and MeshCore radios are left alone for at least two minutes after each reconnect.
+- MeshCore: a radio that fails to answer is no longer reported as connected; contact lists are read safely across threads; a stale path could be attached to the wrong message, which is fixed.
+- Meshtastic: a connection attempt that times out no longer leaves the serial port locked, which used to make every later attempt fail until a restart.
+- Packets are processed on one worker thread instead of inside the radio event loops, so a slow database write no longer stalls serial reads.
+- Traceroute is tracked per request and completes correctly on Meshtastic (it previously always waited for the full timeout).
+- Sending a message reports failure when it fails, instead of always reporting success.
+- A crash under concurrent requests caused by a shared decompression context is fixed.
+- Clean shutdown order: radios, then the worker, then the database.
 
-- **pypubsub multi-instance fix** -- multiple MeshtasticBackend instances no longer cross-talk. Each instance only processes packets from its own interface.
+### Database
 
-- **Per-device health checks** -- reconnection logic works independently per backend. One device disconnecting doesn't disrupt others.
+- **Retention**: `max_age_days`, `max_db_size_mb` and `messages_max_age_days`. Pruning runs in small background batches and always keeps chat history (unless asked) and each node's most recent position and announcement. Off by default.
+- `meshconsole db info | prune | compact` for maintenance.
+- Read queries use their own read-only connections and no longer wait behind packet writes.
+- New databases shrink automatically after pruning; existing ones can be compacted once with `meshconsole db compact`.
+- Faster statistics and filtered queries on large databases.
 
-### Changes
+### New features
 
-- `self._backend` / `self._meshcore_backend` replaced with `self.backends` list (backward-compat properties preserved)
-- Auto-detection now finds ALL devices, not just first of each type
-- `/status` API returns `backends_list` array alongside legacy `backends` dict
-- Database: new `device_id` column on packets/messages tables (auto-migrated)
-- `send_message` routes by node ID prefix (`mc:` → MeshCore, `!` → Meshtastic)
-- `MeshtasticBackend.connect()` now subscribes to pypubsub (moved from `__init__`)
-- `MeshtasticBackend.disconnect()` now unsubscribes from pypubsub
+- **Alerts** (`[Alerts]`): node offline, low battery, radio disconnect and channel keywords, delivered to a Discord, Slack or generic JSON webhook and listed in the web UI.
+- **Hot-plug** (`[Backend] mode = auto`): radios are detected on USB at any time, including after start-up.
+- **Node telemetry history** and node summaries (`/api/node/<id>`, `/api/node/<id>/telemetry`), and a health endpoint (`/api/health`).
+- **`meshconsole serve`**, a `--config` option and `MESHCONSOLE_CONFIG`. The built-in server is now production grade (waitress).
+- **`meshconsole.wsgi:application`** as a supported gunicorn entry point.
+- **Raspberry Pi image**: a ready-to-flash appliance for 64-bit Pi boards. Radios are detected automatically, Wi-Fi is set up from a phone through a temporary "MeshConsole-Setup" network, and the operator password is chosen in the browser. The build scripts and their tests are in `pi-image/`.
+- `[Database] file` and `[Logging] file` are honoured.
 
----
+### Internals
 
-## v3.1.0 (2026-03-18)
+- `core.py` split into focused modules (supervisor, devices, route decoding, route learning, graph building, packet store, live stream, alerts).
+- Test suite grown from 126 to over 650 tests, now covering the web layer, the supervisor, both radio backends, retention and the front end's safety rules, plus 155 for the Raspberry Pi image.
+- Continuous integration on Python 3.10 to 3.13; tagged releases build the wheel and the Pi image.
 
-USB auto-detection and flexible dependency installation.
+### Removed
 
-### New Features
+- The legacy standalone `meshconsole.py`, its template, `install.sh` and `requirements.txt`. Install the package and use the `meshconsole` command.
+- Python 3.9 support.
 
-- **USB auto-detection** -- `meshconsole listen --usb --web` now scans all serial ports, identifies which are Meshtastic and which are MeshCore, and connects to everything it finds. No need to specify `--backend`, `--port`, or `--mc-serial`. Just plug in and go.
+### Upgrading
 
-- **Flexible dependencies** -- Backends are now fully optional. Neither Meshtastic nor MeshCore is a hard dependency:
-  - `pip install meshconsole[meshtastic]` -- Meshtastic support only
-  - `pip install meshconsole[meshcore]` -- MeshCore support only
-  - `pip install meshconsole[all]` -- both backends
-  - `pip install meshconsole` -- core only (web UI, database, CLI framework)
+- `pip install -U "meshconsole[all]"` and restart. Hard-refresh the browser if the old interface is still shown.
+- Set a real `auth_password` if you want to send from the web UI.
+- Behind a reverse proxy, add `[Web] trusted_proxies = 1`.
+- With gunicorn, switch to `meshconsole.wsgi:application` and raise `--threads` to about 32.
 
-- **Auto backend mode** -- New `--backend auto` option (and the default when using `--usb` without explicit ports). Probes MeshCore first (fast fail), then Meshtastic, and sets single or dual mode based on what's detected.
+## 3.15.x (2026-05 to 2026-11)
 
-- **Smart fallback** -- If only one backend library is installed, MeshConsole automatically defaults to that backend without requiring explicit `--backend` selection.
+- 3.15.3: closed a gap in live-stream reconnection.
+- 3.15.2: gzip responses, faster queries, route-decode cache.
+- 3.15.1: OpenStreetMap basemap.
+- 3.15.0: Mesh Cinema time lapse, zstd-compressed packets, live node table, installable PWA.
 
-### Changes
+## 3.14.x (2026-04 to 2026-05)
 
-- `meshtastic` and `protobuf` moved from core dependencies to `[meshtastic]` optional extra
-- `pyserial` added as a core dependency (lightweight, needed for port scanning)
-- `MeshtasticBackend` now has an import guard matching the existing `MeshCoreBackend` pattern
-- All top-level meshtastic imports removed from `core.py` -- the package now imports cleanly even without meshtastic installed
-- Clear error messages when a backend library is missing (e.g., "Install with: pip install meshconsole[meshtastic]")
+Channel management and messaging: channel list with per-network badges, channel configuration, linkified messages, more robust MeshCore sending, route-hop candidate gating on local-mesh evidence.
 
----
+## 3.10 to 3.13 (2026-03 to 2026-04)
 
-## v3.0.0 (2026-03-17)
+Performance overhaul (bulk name resolution, response caching, WAL, composite indexes), candidate-level adjacency scoring for the route graph, real-time push over server-sent events, device telemetry cards, multi-device stability.
 
-Major release adding MeshCore backend support alongside the existing Meshtastic backend.
+## 3.0 to 3.9 (2026-03)
 
-### New Features
-
-- **MeshCore backend** -- Full support for MeshCore mesh networking devices via the `meshcore` Python library. Connect over BLE, serial, or TCP. All MeshCore events (messages, advertisements, telemetry, path discovery) are mapped to unified packet types and logged alongside Meshtastic traffic.
-
-- **Dual-device mode** -- Run a Meshtastic and MeshCore device simultaneously from a single MeshConsole instance. Use `--backend dual` on the CLI or set `mode = dual` in the `[Backend]` config section. Both devices share the same database, web dashboard, and packet feed.
-
-- **Modular architecture** -- The monolithic `MeshtasticTool` class has been refactored into clean, separated modules:
-  - `models.py` -- `UnifiedPacket`, `UnifiedNode`, `BackendType`, `ConnectionType`
-  - `database.py` -- `DatabaseHandler` with thread-safe operations
-  - `config.py` -- Configuration loading and validation
-  - `web.py` -- Flask web application and REST API routes
-  - `cli.py` -- CLI argument parsing and command dispatch
-  - `backend/base.py` -- Abstract `MeshBackend` interface
-  - `backend/meshtastic.py` -- `MeshtasticBackend` implementation
-  - `backend/meshcore.py` -- `MeshCoreBackend` implementation
-  - `core.py` -- `MeshConsole` orchestrator class
-
-- **Test suite** -- 70 tests covering database operations, packet processing, configuration loading, backend behavior, web API endpoints, and dual-mode integration. All tests run without hardware using mocks.
-
-- **New CLI arguments**:
-  - `--backend {meshtastic,meshcore,dual}` -- select the backend mode
-  - `--mc-ble ADDRESS` -- MeshCore BLE device address
-  - `--mc-serial PORT` -- MeshCore serial port
-  - `--mc-tcp HOST:PORT` -- MeshCore TCP connection
-
-- **Web UI enhancements**:
-  - Backend badges on packet cards (Meshtastic / MeshCore)
-  - Backend filter dropdown to view traffic from one backend at a time
-  - Per-backend connection status indicators
-  - Backend field on node cards
-
-- **Database migration** -- Existing v2.x databases are automatically migrated on first run. An additive `backend` column is added to the `packets` and `messages` tables with a default value of `'meshtastic'`, preserving all existing data. New indexes are created for backend-filtered queries.
-
-- **New configuration sections**:
-  - `[Backend]` -- controls backend mode (`meshtastic`, `meshcore`, or `dual`)
-  - `[MeshCore]` -- MeshCore device connection settings (BLE address, serial port, TCP host/port, BLE PIN)
-
-### Backward Compatibility
-
-- Existing v2.x `config.ini` files work without any changes. When the `[Backend]` section is absent, MeshConsole defaults to `mode = meshtastic`.
-- All existing CLI commands and arguments continue to work identically.
-- The `MeshtasticTool` class name is preserved as an alias for `MeshConsole`.
-- The `PacketSummary` dataclass is preserved as an alias for `UnifiedPacket`.
-- All existing web API endpoints return the same data structures, with the `backend` field added as an additional property.
-- The entry point (`meshconsole`) is unchanged.
-- Environment variables (`MESHTASTIC_CONNECTION_TYPE`, etc.) continue to work.
-
-### Installation
-
-MeshCore support is an optional dependency to keep the default install lightweight:
-
-```bash
-pip install meshconsole            # Meshtastic only (same as before)
-pip install meshconsole[meshcore]  # Adds MeshCore support
-pip install meshconsole[all]       # Everything
-```
-
-### Dependencies
-
-- New optional dependency: `meshcore>=0.1.0`
-- New dev dependencies: `pytest>=7.0.0`, `pytest-asyncio>=0.21.0`, `build`, `twine`
-- All existing dependencies unchanged
-
----
-
-## v2.2.2 and earlier
-
-See the [GitHub releases page](https://github.com/m9wav/MeshConsole/releases) for previous versions.
+MeshCore backend and dual mode (3.0), USB auto-detection (3.1), unlimited devices (3.2), route intelligence and the mesh graph (3.4), geographic route disambiguation (3.5), smart graph filtering (3.6), mesh map (3.7), private messaging (3.8), deep packet decoding (3.9).
