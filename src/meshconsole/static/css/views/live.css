@@ -60,7 +60,8 @@
 }
 
 .lv-row {
-    height: var(--row-h);
+    --lv-row-h: var(--row-h);
+    height: var(--lv-row-h);
     border-bottom: 1px solid var(--border-faint);
     font-size: var(--text-sm);
     cursor: pointer;
@@ -77,6 +78,18 @@
 }
 
 .lv-row.is-new { animation: row-flash 1.6s var(--ease); }
+
+/* "Expand maps": a row that carries a position is taller and shows where it was.
+ * The row's own cells stay in the first --lv-row-h (the script pads the bottom by
+ * the map's height); the map fills the space underneath, under the node names. */
+.lv-row .lv-map {
+    position: absolute;
+    top: var(--lv-row-h);
+    bottom: 12px;
+    left: calc(var(--sp-4) + 86px + 34px + 112px + 3 * var(--sp-3));
+    width: min(720px, calc(100% - (var(--sp-4) + 86px + 34px + 112px + 3 * var(--sp-3)) - var(--sp-4)));
+    height: auto;
+}
 
 @keyframes row-flash {
     from { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
@@ -305,6 +318,10 @@
     .lv-cols > :nth-child(6), .lv-row .lv-sig { grid-column: 6; }
     .lv-cols > :nth-child(7), .lv-row .lv-hops { display: none; }
     .lv-row .sig > span:not(.sig-bars):not(.sr-only) { display: none; }
+    .lv-row .lv-map {
+        left: calc(var(--sp-4) + 78px + 30px + 100px + 3 * var(--sp-3));
+        width: min(720px, calc(100% - (var(--sp-4) + 78px + 30px + 100px + 3 * var(--sp-3)) - var(--sp-4)));
+    }
 }
 
 @media (max-width: 860px) {
@@ -316,11 +333,11 @@
     .lv-head::-webkit-scrollbar { display: none; }
     .lv-head > * { flex: none; }
     .lv-head .grow, .lv-count { display: none; }
-    .lv-f-uniq span, .lv-clear span { display: none; }
+    .lv-f-uniq span, .lv-f-maps span, .lv-clear span { display: none; }
     .lv-cols { display: none; }
 
     .lv-row {
-        height: 60px;
+        --lv-row-h: 60px;
         grid-template-columns: auto auto minmax(0, 1fr) auto;
         grid-template-rows: auto auto;
         grid-template-areas:
@@ -339,4 +356,5 @@
     .lv-who { flex: 0 1 auto; max-width: 56%; }
     .lv-sum { flex: 1 1 0; }
     .lv-row .lv-hops { display: none; }
+    .lv-row .lv-map { left: var(--sp-3); width: auto; right: var(--sp-3); }
 }

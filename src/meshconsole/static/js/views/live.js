@@ -1,9 +1,10 @@
 /* Live view: dense, keyed, virtualised packet log with filters in the URL. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
-import { packetKey, packetType, packetSummary, packetHops, signalHTML, backendBadge, nodeRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
+import { packetKey, packetType, packetSummary, packetHops, hasCoords, signalHTML, backendBadge, nodeRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
+import { mountMiniMap } from '../components/minimap.js';
 
 const HEAD = 60;        // rows fetched on each live refresh
 const PAGE = 100;       // rows fetched per "load more"
@@ -26,6 +27,7 @@ let exhausted = false;
 let loadedOnce = false;
 let filters = { type: '', node: '', net: '', uniq: '' };
 let filterKey = '';
+let mapsOn = false;      // "Expand maps": a map under every row that carries a position
 let mobileMq;
 
 const els = {};
@@ -33,6 +35,54 @@ const els = {};
 function rowHeight() {
     if (mobileMq && mobileMq.matches) return 60;
     return parseInt(cssVar('--row-h'), 10) || 34;
+}
+
+/** Extra height a row gets for its map (the map itself plus the gap under it). */
+function mapBlock() {
+    return mobileMq && mobileMq.matches ? 172 : 192;
+}
+
+const showsMap = (p) => mapsOn && hasCoords(p);
+
+function heightOf(p, base) {
+    return showsMap(p) ? base + mapBlock() : base;
+}
+
+/* Maps whose row has just been discarded. A redraw of the list (fresh node names,
+ * a changed preference) discards every row and makes it again in the same moment;
+ * the new row takes its map back from here instead of loading it a second time.
+ * A map nobody takes back is destroyed right after. */
+const parked = new Map(); // packet key -> { key, host, unmap, timer }
+
+function releaseRow(el) {
+    const m = el._map;
+    if (!m) return;
+    el._map = null;
+    parked.set(m.key, m);
+    m.timer = setTimeout(() => {
+        parked.delete(m.key);
+        m.unmap();
+    }, 0);
+}
+
+function rowMap(p) {
+    const key = packetKey(p);
+    const kept = parked.get(key);
+    if (kept) {
+        clearTimeout(kept.timer);
+        parked.delete(key);
+        return kept;
+    }
+    const host = document.createElement('div');
+    host.className = 'lv-map';
+    host.setAttribute('role', 'gridcell');
+    host.setAttribute('aria-label', `Map of the position reported by ${p.from_name || p.from_id || 'this node'}`);
+    // Only rows on screen (and a little beyond) exist, so only they load tiles;
+    // the short wait skips rows that are scrolled straight past.
+    const unmap = mountMiniMap(host, {
+        lat: +p.latitude, lon: +p.longitude, label: p.from_name || p.from_id || '', keyboard: false, delay: 180,
+    });
+    return { key, host, unmap, timer: 0 };
 }
 
 function netParams() {
@@ -66,6 +116,13 @@ function createRow(p) {
             <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
             <span class="lv-hops num" role="gridcell">${hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`}</span>
         </div>`);
+    if (showsMap(p)) {
+        // The row keeps its one-line layout in the space above; the map fills the rest.
+        el.classList.add('has-map');
+        el.style.paddingBottom = `${mapBlock()}px`;
+        el._map = rowMap(p);
+        el.append(el._map.host);
+    }
     return el;
 }
 
@@ -228,6 +285,7 @@ function renderFilterUI() {
     els.type.value = TYPE_FILTERS.some((t) => t.value === filters.type) ? filters.type : '';
     renderNetOptions();
     els.uniq.setAttribute('aria-pressed', filters.uniq ? 'true' : 'false');
+    els.maps.setAttribute('aria-pressed', mapsOn ? 'true' : 'false');
     const hasNode = !!filters.node;
     els.nodeWrap.hidden = hasNode;
     els.nodeChip.hidden = !hasNode;
@@ -243,9 +301,12 @@ function applyRoute(params) {
     const next = { type: params.type || '', node: params.node || '', net: params.net || '', uniq: params.uniq ? '1' : '' };
     const key = JSON.stringify(next);
     const changed = key !== filterKey;
+    const mapsChanged = !!params.maps !== mapsOn;
     filters = next;
     filterKey = key;
+    mapsOn = !!params.maps;      // a display choice, not a filter: it never refetches
     renderFilterUI();
+    if (mapsChanged) vlist.invalidate();
     if (changed) {
         rows = [];
         keys = new Set();
@@ -259,7 +320,11 @@ function applyRoute(params) {
 }
 
 function setFilter(partial) {
-    ctx.router.go('live', { ...filters, ...partial }, { replace: true });
+    ctx.router.go('live', { ...filters, maps: mapsOn ? '1' : '', ...partial }, { replace: true });
+}
+
+function clearFilters() {
+    ctx.router.go('live', mapsOn ? { maps: '1' } : {}, { replace: true });
 }
 
 const view = {
@@ -282,6 +347,7 @@ const view = {
                     <input class="input" type="text" placeholder="Filter by node…" aria-label="Filter by node"></span>
                 <span class="chip chip-active lv-node-chip" hidden></span>
                 <button class="btn lv-f-uniq" type="button" aria-pressed="false" data-tip="Only the latest position for each node">${icon('map-pin')}<span>Unique locations</span></button>
+                <button class="btn lv-f-maps" type="button" aria-pressed="false" aria-label="Expand maps" data-tip="Show a map under every packet that carries a position">${icon('map')}<span>Expand maps</span></button>
                 <button class="btn btn-ghost lv-clear" type="button" hidden>${icon('x')}<span>Clear</span></button>
                 <span class="grow"></span>
                 <span class="lv-count num faint" aria-live="polite"></span>
@@ -299,19 +365,20 @@ const view = {
         Object.assign(els, {
             net: el.querySelector('.lv-f-net'), type: el.querySelector('.lv-f-type'),
             nodeWrap: el.querySelector('.lv-f-node'), nodeInput: el.querySelector('.lv-f-node input'),
-            nodeChip: el.querySelector('.lv-node-chip'), uniq: el.querySelector('.lv-f-uniq'),
+            nodeChip: el.querySelector('.lv-node-chip'), uniq: el.querySelector('.lv-f-uniq'), maps: el.querySelector('.lv-f-maps'),
             clear: el.querySelector('.lv-clear'), count: el.querySelector('.lv-count'), pause: el.querySelector('.lv-pause'),
             pill: el.querySelector('.lv-pill'), grid: el.querySelector('.lv-grid'), state: el.querySelector('.lv-state'),
             more: el.querySelector('.lv-more'),
         });
 
-        vlist = new VirtualList(els.grid, { rowHeight, key: packetKey, create: createRow });
+        vlist = new VirtualList(els.grid, { rowHeight, heightOf, key: packetKey, create: createRow, release: releaseRow });
         renderPause();
 
         els.net.addEventListener('change', () => setFilter({ net: els.net.value }));
         els.type.addEventListener('change', () => setFilter({ type: els.type.value }));
         els.uniq.addEventListener('click', () => setFilter({ uniq: filters.uniq ? '' : '1' }));
-        els.clear.addEventListener('click', () => ctx.router.go('live', {}, { replace: true }));
+        els.maps.addEventListener('click', () => setFilter({ maps: mapsOn ? '' : '1' }));
+        els.clear.addEventListener('click', clearFilters);
         els.pause.addEventListener('click', () => {
             paused = !paused;
             renderPause();
@@ -328,11 +395,11 @@ const view = {
                 onPick: (n) => { els.nodeInput.value = ''; setFilter({ node: n.id }); },
             }),
             on(el, 'click', '[data-clear-node]', () => setFilter({ node: '' })),
-            on(el, 'click', '[data-clear-filters]', () => ctx.router.go('live', {}, { replace: true })),
+            on(el, 'click', '[data-clear-filters]', clearFilters),
             on(el, 'click', '[data-retry]', () => refreshHead({ reset: true })),
             // Row → detail drawer. Nested controls (node names, links) keep their own behaviour.
             on(els.grid, 'click', '.lv-row', (e, rowEl) => {
-                if (e.target.closest('button, a, [data-node-id], [data-hop]')) return;
+                if (e.target.closest('button, a, [data-node-id], [data-hop], .lv-map')) return; // the map pans and zooms
                 if (String(window.getSelection())) return; // user is selecting text
                 const p = vlist.itemFor(rowEl);
                 if (p) ctx.openPacket(p);
@@ -383,6 +450,7 @@ const view = {
         keys = new Set();
         pending = [];
         filterKey = '';
+        mapsOn = false;
         loadedOnce = false;
     },
 };

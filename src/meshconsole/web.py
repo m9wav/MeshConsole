@@ -473,36 +473,84 @@ def _csv_safe(value):
 
 
 def _generate_brand_icon(size: int) -> bytes:
-    """Render a flat-colour PNG of the given square size — used as the PWA
-    icon so we don't have to ship binary assets in the package.
+    """Render the app icon as a PNG of the given square size, so the package
+    ships no image files.
 
-    Hand-rolled with stdlib (struct + zlib) to avoid pulling in Pillow.
-    The icon is a solid #0a1628 background with a centred light-blue
-    "ring" (broadcast vibe) — enough to be recognisable on a launcher."""
+    It is the MeshConsole mark (four linked nodes and two radio waves, the
+    same drawing as the ``brand-mark`` symbol in index.html) in the accent
+    amber on the app's dark background.  Drawn with the standard library:
+    every shape is a distance function, which gives smooth edges without an
+    imaging dependency.  The mark stays inside the central 80% of the square,
+    the area launchers keep when they mask an icon into a circle.
+    """
+    import math
     import struct
     import zlib
 
-    bg = (10, 22, 40)        # --primary-color background
-    ring = (96, 165, 250)    # accent
-    # Build pixel rows: a thin ring at ~38–46% radius
-    cx = cy = (size - 1) / 2
-    r_outer = size * 0.46
-    r_inner = size * 0.38
-    # Inner dot
-    r_dot = size * 0.10
+    bg = (11, 14, 19)           # --bg
+    amber = (242, 179, 61)      # --accent
+
+    # The mark in the template's 32-unit drawing space.
+    nodes = [(5.0, 16.0, 3.4), (13.5, 7.5, 2.5), (22.0, 16.0, 3.4), (13.5, 24.5, 2.5)]
+    links = [(5.0, 16.0, 13.5, 7.5), (13.5, 7.5, 22.0, 16.0),
+             (22.0, 16.0, 13.5, 24.5), (13.5, 24.5, 5.0, 16.0)]
+    waves = [(22.0, 16.0, 5.8, 0.85), (22.0, 16.0, 8.6, 0.5)]   # centre, radius, opacity
+    half_angle = math.radians(38)
+    scale = size * 0.58 / 29.75                # the mark is 29.75 units wide
+    ox = size / 2 - 16.475 * scale             # (16.475, 16): the middle of the mark
+    oy = size / 2 - 16.0 * scale
+
+    px = bytearray(bytes(bg) * (size * size))
+
+    def paint(x0, y0, x1, y1, distance, opacity):
+        """Blend amber into the box x0..x1, y0..y1 where distance(x, y) <= 0."""
+        for y in range(max(0, int(y0)), min(size, int(y1) + 2)):
+            for x in range(max(0, int(x0)), min(size, int(x1) + 2)):
+                cover = 0.5 - distance(x + 0.5, y + 0.5)
+                if cover <= 0:
+                    continue
+                a = min(1.0, cover) * opacity
+                k = (y * size + x) * 3
+                for c in range(3):
+                    px[k + c] = int(px[k + c] + (amber[c] - px[k + c]) * a + 0.5)
+
+    def capsule(ax, ay, bx, by, half):
+        dx, dy = bx - ax, by - ay
+        length2 = dx * dx + dy * dy or 1.0
+
+        def distance(x, y):
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / length2))
+            return math.hypot(x - ax - t * dx, y - ay - t * dy) - half
+        return distance
+
+    stroke = 1.5 * scale / 2
+    for ax, ay, bx, by in links:
+        ax, ay, bx, by = ox + ax * scale, oy + ay * scale, ox + bx * scale, oy + by * scale
+        paint(min(ax, bx) - stroke - 1, min(ay, by) - stroke - 1, max(ax, bx) + stroke + 1,
+              max(ay, by) + stroke + 1, capsule(ax, ay, bx, by, stroke), 0.5)
+
+    for cx, cy, radius, opacity in waves:
+        cx, cy, radius = ox + cx * scale, oy + cy * scale, radius * scale
+        ex, ey = radius * math.cos(half_angle), radius * math.sin(half_angle)
+
+        def distance(x, y, cx=cx, cy=cy, radius=radius, ex=ex, ey=ey):
+            dx, dy = x - cx, abs(y - cy)
+            if dx > 0 and math.atan2(dy, dx) <= half_angle:
+                return abs(math.hypot(dx, dy) - radius) - stroke
+            return math.hypot(dx - ex, dy - ey) - stroke           # rounded ends
+        paint(cx + ex - stroke - 1, cy - ey - stroke - 1, cx + radius + stroke + 1,
+              cy + ey + stroke + 1, distance, opacity)
+
+    for cx, cy, radius in nodes:
+        cx, cy, radius = ox + cx * scale, oy + cy * scale, radius * scale
+        paint(cx - radius - 1, cy - radius - 1, cx + radius + 1, cy + radius + 1,
+              lambda x, y, cx=cx, cy=cy, radius=radius: math.hypot(x - cx, y - cy) - radius, 1.0)
 
     rows = bytearray()
+    line = size * 3
     for y in range(size):
-        rows.append(0)  # PNG filter byte (None)
-        for x in range(size):
-            dx = x - cx
-            dy = y - cy
-            d = (dx * dx + dy * dy) ** 0.5
-            if r_inner <= d <= r_outer or d <= r_dot:
-                r, g, b = ring
-            else:
-                r, g, b = bg
-            rows.extend((r, g, b))
+        rows.append(0)                          # PNG filter byte (None)
+        rows += px[y * line:(y + 1) * line]
 
     def _chunk(tag: bytes, data: bytes) -> bytes:
         return (struct.pack('>I', len(data)) + tag + data
@@ -1082,8 +1130,8 @@ def create_app(orchestrator):
             "scope": "/",
             "display": "standalone",
             "orientation": "any",
-            "background_color": "#0a1628",
-            "theme_color": "#0a1628",
+            "background_color": "#0b0e13",
+            "theme_color": "#0b0e13",
             "icons": [
                 {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
                 {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},

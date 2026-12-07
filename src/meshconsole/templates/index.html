@@ -29,18 +29,42 @@
 <body>
     <a class="skip-link" href="#view">Skip to content</a>
 
+    <!-- The MeshConsole mark: four linked nodes and two radio waves. Drawn once
+         here and reused wherever the brand appears. -->
+    <svg class="brand-defs" aria-hidden="true" focusable="false">
+        <symbol id="brand-mark" viewBox="0 0 32 32">
+            <path d="M5 16 13.5 7.5 22 16 13.5 24.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-opacity="0.5"/>
+            <path d="M26.57 12.43a5.8 5.8 0 0 1 0 7.14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.85"/>
+            <path d="M28.78 10.7a8.6 8.6 0 0 1 0 10.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.5"/>
+            <circle cx="5" cy="16" r="3.4" fill="currentColor"/>
+            <circle cx="13.5" cy="7.5" r="2.5" fill="currentColor"/>
+            <circle cx="22" cy="16" r="3.4" fill="currentColor"/>
+            <circle cx="13.5" cy="24.5" r="2.5" fill="currentColor"/>
+        </symbol>
+    </svg>
+
     <div class="app" id="app">
         <nav class="rail" id="rail" aria-label="Primary">
             <a class="rail-brand" href="#/live" aria-label="MeshConsole home">
-                <span class="brand-mark" aria-hidden="true"></span>
-                <span class="brand-text">Mesh<b>Console</b></span>
+                <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><use href="#brand-mark"/></svg>
+                <span class="brand-lockup">
+                    <span class="brand-text">Mesh<b>Console</b></span>
+                    <span class="brand-by">by M9WAV</span>
+                </span>
             </a>
             <div class="rail-nav" id="rail-nav"></div>
-            <div class="rail-foot" id="rail-foot"></div>
+            <div class="rail-foot">
+                <div class="rail-foot-nav" id="rail-foot"></div>
+                <div class="rail-credit">
+                    <span class="rail-version">v{{ version }}</span>
+                    <a class="rail-link" href="https://github.com/m9wav/MeshConsole" target="_blank" rel="noopener noreferrer"
+                       aria-label="MeshConsole on GitHub (opens in a new tab)"><span data-icon="github"></span><span>GitHub</span></a>
+                </div>
+            </div>
         </nav>
 
         <header class="strip" id="strip">
-            <a class="strip-brand" href="#/live" aria-label="MeshConsole home"><span class="brand-mark" aria-hidden="true"></span></a>
+            <a class="strip-brand" href="#/live" aria-label="MeshConsole home"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><use href="#brand-mark"/></svg></a>
             <h1 class="strip-title" id="strip-title">Live</h1>
             <div class="strip-devices" id="strip-devices" aria-label="Radio devices"></div>
             <div class="strip-spacer"></div>

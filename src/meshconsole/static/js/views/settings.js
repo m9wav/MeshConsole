@@ -1,6 +1,7 @@
 /* Settings: appearance, time, notifications, session, about. */
 import { html, setHTML, icon, on } from '../lib/dom.js';
 import { fmtDuration, fmtDateTime } from '../lib/time.js';
+import { AUTHOR, AUTHOR_URL, REPO_URL } from '../lib/brand.js';
 
 let ctx;
 let root;
@@ -115,7 +116,8 @@ function render() {
             <section class="card st-card">
                 <div class="card-head">${icon('info')} About this station</div>
                 <div class="card-body"><dl class="kv">${aboutRows().map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
-                    <p class="st-links"><a href="https://github.com/m9wav/MeshConsole" target="_blank" rel="noopener noreferrer">${icon('external-link')} MeshConsole on GitHub</a></p></div>
+                    <p class="st-links"><a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${icon('github')} MeshConsole on GitHub</a>
+                        <span class="st-by">by <a href="${AUTHOR_URL}" target="_blank" rel="noopener noreferrer">${AUTHOR}</a></span></p></div>
             </section>
 
             <section class="card st-card">

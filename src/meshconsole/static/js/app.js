@@ -11,6 +11,7 @@ import { deviceLabel } from './lib/packets.js';
 import { toast, initTooltips, openModal, errorState, closePopover } from './lib/ui.js';
 import { openPalette } from './lib/palette.js';
 import { createContext } from './lib/ctx.js';
+import { AUTHOR, REPO_URL } from './lib/brand.js';
 import { initRoutePath } from './components/route-path.js';
 import { initNodeDrawer } from './components/node-drawer.js';
 import { VIEWS, DEFAULT_VIEW } from './views/registry.js';
@@ -39,7 +40,7 @@ function renderNav() {
     const primary = VIEWS.filter((v) => v.nav === 'primary');
     const secondary = VIEWS.filter((v) => v.nav === 'secondary');
     setHTML($('#rail-nav'), html`<div class="rail-label">Monitor</div>${primary.map((v) => navLink(v, 'nav-item'))}`);
-    setHTML($('#rail-foot'), html`${secondary.map((v) => navLink(v, 'nav-item'))}<div class="rail-version">v${VERSION}</div>`);
+    setHTML($('#rail-foot'), html`${secondary.map((v) => navLink(v, 'nav-item'))}`);
     const moreActive = secondary.some((v) => v.id === activeId);
     setHTML($('#tabbar'), html`${primary.map((v) => navLink(v, 'tab-item'))}
         <button type="button" class="tab-item" id="tab-more" aria-haspopup="dialog" ${moreActive ? html`aria-current="page"` : ''}>${icon('ellipsis')}<span>More</span></button>`);
@@ -56,7 +57,9 @@ function openMore() {
             <button type="button" class="nav-item" data-more="theme">${icon(dark ? 'sun' : 'moon')}<span>${dark ? 'Light' : 'Dark'} theme</span></button>
             ${a.configured === false && a.setup_available ? html`<button type="button" class="nav-item" data-more="auth">${icon('key-round')}<span>Choose operator password</span></button>`
                 : a.required && a.configured !== false ? html`<button type="button" class="nav-item" data-more="auth">${icon(a.authenticated ? 'log-out' : 'log-in')}<span>${a.authenticated ? 'Sign out' : 'Sign in'}</span></button>` : ''}
-        </div>`,
+        </div>
+        <div class="more-credit"><span>MeshConsole <span class="mono">v${VERSION}</span> · by ${AUTHOR}</span>
+            <a class="credit-link" href="${REPO_URL}" target="_blank" rel="noopener noreferrer">${icon('github')}<span>GitHub</span></a></div>`,
     });
     on(m.el, 'click', '[data-more]', (e, btn) => {
         const act = btn.getAttribute('data-more');

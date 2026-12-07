@@ -13,21 +13,32 @@
 }
 
 /* ── Brand ─────────────────────────────────────────────────────────────── */
+.brand-defs {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+}
+
 .brand-mark {
-    position: relative;
-    width: 22px;
-    height: 22px;
+    width: 30px;
+    height: 30px;
     flex: none;
-    border-radius: 50%;
-    background:
-        radial-gradient(circle at center, var(--accent) 0 3px, transparent 3.5px),
-        radial-gradient(circle at center, transparent 0 6px, var(--accent-line) 6.5px 7.5px, transparent 8px),
-        radial-gradient(circle at center, transparent 0 9.5px, var(--accent-soft) 10px 11px, transparent 11.5px);
+    color: var(--accent);
+    overflow: visible;
+}
+
+.brand-lockup {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+    line-height: 1.15;
 }
 
 .brand-text {
     font-size: var(--text-lg);
-    font-weight: 500;
+    font-weight: 600;
     letter-spacing: -0.02em;
     color: var(--text);
 }
@@ -35,6 +46,13 @@
 .brand-text b {
     font-weight: 700;
     color: var(--accent);
+}
+
+.brand-by {
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    color: var(--text-3);
 }
 
 /* ── Rail ──────────────────────────────────────────────────────────────── */
@@ -72,11 +90,60 @@
 }
 
 .rail-foot {
+    padding: var(--sp-2);
+    border-top: 1px solid var(--border);
+}
+
+.rail-foot-nav {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: var(--sp-2);
+}
+
+.rail-credit {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3) var(--sp-1);
+}
+
+.rail-link,
+.credit-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-3);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+}
+
+.rail-link:hover,
+.credit-link:hover {
+    color: var(--text);
+    text-decoration: none;
+}
+
+.rail-link .icon,
+.credit-link .icon {
+    font-size: 14px;
+}
+
+/* The same credit inside the phone's "More" sheet, where there is no rail. */
+.more-credit {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    margin-top: var(--sp-3);
+    padding: var(--sp-3) var(--sp-3) 0;
     border-top: 1px solid var(--border);
+    color: var(--text-3);
+    font-size: var(--text-xs);
+}
+
+.more-credit .credit-link {
+    font-size: var(--text-xs);
 }
 
 .rail-label {
@@ -142,7 +209,6 @@
 }
 
 .rail-version {
-    padding: var(--sp-2) var(--sp-3) var(--sp-1);
     font-size: var(--text-2xs);
     color: var(--text-3);
     font-family: var(--font-mono);

@@ -266,3 +266,88 @@ class TestServiceWorker:
         assert '/static/v-${VERSION}/' in source          # versioned files are answered from the cache
         for live in ('/packets', '/stream', '/api/', '/nodes', '/auth/'):
             assert live not in source, f"sw.js mentions the live route {live}"
+
+
+# ── Icons ─────────────────────────────────────────────────────────
+
+def _icon_set():
+    return set(re.findall(r'^ "([a-z0-9-]+)":', _read(os.path.join(STATIC, 'vendor', 'lucide', 'icons.js')), re.M))
+
+
+class TestIcons:
+    """An icon name that is not in the vendored subset silently draws a question mark."""
+
+    def test_the_subset_is_there(self):
+        names = _icon_set()
+        assert len(names) > 60 and {'radio', 'map', 'github'} <= names
+
+    @pytest.mark.parametrize('path', JS_FILES, ids=_rel)
+    def test_named_icons_exist(self, path):
+        source = _strip_js_comments(_read(path))
+        used = set(re.findall(r"""\bicon\(\s*'([a-z0-9-]+)'""", source))
+        used |= set(re.findall(r"""\bicon:\s*'([a-z0-9-]+)'""", source))
+        for a, b in re.findall(r"""\bicon\([^()?]*\?\s*'([a-z0-9-]+)'\s*:\s*'([a-z0-9-]+)'""", source):
+            used |= {a, b}
+        assert used - _icon_set() == set(), f"{_rel(path)} uses icons that are not vendored"
+
+    def test_template_icons_exist(self):
+        used = set(re.findall(r'data-icon="([a-z0-9-]+)"', _read(INDEX)))
+        assert used and used - _icon_set() == set()
+
+
+# ── Brand ─────────────────────────────────────────────────────────
+
+class TestBrand:
+    def test_mark_is_drawn_once_and_reused(self):
+        source = _read(INDEX)
+        assert source.count('<symbol id="brand-mark"') == 1
+        assert source.count('<use href="#brand-mark"/>') == 2          # the rail and the phone's top bar
+        symbol = source[source.index('<symbol id="brand-mark"'):source.index('</symbol>')]
+        assert symbol.count('<circle') == 4                            # four nodes, as in the logo
+        assert 'style=' not in symbol
+
+    def test_credit_names_the_author_and_links_the_source(self, page):
+        source = _read(INDEX)
+        assert '<span class="brand-by">by M9WAV</span>' in source
+        assert 'v{{ version }}' in source
+        links = [(tag, value) for tag, _name, value in page.refs if value.startswith('https://')]
+        assert links == [('a', 'https://github.com/m9wav/MeshConsole')]
+        anchor = re.search(r'<a class="rail-link"[^>]*>', source, re.S).group(0)
+        assert 'target="_blank"' in anchor and 'rel="noopener noreferrer"' in anchor
+
+    def test_script_drawn_credits_use_the_same_names(self):
+        brand = _read(os.path.join(JS, 'lib', 'brand.js'))
+        assert "AUTHOR = 'M9WAV'" in brand and "REPO_URL = 'https://github.com/m9wav/MeshConsole'" in brand
+        for name in ('app.js', os.path.join('views', 'settings.js')):
+            source = _read(os.path.join(JS, name))
+            assert 'REPO_URL' in source and 'github.com' not in source, name
+
+    def test_icon_route_draws_the_same_mark(self):
+        """The app icon is drawn in Python from the numbers in the template's symbol."""
+        symbol = _read(INDEX)
+        symbol = symbol[symbol.index('<symbol id="brand-mark"'):symbol.index('</symbol>')]
+        circles = re.findall(r'<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"', symbol)
+        python = _read(os.path.join(PKG, 'web.py'))
+        nodes = python[python.index('    nodes = ['):python.index('    links = [')]
+        drawn = re.findall(r'\(([\d.]+), ([\d.]+), ([\d.]+)\)', nodes)
+        assert [tuple(map(float, c)) for c in circles] == [tuple(map(float, d)) for d in drawn]
+
+
+# ── Maps ──────────────────────────────────────────────────────────
+
+class TestMaps:
+    def test_a_map_loads_as_soon_as_it_is_shown(self):
+        """Opening a node or a position packet shows its map without a second click."""
+        source = _strip_js_comments(_read(os.path.join(JS, 'components', 'minimap.js')))
+        assert 'auto = true' in source
+        for name in ('node-drawer.js', 'packet-detail.js'):
+            call = re.search(r'mountMiniMap\([^;]*', _read(os.path.join(JS, 'components', name))).group(0)
+            assert 'auto' not in call, f"{name} turns the automatic map off"
+
+    def test_live_can_expand_maps_inline(self):
+        source = _strip_js_comments(_read(os.path.join(JS, 'views', 'live.js')))
+        assert 'lv-f-maps' in source and 'Expand maps' in source
+        assert 'heightOf' in source and 'release: releaseRow' in source   # taller rows, and maps are torn down
+        assert "maps: mapsOn ? '1' : ''" in source                         # the choice lives in the address
+        assert ".lv-map'" in source or '.lv-map' in source
+

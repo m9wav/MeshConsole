@@ -67,7 +67,7 @@ calls `onRoute({ tool: 'traceroute' })`. Use `{ replace: true }` for filter twea
 | `packets.deviceLabel(d)`, `packets.readableDeviceId(id)` | Label for a radio `{device_id, type, name}`: its name, else a readable configured id, else "Meshtastic radio" / "MeshCore radio". Never print `device_id` raw: an unidentified radio's id is a bare number. |
 | `packets.*` | `packetType`, `packetSummary`, `packetSignal`, `packetHops`, `packetKey`, `signalHTML`, `backendBadge`, `nodeRef`, `destRef`, `hasCoords`, `TYPE_FILTERS`. |
 | `RoutePath.html(hops, {max, legend})` | Hop chips with confidence styling and the hop popover (delegated globally). |
-| `VirtualList`, `mountMiniMap(host, {lat, lon, label, auto})`, `sparkCard({label, unit, points})`, `attachNodePicker(input, {onPick})` | Shared components. |
+| `VirtualList` (optional `heightOf` / `release` for rows of different heights), `mountMiniMap(host, {lat, lon, label, auto, keyboard, delay})` (loads at once unless `auto: false`), `sparkCard({label, unit, points})`, `attachNodePicker(input, {onPick})` | Shared components. |
 | `loadLeaflet()`, `loadD3()`, `addBaseLayer(L, map)`, `tokens()` | Vendored libraries (lazy) and resolved theme tokens. |
 | `prefs()`, `setPref(key, value)`, `setBadge(viewId, count)` | Preferences and nav badges. |
 

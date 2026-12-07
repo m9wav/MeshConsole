@@ -7,7 +7,9 @@
 .st-card .card-head .icon { color: var(--text-3); }
 .st-label { font-weight: 500; }
 .st-links { margin-top: var(--sp-4); font-size: var(--text-sm); }
+.st-links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-4); }
 .st-links a { display: inline-flex; align-items: center; gap: 6px; }
+.st-by { color: var(--text-3); }
 .st-keys { grid-template-columns: minmax(150px, max-content) minmax(0, 1fr); align-items: center; }
 .switch:disabled { opacity: 0.45; }
 
