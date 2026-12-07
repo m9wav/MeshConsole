@@ -1,5 +1,5 @@
-/* MeshConsole service worker. Served at /service-worker.js with __VERSION__ replaced
- * by the app version.
+/* MeshConsole service worker. Served at /service-worker.js with the version
+ * placeholder below filled in by the server.
  *
  * Allowlist caching only: the app shell ("/") and files under /static/. Everything
  * else — every API route, JSON feed and the SSE stream — is never intercepted, so
