@@ -1,5 +1,21 @@
 # Changelog
 
+## 4.2.0 (2026-12-08)
+
+### Overheard channels: read the group chat your radios hear
+
+A MeshCore radio overhears group messages on channels it is not a member of. These used to be dropped; MeshConsole now keeps them and, for a public **hashtag channel**, reads them. The channel's public name *is* its key, so recognising a channel is the same thing a radio does when it joins one — no secret is broken.
+
+- **Live** shows overheard group chat with its channel, and the message itself when the channel is recognised. A channel it cannot name is shown as activity ("a channel this station is not on").
+- **Chat** gains an **Overheard nearby** panel: the public channels your radios can hear but are not on, read-only, with their recent messages and a count of other channels active nearby whose names are not known.
+- A curated list of well-known public channels (UK, weighted to the South West) is recognised out of the box. Add your own with `[Channels] recognise = #Devon, #Cornwall, ...`, exactly as written including the `#`.
+- Recognising and reading a channel is **read-only and never transmits**. Channels secured with a private random key (not a public name) are shown only as activity — their messages cannot be read, and MeshConsole does not try. Chat before the upgrade was not stored and cannot be recovered.
+
+### API
+
+- `GET /overheard-channels` lists recognised channels (name, hash, counts, recent decoded messages, whether it is on one of your radios) and anonymous channel activity by hash.
+- MeshCore group packets in `/packets` now carry `channel_name` when recognised and `channel_text` for readable overheard chat.
+
 ## 4.1.1 (2026-12-08)
 
 - **Maps load again.** OpenStreetMap now refuses map tiles to a browser that sends no Referer, and answers each request with a "403 Access blocked" picture. MeshConsole's pages tell browsers to send other sites nothing, so every map (Topology, Cinema, node and packet details, the inline maps in Live) showed that picture in place of the map. Tile requests now carry the dashboard's address (scheme and host only, never the page), as OpenStreetMap's [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) asks. Everything else is unchanged: the pages are still served with `Referrer-Policy: same-origin`.

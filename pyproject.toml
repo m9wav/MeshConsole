@@ -41,8 +41,8 @@ dependencies = [
 
 [project.optional-dependencies]
 meshtastic = ["meshtastic>=2.0.0", "protobuf>=3.20.0"]
-meshcore = ["meshcore>=0.1.0"]
-all = ["meshtastic>=2.0.0", "protobuf>=3.20.0", "meshcore>=0.1.0"]
+meshcore = ["meshcore>=0.1.0", "pycryptodome>=3.0.0"]
+all = ["meshtastic>=2.0.0", "protobuf>=3.20.0", "meshcore>=0.1.0", "pycryptodome>=3.0.0"]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
