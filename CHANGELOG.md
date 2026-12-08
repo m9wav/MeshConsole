@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.6.0 (2026-12-08)
+
+### Channel names are learned from the air
+
+People announce channels in chat — "we're on `#our-net` tonight" — and that is how anyone finds one. MeshConsole now does the same: a channel named in channel chat is recognised from then on, and read when a radio hears it.
+
+- Names are taken from chat on the channels your radios are on, and from the public channels they overhear. Direct messages are never read for names.
+- **Only real traffic is shown.** A name being mentioned lists nothing. A channel appears once a message is actually heard on it, and drops off again after 48 hours of silence like any other.
+- A learned name is checked exactly as a built-in one is: the packet has to confirm it, twice over.
+- Names come from the last 30 days of chat and are worked out afresh after a restart; nothing new is stored. At most 400 are kept, the longest unmentioned making way.
+- `[Channels] exclude` keeps a name out however it was learned, and `[Channels] learn = false` turns learning off.
+
+### The built-in list is plain subjects and places
+
+- The built-in names are now general knowledge only: everyday subjects, and places on the map — the nations, regions and counties, every UK city, the larger towns, the South West in more detail, and the nearest neighbouring countries.
+- The names of particular groups, clubs and nets are no longer built in, and the few that 4.5.0 carried have been removed. Those are exactly the names that get mentioned on air, so they are learned instead.
+
 ## 4.5.0 (2026-12-08)
 
 ### Many more public channels are recognised

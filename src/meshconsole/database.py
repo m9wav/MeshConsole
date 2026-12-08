@@ -2054,6 +2054,24 @@ class DatabaseHandler:
             logger.error(f"Error fetching channel messages: {e}")
             return []
 
+    def fetch_channel_mentions(self, days: int = 30, limit: int = 3000):
+        """Recent channel messages that name a channel ('#something').
+
+        Channel chat only -- never direct messages -- newest first."""
+        try:
+            cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+            with self._reader() as cur:
+                cur.execute('''
+                    SELECT message FROM messages
+                    WHERE to_id LIKE 'channel:%' AND timestamp >= ? AND message LIKE '%#%'
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                ''', (cutoff, clamp_limit(limit, 3000)))
+                return [row[0] for row in cur.fetchall() if row[0]]
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching channel mentions: {e}")
+            return []
+
     # ── Shutdown ──────────────────────────────────────────────────
 
     def _close_read_pool(self):

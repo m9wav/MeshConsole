@@ -8,7 +8,11 @@ it takes to read it.  That is not a bypass: it is exactly how a radio joins such
 a channel, and the name is published openly for anyone to tune in.
 
 This module keeps a list of candidate channel names, matches an overheard packet
-by its channel-hash byte, and decrypts it.  The on-air format, taken from the
+by its channel-hash byte, and decrypts it.  The names come from two places: a
+built-in list of everyday subjects and places (see ``channel_names``), and the
+air itself -- a channel somebody mentions by name in open chat is recognised
+from then on.  A name only makes a channel readable; nothing is listed until its
+traffic is actually heard.  The on-air format, taken from the
 MeshCore library our radios run:
 
     pkt_payload = channel_hash(1) | cipher_mac(2) | ciphertext (AES-128-ECB)
@@ -36,6 +40,7 @@ from __future__ import annotations
 import hmac
 import logging
 import re
+import threading
 import time
 import unicodedata
 from hashlib import sha256
@@ -135,40 +140,104 @@ def case_variants(name: str) -> set[str]:
     return forms
 
 
+# A channel named in passing in open chat: '#' and then a name.  The name has to
+# hold a letter ("#2" is a count, not a channel) and must stand on its own, not
+# inside a longer word or a web address.
+_MENTION = re.compile(r"(?<![\w#&/])#([^\W_][\w-]{1,30})(?![\w-])")
+MAX_LEARNED = 400        # names kept from chat; the oldest make way for new ones
+
+
+def mentioned_channels(text: str) -> list[str]:
+    """The channel names mentioned in a chat message, each with its '#'."""
+    found = []
+    for match in _MENTION.finditer(text or ""):
+        word = match.group(1).rstrip("-_")
+        if len(word) >= 2 and any(c.isalpha() for c in word):
+            found.append("#" + word)
+    return found
+
+
 class ChannelBook:
     """A set of candidate channel names, indexed by their on-air hash byte.
 
     ``extra`` names (from the operator's configuration and the radio's own
     channels) are added to the built-in ones; ``exclude`` names are left out,
-    whatever their capitalisation.  Each name is indexed under
-    every common capitalisation (see :func:`case_variants`) so a channel is
-    recognised whatever case it is actually running.  Lookup is by the one-byte
-    hash, so only the handful of candidates that share a byte are ever tried.
+    whatever their capitalisation.  Names mentioned in open chat are taken in
+    with :meth:`learn`.  Each name is indexed under every common capitalisation
+    (see :func:`case_variants`) so a channel is recognised whatever case it is
+    actually running.  Lookup is by the one-byte hash, so only the handful of
+    candidates that share a byte are ever tried.
 
-    ``names()`` and ``len`` report the canonical names given, not the generated
-    case variants; membership (``in``) and lookup include the variants."""
+    ``names()`` and ``len`` report the canonical names, not the generated case
+    variants; membership (``in``) and lookup include the variants."""
 
     def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES,
                  exclude: Iterable[str] = ()):
-        self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
-        self._names: set[str] = set()          # canonical names, as given
-        self._forms: set[str] = set()          # every indexed capitalisation
+        self._lock = threading.Lock()
         # Excluding a name drops it under every capitalisation.
         self._excluded: set[str] = {e.strip().lower() for e in exclude if (e or "").strip()}
+        self._given: list[str] = []                # built-in and operator names
+        self._learned: dict[str, None] = {}        # names heard in chat, oldest first
+        self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
+        self._names: set[str] = set()              # canonical names
+        self._forms: set[str] = set()              # every indexed capitalisation
         for name in list(curated) + list(extra):
             self.add(name)
 
+    def _index(self, name: str, by_hash: dict, names: set, forms: set) -> bool:
+        if not name or name in names or name.lower() in self._excluded:
+            return False
+        names.add(name)
+        for form in case_variants(name):
+            if form in forms:
+                continue
+            forms.add(form)
+            secret = derive_secret(form)
+            by_hash.setdefault(derive_hash(secret), []).append((form, secret))
+        return True
+
     def add(self, name: str) -> None:
         name = (name or "").strip()
-        if not name or name in self._names or name.lower() in self._excluded:
-            return
-        self._names.add(name)
-        for form in case_variants(name):
-            if form in self._forms:
-                continue
-            self._forms.add(form)
-            secret = derive_secret(form)
-            self._by_hash.setdefault(derive_hash(secret), []).append((form, secret))
+        with self._lock:
+            if self._index(name, self._by_hash, self._names, self._forms):
+                self._given.append(name)
+
+    def learn(self, text: str) -> int:
+        """Take in the channel names mentioned in a message from open chat.
+
+        Returns how many were new.  A learned name is treated like any other:
+        its packets still have to confirm it, and an excluded name stays out.
+        Only :data:`MAX_LEARNED` are kept, the longest unmentioned going first,
+        so chatter can never grow the list without limit."""
+        mentioned = mentioned_channels(text)
+        if not mentioned:
+            return 0
+        new = 0
+        with self._lock:
+            for name in mentioned:
+                if name in self._learned:
+                    self._learned[name] = self._learned.pop(name)     # still being talked about
+                elif name not in self._forms and self._index(
+                        name, self._by_hash, self._names, self._forms):
+                    self._learned[name] = None
+                    new += 1
+            if len(self._learned) > MAX_LEARNED:
+                for old in list(self._learned)[:len(self._learned) - MAX_LEARNED * 3 // 4]:
+                    del self._learned[old]
+                self._rebuild()
+        return new
+
+    def _rebuild(self) -> None:
+        by_hash: dict[str, list[tuple[str, bytes]]] = {}
+        names: set[str] = set()
+        forms: set[str] = set()
+        for name in self._given + list(self._learned):
+            self._index(name, by_hash, names, forms)
+        self._by_hash, self._names, self._forms = by_hash, names, forms
+
+    def learned(self) -> list[str]:
+        """The names picked up from chat, oldest first."""
+        return list(self._learned)
 
     def candidates(self, hash_hex: str) -> list[tuple[str, bytes]]:
         return self._by_hash.get((hash_hex or "").lower(), [])

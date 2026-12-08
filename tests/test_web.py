@@ -1967,6 +1967,53 @@ class TestOverheardChannels:
         assert {c['name'] for c in body['recognised']} == {'#yorkshire', '#weather', '#isleofwight', '#devon-chat'}
         assert body['unknown'] == []
 
+    def test_a_channel_mentioned_in_chat_is_recognised_when_heard(self, tmp_db):
+        # Nobody configured '#our-village'; somebody named it in channel chat.
+        tmp_db.log_message(_ts(30), 'mc:aa11', 'channel:Public', 'TEXT_MESSAGE_APP',
+                           "we've moved to #our-village", backend='meshcore')
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert [(c['name'], c['messages']) for c in body['recognised']] == [('#our-village', 1)]
+        thread = client.get('/channel-messages/%23our-village?backend=meshcore').get_json()
+        assert [m['message'] for m in thread['messages']] == ['M0ABC: evening']
+
+    def test_a_mention_alone_shows_nothing(self, tmp_db):
+        # Only actual traffic is ever listed: a name being talked about is not
+        # a channel being heard.
+        tmp_db.log_message(_ts(30), 'mc:aa11', 'channel:Public', 'TEXT_MESSAGE_APP',
+                           'has anyone tried #our-village?', backend='meshcore')
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert body['recognised'] == [] and body['unknown'] == []
+
+    def test_names_in_direct_messages_are_never_learned(self, tmp_db):
+        tmp_db.log_message(_ts(30), 'mc:aa11', 'mc:bb22', 'TEXT_MESSAGE_APP',
+                           'between us: #our-village', backend='meshcore')
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert body['recognised'] == []
+        assert [c['packets'] for c in body['unknown']] == [1]          # heard, but not named
+
+    def test_a_name_read_on_one_overheard_channel_opens_another(self, tmp_db):
+        # '#devon' is built in; a message on it names '#our-village', and the
+        # packets already heard on that are read in the same pass.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=5))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#devon', 'G4XYZ: net is on #our-village'), minutes_ago=3))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert {c['name'] for c in body['recognised']} == {'#devon', '#our-village'}
+        assert body['unknown'] == []
+
+    def test_learning_from_chat_can_be_turned_off(self, tmp_db):
+        tmp_db.log_message(_ts(30), 'mc:aa11', 'channel:Public', 'TEXT_MESSAGE_APP',
+                           "we've moved to #our-village", backend='meshcore')
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=2))
+        _, _, client = make(tmp_db, channels={'learn': 'false'})
+        body = client.get('/overheard-channels').get_json()
+        assert body['recognised'] == []
+
     def test_only_recently_active_channels_are_listed(self, tmp_db):
         # Named or not, a channel silent longer than the 48 h window drops off;
         # a recent one stays.

@@ -78,6 +78,8 @@ MAX_ID_LENGTH = 96
 # active: a channel silent longer than this drops off, matching the 48 h window
 # the rest of the app uses for channel activity.
 OVERHEARD_WINDOW_HOURS = 48
+LEARN_FROM_DAYS = 30            # how far back channel chat is read for channel names
+LEARN_EVERY_SECONDS = 60        # ...and how often it is read again
 _VALID_BACKENDS = ('meshtastic', 'meshcore')
 _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 
@@ -691,6 +693,28 @@ def create_app(orchestrator):
         return ChannelBook(extra=extra, exclude=exclude)
 
     channel_book = _channel_book()
+    learn_names = cfg_bool('Channels', 'learn', True)
+    learn_state = {'at': None}
+
+    def learn_channel_names():
+        """Pick up the channel names people mention in channel chat.
+
+        Somebody saying "we're on #our-net" in open chat is how anyone finds a
+        channel, so those names are tried against what the radios overhear.
+        Only channel chat is read -- never direct messages.  A name on its own
+        shows nothing: a channel is listed once its traffic is actually heard.
+        Read from stored messages, so every worker arrives at the same names."""
+        if not learn_names:
+            return
+        now = time.monotonic()
+        if learn_state['at'] is not None and now - learn_state['at'] < LEARN_EVERY_SECONDS:
+            return
+        learn_state['at'] = now
+        try:
+            for text in db.fetch_channel_mentions(days=LEARN_FROM_DAYS):
+                channel_book.learn(text)
+        except Exception as e:
+            logger.debug(f"Could not read channel names from chat: {e}")
 
     app.config.update(
         SESSION_COOKIE_NAME='meshconsole_session',
@@ -1538,6 +1562,7 @@ def create_app(orchestrator):
             packet['channel_hash'] = parties['channel_hash']
             # Name the channel and, for overheard chat, read it — when its name
             # is one we know.  Unknown channels keep just their hash (activity).
+            learn_channel_names()
             is_chat = raw.get('payload_typename') == 'GRP_TXT'
             decoded = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
             if decoded:
@@ -2254,8 +2279,9 @@ def create_app(orchestrator):
     def overheard_channels():
         """Group channels this radio has overheard but is not a member of.
 
-        Recognised channels (name known, and a message read on it within the
-        window) come with their recent decoded messages; the rest are listed as
+        Recognised channels (name known -- built in, configured, or mentioned in
+        channel chat -- and a message read on it within the window) come with
+        their recent decoded messages; the rest are listed as
         anonymous activity by channel hash.  Only channels active within the
         window are listed, so a channel that has fallen silent drops off.
         Decryption is read-only and uses name-derived keys only.
@@ -2275,37 +2301,45 @@ def create_app(orchestrator):
             cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
             packets = db.fetch_packets_filtered(
                 port_filter='GRP_TXT,GRP_DATA', backend='meshcore', limit=limit)
-            recognised, unknown = {}, {}
-            for pk in packets:
-                if (pk.get('timestamp') or '') < cutoff:
-                    continue
-                raw = pk.get('raw_packet')
-                if not isinstance(raw, dict):
-                    continue
-                hx = group_channel_hash(raw.get('pkt_payload'))
-                if not hx:
-                    continue
-                ts = pk.get('timestamp') or ''
-                is_chat = pk.get('port_name') == 'GRP_TXT'
-                dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
-                if dec:
-                    name = dec['channel_name']
-                    agg = recognised.setdefault(name, {
-                        'name': name, 'hash': dec['channel_hash'],
-                        'messages': 0, 'data': 0, 'last': '', 'recent': []})
-                    if is_chat and dec['text']:
-                        agg['messages'] += 1
-                        if len(agg['recent']) < 20:
-                            agg['recent'].append({'time': ts, 'text': dec['text']})
+            learn_channel_names()
+            # A message read on one channel may name another, which the same
+            # packets can then be read against: go round again when it does.
+            for _ in range(3):
+                recognised, unknown, learnt = {}, {}, 0
+                for pk in packets:
+                    if (pk.get('timestamp') or '') < cutoff:
+                        continue
+                    raw = pk.get('raw_packet')
+                    if not isinstance(raw, dict):
+                        continue
+                    hx = group_channel_hash(raw.get('pkt_payload'))
+                    if not hx:
+                        continue
+                    ts = pk.get('timestamp') or ''
+                    is_chat = pk.get('port_name') == 'GRP_TXT'
+                    dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
+                    if dec:
+                        name = dec['channel_name']
+                        agg = recognised.setdefault(name, {
+                            'name': name, 'hash': dec['channel_hash'],
+                            'messages': 0, 'data': 0, 'last': '', 'recent': []})
+                        if is_chat and dec['text']:
+                            agg['messages'] += 1
+                            if learn_names:
+                                learnt += channel_book.learn(dec['text'])
+                            if len(agg['recent']) < 20:
+                                agg['recent'].append({'time': ts, 'text': dec['text']})
+                        else:
+                            agg['data'] += 1
+                        if ts > agg['last']:
+                            agg['last'] = ts
                     else:
-                        agg['data'] += 1
-                    if ts > agg['last']:
-                        agg['last'] = ts
-                else:
-                    agg = unknown.setdefault(hx, {'hash': hx, 'packets': 0, 'last': ''})
-                    agg['packets'] += 1
-                    if ts > agg['last']:
-                        agg['last'] = ts
+                        agg = unknown.setdefault(hx, {'hash': hx, 'packets': 0, 'last': ''})
+                        agg['packets'] += 1
+                        if ts > agg['last']:
+                            agg['last'] = ts
+                if not learnt:
+                    break
             # A channel is listed by name once a message has been read on it.
             # Data packets alone are too thin to name a channel on, so those
             # stay as activity under the channel's hash.
@@ -2332,6 +2366,7 @@ def create_app(orchestrator):
         messages; it lives as raw group packets and is decoded here on demand,
         read-only, with the name-derived key.  Returns oldest-first, or empty
         when the name is not one we recognise."""
+        learn_channel_names()
         if channel_name not in channel_book:
             return []
         target = channel_hash_for(channel_name)

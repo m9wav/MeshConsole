@@ -236,10 +236,17 @@ class TestBuiltinNames:
                      "#Westcountry", "#devon-chat", "#walesandwest-chat", "#essexmesh",
                      "#yorkshire", "#scotland", "#london", "#northwest", "#greatermanchester",
                      "#weather", "#news", "#ping", "#bot", "#wardriving", "#hamradio",
-                     "#MeshCore", "#meshcore", "#MeshCQ", "#meshcq", "#mc-radar", "#uk", "#UK",
+                     "#MeshCore", "#meshcore", "#pmr446", "#echo", "#uk", "#UK",
                      "#public", "#Public", "#test", "#testing", "#chat", "#general"):
             assert name in book, name
             assert mc.decode_group(craft(name, "M0ABC: hello"), book, text_only=True)["channel_name"] == name
+
+    def test_built_in_names_are_subjects_and_places_only(self):
+        # Plain words and places on the map: no group's own channel is built
+        # in.  Those are learned from the air instead.
+        book = mc.ChannelBook()
+        for name in ("#our-club-net", "#g4abc", "#smithfamily"):
+            assert name not in book
 
     def test_the_list_stays_a_list_of_public_names(self):
         # Subjects and places only: a few thousand spellings at most, so only a
@@ -258,3 +265,56 @@ class TestActivityHash:
         assert mc.group_channel_hash(b"") is None
         assert mc.group_channel_hash("zz") is None
         assert mc.group_channel_hash(None) is None
+
+
+class TestLearningFromChat:
+    """Channel names people mention in open chat are recognised from then on."""
+
+    def test_names_are_picked_out_of_a_message(self):
+        said = "Evening all, we're on #Our-Village now (also #net2 and #sw_hams)."
+        assert mc.mentioned_channels(said) == ["#Our-Village", "#net2", "#sw_hams"]
+
+    def test_what_is_not_a_channel_is_left_alone(self):
+        for said in ("I came #1 in the contest", "hop #23 was the weak one", "C#minor",
+                     "see https://example.org/page#section", "https://example.org/#chat",
+                     "it&#39;s fine", "##notes", "# heading", "#a", None, ""):
+            assert mc.mentioned_channels(said) == [], said
+
+    def test_a_mentioned_channel_is_read_once_heard(self):
+        book = mc.ChannelBook()
+        pkt = craft("#our-village", "M0ABC: anyone about?")
+        assert mc.decode_group(pkt, book, text_only=True) is None
+        assert book.learn("try #our-village this evening") == 1
+        assert book.learned() == ["#our-village"]
+        assert mc.decode_group(pkt, book, text_only=True)["channel_name"] == "#our-village"
+        # ...in whatever capitalisation it is really running
+        assert mc.decode_group(craft("#Our-Village", "hi"), book)["channel_name"] == "#Our-Village"
+
+    def test_learning_the_same_or_a_known_name_adds_nothing(self):
+        book = mc.ChannelBook()
+        assert book.learn("join #our-village") == 1
+        assert book.learn("is #our-village busy?") == 0
+        assert book.learn("try #devon or #Devon") == 0          # already built in
+        assert book.learned() == ["#our-village"]
+
+    def test_an_excluded_name_is_never_learned(self):
+        book = mc.ChannelBook(exclude=["#our-village"])
+        assert book.learn("we are on #Our-Village") == 0
+        assert "#Our-Village" not in book
+        assert mc.decode_group(craft("#Our-Village", "x"), book) is None
+
+    def test_only_so_many_names_are_kept(self, monkeypatch):
+        # Chatter cannot grow the list without limit: the names longest
+        # unmentioned make way, and everything else stays readable.
+        monkeypatch.setattr(mc, "MAX_LEARNED", 8)
+        book = mc.ChannelBook(curated=["#devon"])
+        for i in range(8):
+            book.learn(f"#village{i}")
+        book.learn("#village0 again")                      # still being talked about
+        book.learn("#newcomer")
+        kept = book.learned()
+        assert len(kept) <= 8 and "#newcomer" in kept and "#village0" in kept
+        assert "#village1" not in book                     # the oldest went
+        assert "#devon" in book and "#newcomer" in book
+        assert mc.decode_group(craft("#newcomer", "hi"), book)["text"] == "hi"
+        assert mc.decode_group(craft("#village1", "hi"), book) is None
