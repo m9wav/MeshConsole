@@ -27,6 +27,8 @@ let convs = [];
 let convsState = 'idle';                  // idle | loading | ok | locked | error
 let listQuery = '';
 let showUnconfigured = false;
+let overheard = { recognised: [], unknown: [], state: 'idle' };   // channels we are not on
+let overheardOpen = new Set();                                    // expanded overheard channels
 
 let active = null;                        // { kind:'channel', name, backend } | { kind:'dm', id } | { kind:'new' }
 let activeKey = '';
@@ -261,6 +263,40 @@ function listSkeleton(n) {
             <span class="skeleton" style="width:55%"></span><span class="skeleton" style="width:85%"></span></span></div>`)}</div>`;
 }
 
+function overheardSection() {
+    const { html } = ctx;
+    const q = listQuery.trim().toLowerCase();
+    const rec = (overheard.recognised || []).filter((c) => !q || c.name.toLowerCase().includes(q));
+    const unk = overheard.unknown || [];
+    if (!rec.length && !unk.length) return '';
+    const unkPackets = unk.reduce((n, c) => n + (c.packets || 0), 0);
+    const rows = rec.map((c) => {
+        const open = overheardOpen.has(c.name);
+        const last = (c.recent || [])[0];
+        return html`<div class="cm-ov-item${open ? ' is-open' : ''}">
+            <button type="button" class="cm-item cm-ov-head" data-overheard-toggle="${c.name}" aria-expanded="${open ? 'true' : 'false'}">
+                <span class="cm-avatar cm-avatar-mc" aria-hidden="true">${ctx.icon('hash')}</span>
+                <span class="cm-item-main">
+                    <span class="cm-item-top"><span class="cm-item-name truncate">${c.name.replace(/^#/, '')}</span>
+                        <span class="cm-ov-badge" data-tip="A public channel this station is not a member of. Shown read-only, decoded from its public name.">overheard</span>
+                        <span class="cm-item-time num">${listTime(c.last)}</span></span>
+                    <span class="cm-item-bottom"><span class="cm-item-preview truncate">${last ? last.text
+                        : html`<i>${c.messages} message${c.messages === 1 ? '' : 's'}, ${c.data} data</i>`}</span></span>
+                </span>
+            </button>
+            ${open ? html`<div class="cm-ov-msgs">
+                ${(c.recent || []).slice().reverse().map((m) => html`<div class="cm-ov-msg">
+                    <span class="cm-ov-time num">${listTime(m.time)}</span><span class="cm-ov-text">${m.text}</span></div>`)}
+                ${(c.recent || []).length ? '' : html`<p class="cm-ov-hint">Only data packets so far; no readable messages yet.</p>`}
+                ${c.on_radio ? '' : html`<p class="cm-ov-hint">${ctx.icon('info')} Add <b>${c.name}</b> to a radio to join in and send.</p>`}</div>` : ''}
+        </div>`;
+    });
+    return html`<div class="cm-section" role="list" aria-label="Overheard channels">
+        <h3 class="cm-section-title">Overheard nearby</h3>
+        ${rows.length ? rows : html`<p class="cm-list-empty">No recognised channels match that filter.</p>`}
+        ${unk.length ? html`<p class="cm-ov-unknown" data-tip="Group traffic on channels whose names are not known here, so the text cannot be read.">${ctx.icon('radio')} ${unk.length} other channel${unk.length === 1 ? '' : 's'} active nearby (${unkPackets} packet${unkPackets === 1 ? '' : 's'})</p>` : ''}</div>`;
+}
+
 function renderList() {
     if (!els.list) return;
     const q = listQuery.trim().toLowerCase();
@@ -306,6 +342,7 @@ function renderList() {
     ctx.setHTML(els.list, html`
         <div class="cm-section" role="list" aria-label="Channels">
             <h3 class="cm-section-title">Channels</h3>${chHtml}</div>
+        ${overheardSection()}
         <div class="cm-section" role="list" aria-label="Direct messages">
             <h3 class="cm-section-title">Direct messages</h3>${dmHtml}</div>`);
     updateBadges();
@@ -326,6 +363,9 @@ async function loadList({ quiet = false } = {}) {
             channelsState = 'error';
             channelsError = e.message;
         }),
+        ctx.api.get('/overheard-channels', { stream: 'chat-overheard' }).then((d) => {
+            overheard = { recognised: (d && d.recognised) || [], unknown: (d && d.unknown) || [], state: 'ok' };
+        }).catch((e) => { if (!ctx.api.isAbort(e)) overheard.state = 'error'; }),
     ];
     if (authed) {
         jobs.push(ctx.api.get('/conversations', { stream: 'chat-convs' }).then((d) => {
@@ -1063,6 +1103,11 @@ export default {
             ctx.on(el, 'click', '[data-retry-list]', () => loadList()),
             ctx.on(el, 'click', '[data-retry]', () => loadThread({ fresh: true })),
             ctx.on(el, 'click', '[data-toggle-spare]', () => { showUnconfigured = !showUnconfigured; renderList(); }),
+            ctx.on(el, 'click', '[data-overheard-toggle]', (e, b) => {
+                const name = b.dataset.overheardToggle;
+                if (overheardOpen.has(name)) overheardOpen.delete(name); else overheardOpen.add(name);
+                renderList();
+            }),
             ctx.on(el, 'click', '[data-pill]', () => { scrollToBottom(); markRead(); }),
             ctx.on(el, 'click', '[data-channel-info]', openChannelInfo),
             ctx.on(el, 'click', '[data-search-toggle]', () => {

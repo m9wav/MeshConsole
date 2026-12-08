@@ -50,6 +50,7 @@ from meshconsole.database import (
 )
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
+from meshconsole.meshcore_channels import ChannelBook, decode_group, group_channel_hash, channel_hash_for
 from meshconsole.models import BackendType
 
 logger = logging.getLogger(__name__)
@@ -675,6 +676,15 @@ def create_app(orchestrator):
     auth_timeout = max(1, cfg_int('Security', 'auth_timeout', 60))
     app.secret_key = _load_secret_key(config, orchestrator)
     app.session_interface = _SessionInterface()
+    def _channel_book():
+        """Names we try to recognise in overheard group traffic: the curated
+        public list plus any the operator lists in ``[Channels] recognise``."""
+        raw_names = cfg('Channels', 'recognise', '').replace('\n', ',')
+        extra = [n.strip() for n in raw_names.split(',') if n.strip()]
+        return ChannelBook(extra=extra)
+
+    channel_book = _channel_book()
+
     app.config.update(
         SESSION_COOKIE_NAME='meshconsole_session',
         SESSION_COOKIE_HTTPONLY=True,
@@ -1519,6 +1529,13 @@ def create_app(orchestrator):
 
         if parties.get('channel_hash'):
             packet['channel_hash'] = parties['channel_hash']
+            # Name the channel and, for overheard chat, read it — when its name
+            # is one we know.  Unknown channels keep just their hash (activity).
+            decoded = decode_group(raw.get('pkt_payload'), channel_book)
+            if decoded:
+                packet['channel_name'] = decoded['channel_name']
+                if raw.get('payload_typename') == 'GRP_TXT' and decoded['is_text'] and decoded['text']:
+                    packet['channel_text'] = decoded['text']
             return
 
         target = _hash_party(parties['dest_hash'], nearby)
@@ -2224,6 +2241,70 @@ def create_app(orchestrator):
             return json_response(body)
         except Exception as e:
             return server_error('Reading channels', e, channels=[])
+
+    @app.route('/overheard-channels')
+    def overheard_channels():
+        """Group channels this radio has overheard but is not a member of.
+
+        Recognised channels (name known, confirmed by MAC) come with their
+        recent decoded messages; the rest are listed as anonymous activity by
+        channel hash.  Decryption is read-only and uses name-derived keys only.
+        """
+        hours = int_arg('hours', 72, 1, 720)
+        limit = int_arg('limit', 5000, 100, 5000)
+        key = f'overheard-ch:{messages_generation()}:{hours}:{limit}'
+        cached = cache.get(key, ttl=20)
+        if cached:
+            return json_response(cached)
+        try:
+            own = set()
+            try:
+                own = {channel_hash_for(c.get('name', '')) for c in orchestrator.get_channels() if c.get('name')}
+            except Exception:
+                pass
+            cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+            packets = db.fetch_packets_filtered(
+                port_filter='GRP_TXT,GRP_DATA', backend='meshcore', limit=limit)
+            recognised, unknown = {}, {}
+            for pk in packets:
+                if (pk.get('timestamp') or '') < cutoff:
+                    continue
+                raw = pk.get('raw_packet')
+                if not isinstance(raw, dict):
+                    continue
+                hx = group_channel_hash(raw.get('pkt_payload'))
+                if not hx:
+                    continue
+                ts = pk.get('timestamp') or ''
+                dec = decode_group(raw.get('pkt_payload'), channel_book)
+                if dec:
+                    name = dec['channel_name']
+                    agg = recognised.setdefault(name, {
+                        'name': name, 'hash': dec['channel_hash'],
+                        'messages': 0, 'data': 0, 'last': '', 'recent': []})
+                    if pk.get('port_name') == 'GRP_TXT' and dec['is_text'] and dec['text']:
+                        agg['messages'] += 1
+                        if len(agg['recent']) < 20:
+                            agg['recent'].append({'time': ts, 'text': dec['text']})
+                    else:
+                        agg['data'] += 1
+                    if ts > agg['last']:
+                        agg['last'] = ts
+                else:
+                    agg = unknown.setdefault(hx, {'hash': hx, 'packets': 0, 'last': ''})
+                    agg['packets'] += 1
+                    if ts > agg['last']:
+                        agg['last'] = ts
+            rec_list = sorted(recognised.values(),
+                              key=lambda c: (c['messages'], c['last']), reverse=True)
+            for c in rec_list:
+                c['on_radio'] = c['hash'] in own
+            unk_list = sorted(unknown.values(), key=lambda c: c['packets'], reverse=True)
+            body = dumps({'recognised': rec_list, 'unknown': unk_list, 'hours': hours})
+            cache.set(key, body)
+            return json_response(body)
+        except Exception as e:
+            return server_error('Reading overheard channels', e, recognised=[], unknown=[])
 
     @app.route('/channel-messages/<path:channel_name>')
     def get_channel_messages(channel_name):

@@ -74,10 +74,11 @@ class _FakeBackend:
 class FakeOrchestrator:
     """The orchestrator surface web.py relies on."""
 
-    def __init__(self, db, security=None, web_cfg=None, feed=()):
+    def __init__(self, db, security=None, web_cfg=None, feed=(), channels=None):
         self.config = configparser.ConfigParser(interpolation=None)
         self.config['Security'] = dict(security or {})
         self.config['Web'] = dict(web_cfg or {})
+        self.config['Channels'] = dict(channels or {})
         self.db_handler = db
         self.backends = [
             _FakeBackend('mt-1', BackendType.MESHTASTIC, '!0000aaaa'),
@@ -116,6 +117,14 @@ class FakeOrchestrator:
     # names
     def get_local_node_ids(self):
         return [b.local_node_id for b in self.backends]
+
+    def get_channels(self, device_id=None):
+        out = []
+        for b in self.backends:
+            if b.backend_type == BackendType.MESHCORE:
+                for ch in b.get_channels():
+                    out.append({'index': ch['index'], 'name': ch['name'], 'device_id': b.device_id})
+        return out
 
     def resolve_node_names_bulk(self, node_ids, db_fallback=True):
         return {n: n for n in node_ids}
@@ -241,11 +250,11 @@ def seeded(tmp_db):
     return tmp_db, rows
 
 
-def make(db, feed=(), security=None, web_cfg=None):
+def make(db, feed=(), security=None, web_cfg=None, channels=None):
     sec = {'auth_password': PASSWORD}
     if security is not None:
         sec = security
-    orch = FakeOrchestrator(db, security=sec, web_cfg=web_cfg, feed=feed)
+    orch = FakeOrchestrator(db, security=sec, web_cfg=web_cfg, feed=feed, channels=channels)
     app = create_app(orch)
     return orch, app, app.test_client()
 
@@ -1878,3 +1887,66 @@ class TestUnknownRecipient:
         assert not [r for r in caplog.records if r.levelname in ('ERROR', 'CRITICAL') or r.exc_info]
         assert client.get('/conversations/mc:565a38574447').get_json()['messages'] == []
 
+
+
+def _craft_group(name, text, timestamp=1796750000, flags=0):
+    """An overheard group packet's clear payload, built like the firmware does
+    for a hashtag channel: channel_hash | HMAC[:2] | AES-128-ECB(text)."""
+    from hashlib import sha256
+    from Crypto.Cipher import AES
+    from Crypto.Hash import HMAC, SHA256
+    secret = sha256(name.encode()).digest()[:16]
+    plain = timestamp.to_bytes(4, 'little') + bytes([flags]) + text.encode('utf-8')
+    plain += b'\0' * ((-len(plain)) % 16)
+    cipher = AES.new(secret, AES.MODE_ECB).encrypt(plain)
+    h = HMAC.new(secret, digestmod=SHA256); h.update(cipher)
+    return (bytes.fromhex(sha256(secret).hexdigest()[:2]) + h.digest()[:2] + cipher).hex()
+
+
+class TestOverheardChannels:
+    """Overheard group chat is named and read when the channel name is known,
+    and shown as anonymous activity when it is not."""
+
+    @pytest.fixture(autouse=True)
+    def _need_crypto(self):
+        pytest.importorskip('Crypto')
+
+    def test_recognised_channel_chat_is_decoded_on_packets(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'net at 8 on the hill')))
+        _, _, client = make(tmp_db)
+        (p,) = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert p['channel_name'] == '#Devon'
+        assert p['channel_text'] == 'net at 8 on the hill'
+
+    def test_unknown_channel_shows_a_hash_but_no_text(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'hush')))
+        _, _, client = make(tmp_db)
+        (p,) = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert p.get('channel_hash')
+        assert 'channel_name' not in p and 'channel_text' not in p
+
+    def test_operator_configured_name_is_recognised(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#MyVillageNet', 'evening all')))
+        _, _, client = make(tmp_db, channels={'recognise': '#MyVillageNet, #Spare'})
+        (p,) = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert p['channel_name'] == '#MyVillageNet' and p['channel_text'] == 'evening all'
+
+    def test_overheard_channels_endpoint_groups_recognised_and_unknown(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'first'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'second'), minutes_ago=2))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'x'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        devon = [c for c in body['recognised'] if c['name'] == '#Devon']
+        assert devon and devon[0]['messages'] == 2
+        assert {m['text'] for m in devon[0]['recent']} == {'first', 'second'}
+        assert devon[0]['on_radio'] is False
+        assert body['unknown'] and body['unknown'][0]['packets'] >= 1
+
+    def test_messages_on_a_channel_we_are_on_are_not_relisted_as_unknown(self, tmp_db):
+        # 'Public' is on the radio (FakeBackend) — its overheard DATA should not
+        # clutter the unknown list under a bare hash once it is recognised there.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'hi')))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert all(c['hash'] for c in body['unknown'])        # unknown entries always carry a hash

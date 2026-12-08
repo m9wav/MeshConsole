@@ -179,7 +179,7 @@ function party(info) {
 export function packetParties(p) {
     if (!p || p.backend !== 'meshcore') return null;
     const nobody = () => ({ kind: 'unknown', hash: '', count: 0, names: [] });
-    if (p.channel_hash) return { from: nobody(), to: { kind: 'channel', hash: String(p.channel_hash) } };
+    if (p.channel_hash) return { from: nobody(), to: { kind: 'channel', hash: String(p.channel_hash), name: p.channel_name || '' } };
     const from = party(p.sender);
     const to = party(p.target_node);
     // `overheard` covers packets that name neither end, whatever sender they were stored
@@ -216,7 +216,10 @@ export function partyRef(x, { cls = '' } = {}) {
             ? html`<button type="button" class="node-ref node-guess ${cls}" data-node-id="${x.id}" data-node-name="${x.name}" data-tip="${guessTip(x)}">${x.name}${mark}</button>`
             : html`<span class="node-guess ${cls}" data-tip="${guessTip(x)}">${x.name}${mark}</span>`;
     }
-    if (x.kind === 'channel') return html`<span class="lv-chan faint" data-tip="A channel this station is not on (channel ID ${x.hash}).">${icon('hash')}${x.hash}</span>`;
+    if (x.kind === 'channel') {
+        if (x.name) return html`<span class="lv-chan" data-tip="Channel ${x.name} (ID ${x.hash}) — overheard; this station is not a member.">${icon('hash')}${x.name.replace(/^#/, '')}</span>`;
+        return html`<span class="lv-chan faint" data-tip="A channel this station is not on (channel ID ${x.hash}).">${icon('hash')}${x.hash}</span>`;
+    }
     return html`<span class="node-unknown faint" data-tip="${unknownTip(x)}">${x.hash ? html`<span class="mono">${x.hash}</span> ` : ''}unknown</span>`;
 }
 
@@ -225,6 +228,7 @@ export function partyText(x) {
     if (!x) return '';
     if (x.kind === 'node' || x.kind === 'guess') return x.name;
     if (x.kind === 'key') return `${x.key.slice(0, 8)}…`;
+    if (x.kind === 'channel') return x.name || (x.hash ? `#${x.hash}` : '');
     return '';
 }
 
@@ -246,7 +250,15 @@ function heardNear(p) {
 export function packetSummary(p, { names = false } = {}) {
     const r = rawOf(p);
     const kind = packetType(p.port_name).kind;
-    if (kind === 'text') return p.message || r.text || '(no text)';
+    if (kind === 'text') {
+        if (p.backend === 'meshcore' && p.channel_hash) {
+            if (p.channel_text) return p.channel_text;
+            return p.channel_name
+                ? `Message on ${p.channel_name}, overheard — could not read`
+                : `Chat on a channel this station is not on, overheard${heardNear(p)}`;
+        }
+        return p.message || r.text || '(no text)';
+    }
     if (kind === 'position') {
         if (!hasCoords(p)) return 'Position (no fix)';
         const alt = num(p.altitude);
@@ -306,7 +318,9 @@ export function packetSummary(p, { names = false } = {}) {
         return typeof p.payload === 'string' && p.payload ? p.payload : 'Routing';
     }
     if (p.backend === 'meshcore' && p.channel_hash && p.port_name === 'GRP_DATA') {
-        return `Data for a channel this station is not on, overheard${heardNear(p)}`;
+        return p.channel_name
+            ? `Data on ${p.channel_name}, overheard${heardNear(p)}`
+            : `Data for a channel this station is not on, overheard${heardNear(p)}`;
     }
     const pl = typeof p.payload === 'string' ? p.payload : '';
     return pl && pl.length <= 80 && pl !== p.port_name ? pl : packetType(p.port_name).label;

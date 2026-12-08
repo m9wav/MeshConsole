@@ -150,3 +150,31 @@ class TestOverheardPacketsAreNotOurs:
         assert pkt.port_name == 'NODEINFO'
         assert pkt.from_id == f'mc:{KEY[:12]}'
         assert pkt.from_name == 'Ridge Repeater'
+
+
+class TestOverheardChannelChatIsCaptured:
+    """Group text on a channel we are NOT on used to be dropped; now it is kept
+    (still encrypted) so the web layer can read it when the name is known."""
+
+    def test_chat_on_an_unknown_channel_is_stored(self, backend):
+        backend._channels = [{'channel_hash': 'f0', 'channel_name': 'test'}]
+        (pkt,) = overheard(backend, raw('GRP_TXT', 'aa' + MAC_AND_CIPHER))
+        assert pkt.port_name == 'GRP_TXT'
+        assert pkt.from_id == f'mc:{UNKNOWN_SENDER}'       # group packets name no sender in the clear
+        assert pkt.to_id == 'broadcast'
+        assert pkt.raw_packet.get('pkt_payload') == 'aa' + MAC_AND_CIPHER
+
+    def test_chat_on_our_own_channel_is_left_to_the_firmware(self, backend):
+        # We are on channel f0; its messages arrive decrypted via CHANNEL_MSG_RECV,
+        # so RX_LOG_DATA must not store a second, encrypted copy.
+        backend._channels = [{'channel_hash': 'f0', 'channel_name': 'test'}]
+        assert overheard(backend, raw('GRP_TXT', 'f0' + MAC_AND_CIPHER)) == []
+
+    def test_chat_is_captured_when_we_hold_no_channels(self, backend):
+        backend._channels = []
+        assert len(overheard(backend, raw('GRP_TXT', 'aa' + MAC_AND_CIPHER))) == 1
+
+    def test_bytes_payload_is_matched_against_our_channels(self, backend):
+        backend._channels = [{'channel_hash': 'f0', 'channel_name': 'test'}]
+        assert overheard(backend, raw('GRP_TXT', bytes.fromhex('f0' + MAC_AND_CIPHER))) == []
+        assert len(overheard(backend, raw('GRP_TXT', bytes.fromhex('aa' + MAC_AND_CIPHER)))) == 1

@@ -72,12 +72,18 @@ assert.equal(m.packetTypeOf(null).label, m.packetType(undefined).label);
 }
 {
     const ends = m.packetParties(mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' }));
-    assert.equal(ends.from.kind, 'unknown'); assert.deepEqual(ends.to, { kind: 'channel', hash: 'f0' });
+    assert.equal(ends.from.kind, 'unknown'); assert.deepEqual(ends.to, { kind: 'channel', hash: 'f0', name: '' });
+    // A recognised channel carries its name, and partyText/summary use it.
+    const named2 = m.packetParties(mc('GRP_TXT', 'GRP_TXT', { channel_hash: '6c', channel_name: '#Devon', channel_text: 'net at 8' }));
+    assert.deepEqual(named2.to, { kind: 'channel', hash: '6c', name: '#Devon' });
+    assert.equal(m.partyText(named2.to), '#Devon');
+    assert.equal(m.packetSummary(mc('GRP_TXT', 'GRP_TXT', { channel_hash: '6c', channel_name: '#Devon', channel_text: 'net at 8' })), 'net at 8');
+    assert.match(m.packetSummary(mc('GRP_TXT', 'GRP_TXT', { channel_hash: 'f0' })), /Chat on a channel this station is not on/);
 }
 // Rows stored before 4.1 sit under the listening station's own ID.
 {
     const group = m.packetParties(mc('GRP_DATA', 'GRP_DATA', { channel_hash: 'f0', overheard: true }));
-    assert.equal(group.from.kind, 'unknown'); assert.deepEqual(group.to, { kind: 'channel', hash: 'f0' });
+    assert.equal(group.from.kind, 'unknown'); assert.deepEqual(group.to, { kind: 'channel', hash: 'f0', name: '' });
     const control = m.packetParties(mc('CONTROL', 'CONTROL', { overheard: true }));
     assert.equal(control.from.kind, 'unknown'); assert.equal(control.to.kind, 'unknown');
 }

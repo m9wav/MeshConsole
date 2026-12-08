@@ -24,6 +24,7 @@ from meshconsole.models import BackendType, ConnectionType, UnifiedPacket, Unifi
 from meshconsole.backend.base import MeshBackend
 from meshconsole.errors import RecipientUnknownError
 from meshconsole.meshcore_rx import UNKNOWN_SENDER, sender_prefix
+from meshconsole.meshcore_channels import group_channel_hash
 
 # How long RX_LOG_DATA signal/path data stays attributable to the event that
 # follows it.  The companion radio emits RX_LOG_DATA immediately before the
@@ -1039,6 +1040,15 @@ class MeshCoreBackend(MeshBackend):
         )
         self._emit_packet(packet)
 
+    def _own_channel_hashes(self) -> set:
+        """One-byte channel hashes (as hex) of the channels this radio holds."""
+        return {c.get("channel_hash") for c in self._channels if c.get("channel_hash")}
+
+    def _is_own_channel(self, payload) -> bool:
+        """True when an overheard group packet is on one of our own channels."""
+        h = group_channel_hash(payload.get("pkt_payload"))
+        return h is not None and h in self._own_channel_hashes()
+
     async def _on_rx_log_data(self, event):
         """Handle raw RX packet log data from MeshCore.
 
@@ -1089,13 +1099,21 @@ class MeshCoreBackend(MeshBackend):
                 update["adv_lon"] = adv_lon
             self._store_contact(prefix, update)
 
-        # Skip types that have dedicated event handlers to avoid duplicates.
-        # CONTACT_MSG_RECV handles TXT_MSG, CHANNEL_MSG_RECV handles GRP_TXT,
-        # Dedicated handlers: CONTACT_MSG_RECV for TXT_MSG, CHANNEL_MSG_RECV
-        # for GRP_TXT, _on_ack for ACK. ADVERT is NOT skipped here — the
-        # _on_advertisement handler may not fire for all nodes.
-        handled_types = {"TXT_MSG", "TEXT_MSG", "GRP_TXT", "ACK"}
+        # Skip types that have dedicated event handlers to avoid duplicates:
+        # CONTACT_MSG_RECV for TXT_MSG, _on_ack for ACK. ADVERT is NOT skipped
+        # here — the _on_advertisement handler may not fire for all nodes.
+        handled_types = {"TXT_MSG", "TEXT_MSG", "ACK"}
         if payload_type in handled_types:
+            return
+
+        # GRP_TXT on a channel this radio is a member of is decrypted by the
+        # firmware and arrives via CHANNEL_MSG_RECV, which stores it; let that
+        # handler have it.  GRP_TXT on any OTHER channel is chat this radio
+        # merely overheard and cannot decrypt — the firmware never raises
+        # CHANNEL_MSG_RECV for it, so without this it is lost.  Capture it here
+        # (still encrypted); the web layer reads it when the channel name is
+        # known, and shows it as channel activity when it is not.
+        if payload_type == "GRP_TXT" and self._is_own_channel(payload):
             return
 
         # Emit packets for other types (REQ, RESPONSE, TRACE, PATH, etc.)
