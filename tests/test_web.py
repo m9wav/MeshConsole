@@ -1950,6 +1950,19 @@ class TestOverheardChannels:
         assert devon[0]['on_radio'] is False
         assert body['unknown'] and body['unknown'][0]['packets'] >= 1
 
+    def test_only_recently_active_channels_are_listed(self, tmp_db):
+        # Named or not, a channel silent longer than the 48 h window drops off;
+        # a recent one stays.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'old'), minutes_ago=60 * 60))      # 60 h ago
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Cornwall', 'fresh'), minutes_ago=30))      # 30 min ago
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'stale'), minutes_ago=60 * 60))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        names = {c['name'] for c in body['recognised']}
+        assert '#Cornwall' in names
+        assert '#Devon' not in names                    # recognised but stale → gone
+        assert body['unknown'] == []                    # the stale unknown channel is gone too
+
     def test_messages_on_a_channel_we_are_on_are_not_relisted_as_unknown(self, tmp_db):
         # 'Public' is on the radio (FakeBackend) — its overheard DATA should not
         # clutter the unknown list under a bare hash once it is recognised there.

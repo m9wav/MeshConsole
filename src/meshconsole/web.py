@@ -74,6 +74,10 @@ PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH = 8, 128
 # Longest text accepted for transmission, in UTF-8 bytes.
 MAX_MESSAGE_BYTES = {'meshtastic': 228, 'meshcore': 200}
 MAX_ID_LENGTH = 96
+# Overheard channels (named and unknown alike) are listed only while they are
+# active: a channel silent longer than this drops off, matching the 48 h window
+# the rest of the app uses for channel activity.
+OVERHEARD_WINDOW_HOURS = 48
 _VALID_BACKENDS = ('meshtastic', 'meshcore')
 _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 
@@ -2250,9 +2254,11 @@ def create_app(orchestrator):
 
         Recognised channels (name known, confirmed by MAC) come with their
         recent decoded messages; the rest are listed as anonymous activity by
-        channel hash.  Decryption is read-only and uses name-derived keys only.
+        channel hash.  Only channels active within the window are listed, so a
+        channel that has fallen silent drops off.  Decryption is read-only and
+        uses name-derived keys only.
         """
-        hours = int_arg('hours', 72, 1, 720)
+        hours = int_arg('hours', OVERHEARD_WINDOW_HOURS, 1, 720)
         limit = int_arg('limit', 5000, 100, 5000)
         key = f'overheard-ch:{messages_generation()}:{hours}:{limit}'
         cached = cache.get(key, ttl=20)

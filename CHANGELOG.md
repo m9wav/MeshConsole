@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.3.1 (2026-12-08)
+
+- Overheard channels are listed only while they are active. A channel a radio overhears — named or not — now drops off the Chat list once it has been silent for 48 hours, the same window the app already uses for channel activity, so the list stays current instead of accumulating long-quiet channels. Open a channel and its thread can still look further back (7 or 30 days).
+
 ## 4.3.0 (2026-12-08)
 
 ### Overheard channels live in the one Chat list
