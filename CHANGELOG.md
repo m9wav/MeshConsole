@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.4.0 (2026-12-08)
+
+- **Overheard channels now show which network and keep their `#`.** A discovered channel carries its MeshCore (MC) badge like every other channel, and its name is shown in full, including the leading `#`. This keeps a hashtag channel a radio overhears (say `#public`) clearly distinct from a member channel of a similar name (say the standard `Public`), which previously looked like a duplicate.
+- **Channels are recognised whatever case they run in.** Because a channel's key is derived from its exact name, `#Devon`, `#devon` and `#DEVON` are different channels; each recognised name (built-in or from `[Channels] recognise`) is now matched under its common capitalisations, so you no longer have to list every spelling. A casing nobody is using never matches (the packet's own MAC has to confirm it), so this only broadens what is recognised — it never mis-reads a channel.
+
 ## 4.3.1 (2026-12-08)
 
 - Overheard channels are listed only while they are active. A channel a radio overhears — named or not — now drops off the Chat list once it has been silent for 48 hours, the same window the app already uses for channel activity, so the list stays current instead of accumulating long-quiet channels. Open a channel and its thread can still look further back (7 or 30 days).

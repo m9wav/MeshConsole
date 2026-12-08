@@ -64,7 +64,9 @@ class TestChannelBook:
         book = mc.ChannelBook(extra=["#Mine"], exclude=["#Devon", "#Mine"])
         assert "#Devon" not in book.names()        # removed from the curated list
         assert "#Mine" not in book.names()         # and an added name can be excluded too
-        assert not book.candidates(mc.channel_hash_for("#Devon"))
+        assert "#Devon" not in book and "#Mine" not in book
+        # an excluded name never decodes, even with valid crypto
+        assert mc.decode_group(craft("#Devon", "x"), book) is None
 
     def test_emergency_is_recognised_so_it_shows_when_actually_heard(self):
         # Emergency/safety chat is read only when a radio actually overhears one
@@ -79,6 +81,22 @@ class TestChannelBook:
         assert "#Devon" in book
         assert "#NotAChannelWeHold" not in book
         assert "#Devon" not in mc.ChannelBook(exclude=["#Devon"])
+
+    def test_case_variants_are_recognised(self):
+        # Seeded with one capitalisation; a radio running another is still read,
+        # and the name reported back is the casing that was actually on air.
+        book = mc.ChannelBook(curated=["#Devon"])
+        assert mc.decode_group(craft("#devon", "lower"), book)["channel_name"] == "#devon"
+        assert mc.decode_group(craft("#DEVON", "upper"), book)["channel_name"] == "#DEVON"
+        assert "#devon" in book and "#DEVON" in book
+        # ...but the generated variants do not pad the canonical list.
+        assert book.names() == ["#Devon"]
+
+    def test_case_variants_cover_a_missing_capitalisation(self):
+        # #public is in the curated list; #PUBLIC is not written there, yet a
+        # radio running it is recognised from the generated variants.
+        book = mc.ChannelBook()
+        assert mc.decode_group(craft("#PUBLIC", "hi"), book)["channel_name"] == "#PUBLIC"
 
 
 class TestDecode:

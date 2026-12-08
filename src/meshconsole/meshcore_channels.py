@@ -114,17 +114,45 @@ def group_channel_hash(pkt_payload) -> str | None:
     return raw[:1].hex()
 
 
+def case_variants(name: str) -> set[str]:
+    """Common capitalisations of a channel name, so a channel is recognised
+    however people wrote it -- ``#Devon``, ``#devon`` or ``#DEVON``.
+
+    The leading '#' is kept; only the text after it is re-cased.  Case still
+    matters to the key, so every variant is a *distinct* candidate with its own
+    hash, and a casing nobody is actually using simply never MAC-confirms -- so
+    this only ever broadens what we can recognise, never mis-reads anything."""
+    name = (name or "").strip()
+    if not name:
+        return set()
+    pre = "#" if name[0] == "#" else ""
+    word = name[len(pre):]
+    forms = {name}
+    if word:
+        forms.add(pre + word.lower())
+        forms.add(pre + word.upper())
+        forms.add(pre + word[0].upper() + word[1:].lower())
+        forms.add(pre + word[0].upper() + word[1:])
+    return forms
+
+
 class ChannelBook:
     """A set of candidate channel names, indexed by their on-air hash byte.
 
     ``extra`` names (from the operator's configuration and the radio's own
-    channels) are added to the curated defaults.  Lookup is by the one-byte
-    hash, so only the handful of candidates that share a byte are ever tried."""
+    channels) are added to the curated defaults.  Each name is indexed under
+    every common capitalisation (see :func:`case_variants`) so a channel is
+    recognised whatever case it is actually running.  Lookup is by the one-byte
+    hash, so only the handful of candidates that share a byte are ever tried.
+
+    ``names()`` and ``len`` report the canonical names given, not the generated
+    case variants; membership (``in``) and lookup include the variants."""
 
     def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES,
                  exclude: Iterable[str] = ()):
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
-        self._names: set[str] = set()
+        self._names: set[str] = set()          # canonical names, as given
+        self._forms: set[str] = set()          # every indexed capitalisation
         self._excluded: set[str] = {e.strip() for e in exclude if (e or "").strip()}
         for name in list(curated) + list(extra):
             self.add(name)
@@ -133,9 +161,13 @@ class ChannelBook:
         name = (name or "").strip()
         if not name or name in self._names or name in self._excluded:
             return
-        secret = derive_secret(name)
-        self._by_hash.setdefault(derive_hash(secret), []).append((name, secret))
         self._names.add(name)
+        for form in case_variants(name):
+            if form in self._excluded or form in self._forms:
+                continue
+            self._forms.add(form)
+            secret = derive_secret(form)
+            self._by_hash.setdefault(derive_hash(secret), []).append((form, secret))
 
     def candidates(self, hash_hex: str) -> list[tuple[str, bytes]]:
         return self._by_hash.get((hash_hex or "").lower(), [])
@@ -147,7 +179,7 @@ class ChannelBook:
         return len(self._names)
 
     def __contains__(self, name) -> bool:
-        return (name or "").strip() in self._names
+        return (name or "").strip() in self._forms
 
 
 def _verify(secret: bytes, cipher: bytes, mac: bytes) -> bool:

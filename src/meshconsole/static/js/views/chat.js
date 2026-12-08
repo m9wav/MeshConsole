@@ -237,7 +237,7 @@ function channelRow(c) {
     const text = stripSender(c.last_message, sender);
     const unread = over ? 0 : unreadFor(key, c.last_timestamp, c.message_count);
     const isActive = key === activeKey;
-    const name = over ? c.name.replace(/^#/, '') : c.name;
+    const name = c.name;   // keep the leading '#': it tells an overheard hashtag channel apart from a member channel of the same word
     let preview;
     if (c.last_message) {
         preview = html`${sender ? html`<b>${sender}</b> ` : ''}${text}`;
@@ -256,9 +256,8 @@ function channelRow(c) {
             ${isActive ? ctx.raw('aria-current="true"') : ''}>
             <span class="cm-avatar cm-avatar-${c.backend === 'meshcore' ? 'mc' : 'mt'}" aria-hidden="true">${ctx.icon('hash')}</span>
             <span class="cm-item-main">
-                <span class="cm-item-top"><span class="cm-item-name truncate">${name}</span>${over
-                    ? html`<span class="cm-ov-badge" data-tip="A public channel this station is not a member of — shown read-only, decoded from its public name.">overheard</span>`
-                    : ctx.packets.backendBadge(c.backend)}
+                <span class="cm-item-top"><span class="cm-item-name truncate">${name}</span>${ctx.packets.backendBadge(c.backend)}${over
+                    ? html`<span class="cm-ov-badge" data-tip="A public channel this station is not a member of — shown read-only, decoded from its public name.">overheard</span>` : ''}
                     <span class="cm-item-time num">${listTime(c.last_timestamp)}</span></span>
                 <span class="cm-item-bottom"><span class="cm-item-preview truncate">${preview}</span>
                     <span class="cm-unread num" ${unread ? '' : ctx.raw('hidden')}>${unread > 99 ? '99+' : unread}</span></span>
