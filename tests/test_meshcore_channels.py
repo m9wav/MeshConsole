@@ -98,6 +98,15 @@ class TestChannelBook:
         book = mc.ChannelBook()
         assert mc.decode_group(craft("#PUBLIC", "hi"), book)["channel_name"] == "#PUBLIC"
 
+    def test_multi_word_names_get_per_word_capitalisation(self):
+        # A name written as several words is recognised title-cased, however it
+        # was listed.
+        book = mc.ChannelBook(extra=["#west country"])
+        assert mc.decode_group(craft("#West Country", "hi"), book)["channel_name"] == "#West Country"
+        assert mc.decode_group(craft("#west country", "hi"), book)["channel_name"] == "#west country"
+        hyphen = mc.ChannelBook(extra=["#st-austell"])
+        assert mc.decode_group(craft("#St-Austell", "hi"), hyphen)["channel_name"] == "#St-Austell"
+
 
 class TestDecode:
     def test_round_trip_on_a_known_channel(self):

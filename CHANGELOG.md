@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.4.1 (2026-12-08)
+
+- Channel-name case matching now also covers the first letter of each word in a multi-word name, so a channel written as several words — separated by spaces, hyphens or underscores — is recognised title-cased too (`#west country` also matches `#West Country`). A single glued word with no separators has no word boundaries to find.
+
 ## 4.4.0 (2026-12-08)
 
 - **Overheard channels now show which network and keep their `#`.** A discovered channel carries its MeshCore (MC) badge like every other channel, and its name is shown in full, including the leading `#`. This keeps a hashtag channel a radio overhears (say `#public`) clearly distinct from a member channel of a similar name (say the standard `Public`), which previously looked like a duplicate.

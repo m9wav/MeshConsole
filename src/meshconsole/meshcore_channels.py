@@ -29,6 +29,7 @@ License: MIT
 from __future__ import annotations
 
 import logging
+import re
 from hashlib import sha256
 from typing import Iterable
 
@@ -131,8 +132,14 @@ def case_variants(name: str) -> set[str]:
     if word:
         forms.add(pre + word.lower())
         forms.add(pre + word.upper())
-        forms.add(pre + word[0].upper() + word[1:].lower())
-        forms.add(pre + word[0].upper() + word[1:])
+        forms.add(pre + word[0].upper() + word[1:].lower())        # first letter up, rest down
+        forms.add(pre + word[0].upper() + word[1:])                # first letter up, rest as written
+        # Capitalise the first letter of each word, for names written as
+        # several words (spaces, hyphens or underscores): "west country" ->
+        # "West Country", "st-austell" -> "St-Austell".  A single glued word
+        # with no separators ("cornwallanddevon") has no boundaries to find.
+        forms.add(pre + re.sub(r"[A-Za-z]+", lambda m: m.group()[:1].upper() + m.group()[1:], word))
+        forms.add(pre + re.sub(r"[A-Za-z]+", lambda m: m.group()[:1].upper() + m.group()[1:].lower(), word))
     return forms
 
 
