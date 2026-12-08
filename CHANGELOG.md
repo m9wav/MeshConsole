@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.1 (2026-12-08)
+
+- **Maps load again.** OpenStreetMap now refuses map tiles to a browser that sends no Referer, and answers each request with a "403 Access blocked" picture. MeshConsole's pages tell browsers to send other sites nothing, so every map (Topology, Cinema, node and packet details, the inline maps in Live) showed that picture in place of the map. Tile requests now carry the dashboard's address (scheme and host only, never the page), as OpenStreetMap's [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) asks. Everything else is unchanged: the pages are still served with `Referrer-Policy: same-origin`.
+- Tiles come from `tile.openstreetmap.org`, the one address the policy names, not the older `a`, `b` and `c` hosts, which may be withdrawn. If a reverse proxy in front of MeshConsole sets its own `Content-Security-Policy`, allow `https://tile.openstreetmap.org` in `img-src`.
+- The test suite now checks that every script of the interface parses, and runs the code that makes the map layer.
+
 ## 4.1.0 (2026-12-08)
 
 ### Overheard MeshCore traffic shows who it is really from

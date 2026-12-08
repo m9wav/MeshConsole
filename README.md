@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.1.0" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.1.0" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.1.1" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.1.1" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -130,7 +130,7 @@ To use a configuration file somewhere else, put `--config` before the command, a
 - **Stats** covers packet rates, traffic by type, the split between networks, each radio's own telemetry, and the state of the database.
 - **Tools** (login required) has traceroute with a hop-by-hop result, MeshCore flood adverts, export to JSON or CSV, and recent alerts.
 
-It installs as an app on phones and desktops (it's a PWA), and all its scripts, fonts and map code are served by MeshConsole itself. Only map tiles come from elsewhere (OpenStreetMap).
+It installs as an app on phones and desktops (it's a PWA), and all its scripts, fonts and map code are served by MeshConsole itself. Only map tiles come from elsewhere (OpenStreetMap). Those requests tell OpenStreetMap the dashboard's address (scheme and host, which its usage policy requires) and nothing else.
 
 ## Configuration
 
@@ -302,6 +302,8 @@ Both paths can be changed in `config.ini`.
 **"Sending is disabled".** Set `[Security] auth_password` to something other than `changeme` and restart.
 
 **Still seeing the old interface after upgrading.** Hard-refresh (`Ctrl`/`⌘`+`Shift`+`R`).
+
+**Maps show "403 Access blocked".** OpenStreetMap refuses map tiles to browsers that send no Referer. Upgrade to 4.1.1 or later. If it still happens, a privacy extension, an antivirus "anti-tracking" feature or a browser setting is removing the Referer; allow it for `tile.openstreetmap.org`.
 
 **The dashboard is up but a radio shows as down.** That's by design: MeshConsole keeps retrying in the background. The log says why.
 
