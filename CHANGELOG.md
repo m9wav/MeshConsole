@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2.1 (2026-12-08)
+
+- Chat: clearer wording in the "Overheard nearby" panel when no channel has been recognised yet.
+
 ## 4.2.0 (2026-12-08)
 
 ### Overheard channels: read the group chat your radios hear

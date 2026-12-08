@@ -293,7 +293,9 @@ function overheardSection() {
     });
     return html`<div class="cm-section" role="list" aria-label="Overheard channels">
         <h3 class="cm-section-title">Overheard nearby</h3>
-        ${rows.length ? rows : html`<p class="cm-list-empty">No recognised channels match that filter.</p>`}
+        ${rows.length ? rows
+            : q ? html`<p class="cm-list-empty">No recognised channels match that filter.</p>`
+            : html`<p class="cm-list-empty">None recognised yet — the channels below are ones your radios are not on.</p>`}
         ${unk.length ? html`<p class="cm-ov-unknown" data-tip="Group traffic on channels whose names are not known here, so the text cannot be read.">${ctx.icon('radio')} ${unk.length} other channel${unk.length === 1 ? '' : 's'} active nearby (${unkPackets} packet${unkPackets === 1 ? '' : 's'})</p>` : ''}</div>`;
 }
 
