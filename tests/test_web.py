@@ -1918,6 +1918,13 @@ class TestOverheardChannels:
         assert p['channel_name'] == '#Devon'
         assert p['channel_text'] == 'net at 8 on the hill'
 
+    def test_excluded_channel_is_not_decoded(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'should stay hidden')))
+        _, _, client = make(tmp_db, channels={'exclude': '#Devon'})
+        (p,) = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert p.get('channel_hash')                      # activity still visible
+        assert 'channel_name' not in p and 'channel_text' not in p
+
     def test_unknown_channel_shows_a_hash_but_no_text(self, tmp_db):
         tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'hush')))
         _, _, client = make(tmp_db)

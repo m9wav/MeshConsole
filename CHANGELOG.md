@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.2.2 (2026-12-08)
+
+- Overheard channels: emergency and safety channels are no longer in the built-in recognised list, so their traffic is never decoded and shown by default. A new `[Channels] exclude` setting drops any channel from being surfaced, whether it is in the built-in list or one you added.
+
 ## 4.2.1 (2026-12-08)
 
 - Chat: clearer wording in the "Overheard nearby" panel when no channel has been recognised yet.

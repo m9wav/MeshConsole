@@ -681,7 +681,9 @@ def create_app(orchestrator):
         public list plus any the operator lists in ``[Channels] recognise``."""
         raw_names = cfg('Channels', 'recognise', '').replace('\n', ',')
         extra = [n.strip() for n in raw_names.split(',') if n.strip()]
-        return ChannelBook(extra=extra)
+        raw_excl = cfg('Channels', 'exclude', '').replace('\n', ',')
+        exclude = [n.strip() for n in raw_excl.split(',') if n.strip()]
+        return ChannelBook(extra=extra, exclude=exclude)
 
     channel_book = _channel_book()
 

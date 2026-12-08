@@ -60,6 +60,16 @@ class TestChannelBook:
         book = mc.ChannelBook(extra=["", "  ", "#Devon"], curated=["#Devon"])
         assert book.names() == ["#Devon"]
 
+    def test_exclude_drops_a_name_from_curated_or_extra(self):
+        book = mc.ChannelBook(extra=["#Mine"], exclude=["#Devon", "#Mine"])
+        assert "#Devon" not in book.names()        # removed from the curated list
+        assert "#Mine" not in book.names()         # and an added name can be excluded too
+        assert not book.candidates(mc.channel_hash_for("#Devon"))
+
+    def test_emergency_channels_are_not_surfaced_by_default(self):
+        names = mc.ChannelBook().names()
+        assert "#Emergency" not in names and "#emergency" not in names
+
 
 class TestDecode:
     def test_round_trip_on_a_known_channel(self):

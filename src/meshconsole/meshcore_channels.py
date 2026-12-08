@@ -54,7 +54,7 @@ CURATED_NAMES: tuple[str, ...] = (
     # Defaults and the widest nets
     "#Public", "#public", "#UK", "#uk", "#England", "#GB",
     "#Meshcore", "#MeshCore", "#meshcore", "#General", "#general",
-    "#Chat", "#chat", "#Emergency", "#emergency", "#Test", "#test", "#testing",
+    "#Chat", "#chat", "#Test", "#test", "#testing",   # no emergency/safety channels by default
     # Regions
     "#SouthWest", "#Southwest", "#southwest", "#Westcountry", "#WestCountry",
     # South West counties and uplands
@@ -117,15 +117,17 @@ class ChannelBook:
     channels) are added to the curated defaults.  Lookup is by the one-byte
     hash, so only the handful of candidates that share a byte are ever tried."""
 
-    def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES):
+    def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES,
+                 exclude: Iterable[str] = ()):
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
         self._names: set[str] = set()
+        self._excluded: set[str] = {e.strip() for e in exclude if (e or "").strip()}
         for name in list(curated) + list(extra):
             self.add(name)
 
     def add(self, name: str) -> None:
         name = (name or "").strip()
-        if not name or name in self._names:
+        if not name or name in self._names or name in self._excluded:
             return
         secret = derive_secret(name)
         self._by_hash.setdefault(derive_hash(secret), []).append((name, secret))
