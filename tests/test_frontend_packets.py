@@ -1,0 +1,139 @@
+"""How the Live log names packets and their two ends, exercised in Node.js.
+
+Skipped where Node.js is not installed; CI has it.
+"""
+
+import os
+import shutil
+import subprocess
+
+import pytest
+
+NODE = shutil.which('node')
+PACKETS = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'src', 'meshconsole',
+                                        'static', 'js', 'lib', 'packets.js'))
+
+HARNESS = r"""
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const el = () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {}, append() {}, classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] });
+globalThis.document = { createElement: el, documentElement: el(), body: el(), addEventListener() {}, querySelector: () => null,
+    querySelectorAll: () => [], createDocumentFragment: el, createTextNode: () => ({}) };
+globalThis.window = globalThis;
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.location = { hash: '', origin: 'http://x', href: 'http://x/' };
+
+const m = await import(pathToFileURL(process.argv[2]).href);
+const text = (frag) => String(frag && frag.html !== undefined ? frag.html : (frag && frag.toString()) || '');
+const OURS = 'mc:293f0e7dc6da';
+const mc = (kind, port, extra = {}) => ({ backend: 'meshcore', port_name: port, from_id: OURS, to_id: 'broadcast',
+    raw_packet: { payload_typename: kind, path_len: 3 }, ...extra });
+const sure = { hash: '2f', name: 'Ridge Repeater', node_id: 'mc:2f0000000001', candidates: 1, confidence: 1, candidate_names: ['Ridge Repeater'] };
+const likely = { hash: 'a7', name: 'Valley Room', node_id: 'mc:a70000000002', candidates: 4, confidence: 0.8, candidate_names: ['Tor Relay', 'Valley Room'] };
+const weak = { hash: '11', name: 'Maybe One', node_id: 'mc:110000000003', candidates: 9, confidence: 0.2, candidate_names: ['Maybe One', 'Maybe Two'] };
+const nobody = { hash: 'ee', name: null, candidates: 0, confidence: 0 };
+const caller = { key: 'e6a7bc1eb0f6', node_id: 'mc:e6a7bc1eb0f6', exact: true, candidates: 1, confidence: 1, name: null };
+
+// 1. what a row is called
+assert.equal(m.packetTypeOf(mc('REQ', 'ROUTING')).label, 'Request');
+assert.equal(m.packetTypeOf(mc('RESPONSE', 'ROUTING')).label, 'Response');
+assert.equal(m.packetTypeOf(mc('ANON_REQ', 'ANON_REQ')).label, 'Info request');
+assert.equal(m.packetTypeOf(mc('ACK', 'ROUTING')).label, 'Routing');
+assert.equal(m.packetTypeOf(mc('REQ', 'ROUTING')).kind, 'routing');
+assert.equal(m.packetTypeOf({ backend: 'meshtastic', port_name: 'ROUTING_APP', raw_packet: { payload_typename: 'REQ' } }).label, 'Routing');
+assert.equal(m.packetTypeOf({ backend: 'meshtastic', port_name: 'POSITION_APP' }).label, 'Position');
+assert.equal(m.packetTypeOf(null).label, m.packetType(undefined).label);
+
+// 2. the two ends of an overheard packet
+{
+    const ends = m.packetParties(mc('REQ', 'ROUTING', { sender: likely, target_node: sure }));
+    assert.deepEqual(ends.to, { kind: 'node', id: 'mc:2f0000000001', name: 'Ridge Repeater' });      // the only node with that ID
+    assert.equal(ends.from.kind, 'guess');
+    assert.equal(ends.from.name, 'Valley Room'); assert.equal(ends.from.count, 4); assert.equal(ends.from.hash, 'a7');
+}
+{
+    const ends = m.packetParties(mc('RESPONSE', 'ROUTING', { sender: weak, target_node: nobody }));
+    assert.equal(ends.from.kind, 'unknown'); assert.equal(ends.from.hash, '11'); assert.equal(ends.from.count, 9);
+    assert.equal(ends.to.kind, 'unknown'); assert.equal(ends.to.count, 0);
+    assert.equal(m.partyText(ends.from), '');                       // a weak match is never written as a name
+}
+{
+    const ends = m.packetParties(mc('ANON_REQ', 'ANON_REQ', { sender: caller, target_node: likely }));
+    assert.deepEqual(ends.from, { kind: 'key', id: 'mc:e6a7bc1eb0f6', key: 'e6a7bc1eb0f6' });
+    assert.equal(m.partyText(ends.from), 'e6a7bc1e…');
+    const named = m.packetParties(mc('ANON_REQ', 'ANON_REQ', { sender: { ...caller, name: 'Hill Walker' }, target_node: likely }));
+    assert.deepEqual(named.from, { kind: 'node', id: 'mc:e6a7bc1eb0f6', name: 'Hill Walker' });
+}
+{
+    const ends = m.packetParties(mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' }));
+    assert.equal(ends.from.kind, 'unknown'); assert.deepEqual(ends.to, { kind: 'channel', hash: 'f0' });
+}
+// The station that overheard a packet is never shown as its sender.
+for (const p of [mc('REQ', 'ROUTING', { sender: likely, target_node: sure }), mc('ANON_REQ', 'ANON_REQ', { sender: caller, target_node: weak }),
+    mc('RESPONSE', 'ROUTING', { sender: weak, target_node: nobody }), mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' })]) {
+    const ends = m.packetParties(p);
+    assert.notEqual(ends.from.id, OURS);
+    assert.ok(!text(m.partyRef(ends.from)).includes('293f0e7dc6da'));
+}
+// Packets whose own from/to are the truth are left to them.
+assert.equal(m.packetParties({ backend: 'meshtastic', port_name: 'POSITION_APP', sender: likely }), null);
+assert.equal(m.packetParties(mc('ADVERT', 'NODEINFO', { from_id: 'mc:bbbbbbbbbbbb' })), null);
+assert.equal(m.packetParties(null), null);
+
+// 3. a guess is marked as one, and hostile names stay text
+{
+    const out = text(m.partyRef({ kind: 'guess', id: 'mc:a70000000002', name: '<img src=x onerror=alert(1)>', hash: 'a7', count: 4, confidence: 0.8, names: [] }));
+    assert.ok(out.includes('node-guess') && out.includes('guess-mark'));
+    assert.ok(!out.includes('<img')); assert.ok(out.includes('&lt;img'));
+    assert.ok(text(m.partyRef({ kind: 'unknown', hash: 'ee', count: 0, names: [] })).includes('unknown'));
+    assert.ok(text(m.partyRef({ kind: 'key', id: 'mc:e6a7bc1eb0f6', key: 'e6a7bc1eb0f6' })).includes('e6a7bc1e…'));
+    assert.ok(text(m.partyRef(null)).includes('unknown'));
+}
+
+// 4. one-line summaries
+{
+    const req = mc('REQ', 'ROUTING', { sender: likely, target_node: sure, route_hops: [{ name: 'First Hop', candidates: 1 }, { name: 'Second' }] });
+    assert.equal(m.packetSummary(req), 'Request to a node, overheard · first relayed by First Hop');
+    assert.equal(m.packetSummary(req, { names: true }), 'Request from Valley Room to Ridge Repeater, overheard');
+    const anon = mc('ANON_REQ', 'ANON_REQ', { sender: caller, target_node: likely, route_hops: [{ name: 'Unsure', candidates: 7, confidence: 0.2 }] });
+    assert.equal(m.packetSummary(anon), 'Login or info request, overheard');            // an unsure first hop is not named
+    assert.equal(m.packetSummary(anon, { names: true }), 'Login or info request from e6a7bc1e… to Valley Room, overheard');
+    const direct = mc('RESPONSE', 'ROUTING', { sender: weak, target_node: nobody, raw_packet: { payload_typename: 'RESPONSE', path_len: 0 } });
+    assert.equal(m.packetSummary(direct), 'Reply to a request, overheard · heard directly');
+    assert.ok(m.packetSummary(mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' })).startsWith('Data for a channel this station is not on'));
+    const advert = mc('ADVERT', 'NODEINFO', { from_id: 'mc:bbbbbbbbbbbb', latitude: 50.35481, longitude: -4.78091,
+        raw_packet: { payload_typename: 'ADVERT', adv_type: 2, adv_name: 'Carclaze', adv_lat: 50.35481, adv_lon: -4.78091 } });
+    assert.ok(/^Repeater at 50\.35481, -4\.78091/.test(m.packetSummary(advert)), m.packetSummary(advert));
+}
+
+// 5. the type filter
+{
+    const values = m.TYPE_FILTERS.map((t) => t.value);
+    assert.equal(new Set(values).size, values.length);
+    assert.equal(values[0], '');
+    assert.deepEqual(m.typeFilterParams(''), { port_filter: '' });
+    assert.deepEqual(m.typeFilterParams('POSITION_APP'), { positions: '1' });           // both networks, not one port
+    assert.deepEqual(m.typeFilterParams('TELEMETRY_APP'), { port_filter: 'TELEMETRY_APP,TELEMETRY' });
+    assert.deepEqual(m.typeFilterParams('ANON_REQ'), { port_filter: 'ANON_REQ' });
+    const quiet = m.typeFilterParams('quiet');
+    assert.deepEqual(Object.keys(quiet), ['port_exclude']);
+    for (const port of ['ROUTING', 'ANON_REQ', 'GRP_DATA', 'TRACEROUTE']) assert.ok(quiet.port_exclude.split(',').includes(port));
+    for (const port of ['TEXT_MESSAGE', 'TEXT_MESSAGE_APP', 'POSITION_APP', 'NODEINFO', 'NODEINFO_APP', 'TELEMETRY_APP']) {
+        assert.ok(!quiet.port_exclude.split(',').includes(port));
+    }
+    assert.deepEqual(m.typeFilterParams('something-else'), { port_filter: 'something-else' });
+}
+console.log('ok');
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason='Node.js is not installed')
+def test_packet_helpers(tmp_path):
+    harness = tmp_path / 'packets-harness.mjs'
+    harness.write_text(HARNESS, encoding='utf-8')
+    run = subprocess.run([NODE, str(harness), PACKETS], capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.strip().endswith('ok')

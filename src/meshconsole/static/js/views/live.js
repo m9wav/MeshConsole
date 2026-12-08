@@ -1,7 +1,7 @@
 /* Live view: dense, keyed, virtualised packet log with filters in the URL. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
-import { packetKey, packetType, packetSummary, packetHops, hasCoords, signalHTML, backendBadge, nodeRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
+import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, nodeRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -96,22 +96,24 @@ function netParams() {
 function queryParams(offset, limit) {
     return {
         limit, offset,
-        port_filter: filters.type, node_filter: filters.node,
+        ...typeFilterParams(filters.type), node_filter: filters.node,
         unique_locations: filters.uniq ? '1' : '',
         ...netParams(),
     };
 }
 
 function createRow(p) {
-    const type = packetType(p.port_name);
+    const type = packetTypeOf(p);
     const hops = packetHops(p);
+    // A packet the radio overheard names its two ends itself; the stored sender is a placeholder.
+    const ends = packetParties(p);
     const el = node(html`
-        <div class="lv-row" role="row" tabindex="0" data-kind="${type.kind}">
+        <div class="lv-row${ends ? ' is-overheard' : ''}" role="row" tabindex="0" data-kind="${type.kind}">
             <span class="lv-time num" role="gridcell" data-tip="${fmtDateTime(p.timestamp)}">${fmtList(p.timestamp)}</span>
             <span class="lv-net" role="gridcell">${backendBadge(p.backend)}</span>
             <span class="lv-type" role="gridcell" title="${type.label}">${icon(type.icon)}<span>${type.label}</span></span>
-            <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${nodeRef(p.from_id, p.from_name)}</span>
-                <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${destRef(p)}</span></span>
+            <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${ends ? partyRef(ends.from) : nodeRef(p.from_id, p.from_name)}</span>
+                <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${ends ? partyRef(ends.to) : destRef(p)}</span></span>
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
             <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
             <span class="lv-hops num" role="gridcell">${hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`}</span>

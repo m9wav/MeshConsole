@@ -19,7 +19,7 @@ import pytest
 
 from meshconsole import __version__
 from meshconsole import web
-from meshconsole.errors import TracerouteBusyError, UnknownDeviceError
+from meshconsole.errors import RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.models import BackendType
 from meshconsole.web import (
     AttemptLimiter, CSRF_HEADER, CSRF_VALUE, ResponseCache, TokenBucket,
@@ -1632,3 +1632,199 @@ class TestCinemaText:
         _, _, client = make(tmp_db)
         [p] = client.get('/cinema/window').get_json()['packets']
         assert p['text'] == 'y' * 240
+
+
+# ── Packets a MeshCore radio overheard ────────────────────────────
+
+_KEY = 'c0ffee1234567890' * 4
+_OUR_MC = 'mc:aaaaaaaaaaaa'
+
+
+def _overheard(kind, payload, minutes_ago=1, from_id=_OUR_MC, path='aabb', port=None):
+    port = port or {'REQ': 'ROUTING', 'RESPONSE': 'ROUTING', 'PATH': 'TRACEROUTE'}.get(kind, kind)
+    raw = {'payload_typename': kind, 'pkt_payload': payload, 'path': path, 'path_len': len(path) // 2,
+           'path_hash_size': 1, 'snr': 4.0, 'rssi': -100}
+    return _packet(from_id, 'broadcast', port, minutes_ago, backend='meshcore', raw=raw)
+
+
+class _HashDecoder:
+    """decode_route stand-in: one-byte hashes with a known set of candidates."""
+
+    table = {
+        '2f': dict(name='Ridge Repeater', node_id='mc:2f0000000001', candidates=1, candidate_names=['Ridge Repeater'],
+                   confidence=1.0),
+        'a7': dict(name='Valley Room', node_id='mc:a70000000002', candidates=4,
+                   candidate_names=['Tor Relay', 'Valley Room', 'Quay Node', 'Moor Top'], confidence=0.8),
+        '11': dict(name='Maybe One', node_id='mc:110000000003', candidates=9,
+                   candidate_names=['Maybe One', 'Maybe Two'], confidence=0.2),
+    }
+
+    def __call__(self, path_hex, hash_size=1):
+        step = hash_size * 2
+        return [{'hash': h, 'ambiguous': False, 'observations': 0, **self.table.get(h, dict(
+            name=None, node_id=None, candidates=0, candidate_names=[], confidence=0))}
+            for h in (path_hex[i:i + step] for i in range(0, len(path_hex), step))]
+
+
+class TestOverheardPackets:
+    def client(self, tmp_db, names=None):
+        orch, _, client = make(tmp_db)
+        orch.decode_route = _HashDecoder()
+        if names is not None:
+            orch.resolve_node_names_bulk = lambda ids, db_fallback=True: {i: names.get(i, i) for i in ids}
+        return orch, client
+
+    def rows(self, client, query='backend=meshcore'):
+        return client.get(f'/packets?{query}').get_json()['packets']
+
+    def test_request_gets_its_two_ends_from_the_payload(self, tmp_db):
+        tmp_db.log_packet(_overheard('REQ', '2fa7' + 'be' * 12))
+        _, client = self.client(tmp_db)
+        (p,) = self.rows(client)
+        assert p['target_node']['hash'] == '2f' and p['target_node']['name'] == 'Ridge Repeater'
+        assert p['target_node']['candidates'] == 1 and p['target_node']['node_id'] == 'mc:2f0000000001'
+        assert p['sender'] == {'hash': 'a7', 'name': 'Valley Room', 'candidates': 4, 'confidence': 0.8,
+                               'candidate_names': ['Tor Relay', 'Valley Room', 'Quay Node', 'Moor Top'],
+                               'node_id': 'mc:a70000000002'}
+        assert p['sender_node'] == 'Valley Room'          # the plain form older clients read
+        assert 'exact' not in p['sender']                 # a one-byte match is never certain
+
+    def test_a_weak_match_is_offered_but_not_asserted(self, tmp_db):
+        tmp_db.log_packet(_overheard('RESPONSE', '2f11' + 'be' * 12))
+        _, client = self.client(tmp_db)
+        (p,) = self.rows(client)
+        assert p['sender']['hash'] == '11' and p['sender']['confidence'] == 0.2
+        assert 'sender_node' not in p
+
+    def test_info_request_names_its_caller_exactly(self, tmp_db):
+        tmp_db.log_packet(_overheard('ANON_REQ', 'a7' + _KEY + 'be' * 12))
+        _, client = self.client(tmp_db, names={f'mc:{_KEY[:12]}': 'Hill Walker'})
+        (p,) = self.rows(client)
+        assert p['sender'] == {'key': _KEY[:12], 'node_id': f'mc:{_KEY[:12]}', 'exact': True, 'candidates': 1,
+                               'confidence': 1.0, 'name': 'Hill Walker'}
+        assert p['sender_node'] == 'Hill Walker'
+        assert p['target_node']['name'] == 'Valley Room'
+
+    def test_a_caller_nobody_has_named_keeps_its_key(self, tmp_db):
+        tmp_db.log_packet(_overheard('ANON_REQ', 'a7' + _KEY + 'be' * 12))
+        _, client = self.client(tmp_db)
+        (p,) = self.rows(client)
+        assert p['sender']['exact'] is True and p['sender']['name'] is None
+        assert p['sender_node'] == _KEY[:12]
+
+    def test_caller_names_are_looked_up_once_per_page(self, tmp_db):
+        for minute in range(1, 9):
+            tmp_db.log_packet(_overheard('ANON_REQ', 'a7' + _KEY + 'be' * 12, minute))
+        orch, client = self.client(tmp_db)
+        asked = []
+        orch.resolve_node_names_bulk = lambda ids, db_fallback=True: (asked.append(sorted(ids)), {i: i for i in ids})[1]
+        assert len(self.rows(client, 'port_filter=ANON_REQ')) == 8
+        self.rows(client, 'port_filter=ANON_REQ')            # and remembered for the next page
+        assert [a for a in asked if f'mc:{_KEY[:12]}' in a] == [[f'mc:{_KEY[:12]}']]
+
+    def test_path_and_group_packets(self, tmp_db):
+        tmp_db.log_packet(_overheard('PATH', '2fa7' + 'be' * 12, 2, from_id='mc:mesh'))
+        tmp_db.log_packet(_overheard('GRP_DATA', 'f0' + 'be' * 12, 1, from_id='mc:mesh'))
+        _, client = self.client(tmp_db)
+        group, path = self.rows(client)
+        assert group['channel_hash'] == 'f0' and 'sender' not in group and 'target_node' not in group
+        assert path['sender']['hash'] == 'a7' and path['target_node']['hash'] == '2f'
+
+    def test_malformed_payload_is_left_alone(self, tmp_db):
+        tmp_db.log_packet(_overheard('REQ', 'zz'))
+        tmp_db.log_packet(_overheard('ANON_REQ', None))
+        _, client = self.client(tmp_db)
+        for p in self.rows(client):
+            assert 'sender' not in p and 'target_node' not in p
+
+    def test_meshtastic_packets_are_untouched(self, tmp_db):
+        tmp_db.log_packet(_packet('!11112222', '^all', 'ROUTING_APP', 1, raw={'payload_typename': 'REQ',
+                                                                             'pkt_payload': '2fa7beef'}))
+        _, client = self.client(tmp_db)
+        (p,) = client.get('/packets?port_filter=ROUTING_APP').get_json()['packets']
+        assert 'sender' not in p and 'target_node' not in p
+
+
+class TestPositionsOnBothNetworks:
+    def seed(self, db):
+        db.log_packet(_packet('!11112222', '^all', 'POSITION_APP', 6, raw={
+            'decoded': {'position': {'latitude': 50.7, 'longitude': -3.5, 'altitude': 30}}}))
+        db.log_packet(_packet('!11112222', '^all', 'POSITION_APP', 5, raw={'decoded': {'position': {}}}))   # no fix
+        db.log_packet(_packet('mc:bbbbbbbbbbbb', 'broadcast', 'NODEINFO', 4, backend='meshcore', raw={
+            'payload_typename': 'ADVERT', 'adv_name': 'Ridge Repeater', 'adv_lat': 50.4, 'adv_lon': -3.6}))
+        db.log_packet(_packet('mc:cccccccccccc', 'broadcast', 'NODEINFO', 3, backend='meshcore', raw={
+            'payload_typename': 'ADVERT', 'adv_name': 'No GPS'}))
+        db.log_packet(_packet('!33334444', '^all', 'NODEINFO_APP', 2))
+        db.log_packet(_packet('!33334444', '^all', 'TELEMETRY_APP', 1))
+
+    def test_positions_from_either_network(self, tmp_db):
+        self.seed(tmp_db)
+        _, _, client = make(tmp_db)
+        body = client.get('/packets?positions=1').get_json()
+        assert body['filtered'] is True
+        got = [(p['backend'], p['port_name'], p.get('latitude')) for p in body['packets']]
+        assert got == [('meshcore', 'NODEINFO', 50.4), ('meshtastic', 'POSITION_APP', None),
+                       ('meshtastic', 'POSITION_APP', 50.7)]
+
+    def test_the_exact_port_filter_still_means_one_port(self, tmp_db):
+        self.seed(tmp_db)
+        _, _, client = make(tmp_db)
+        assert {p['backend'] for p in client.get('/packets?port_filter=POSITION_APP').get_json()['packets']} == {'meshtastic'}
+
+    def test_positions_respect_the_network_filter(self, tmp_db):
+        self.seed(tmp_db)
+        _, _, client = make(tmp_db)
+        mc = client.get('/packets?positions=1&backend=meshcore').get_json()['packets']
+        assert [p['from_id'] for p in mc] == ['mc:bbbbbbbbbbbb']
+        mt = client.get('/packets?positions=1&backend=meshtastic').get_json()['packets']
+        assert {p['port_name'] for p in mt} == {'POSITION_APP'} and len(mt) == 2
+
+    def test_paging_is_not_cut_short_by_adverts_without_a_position(self, tmp_db):
+        for i in range(40):
+            tmp_db.log_packet(_packet(f'mc:{i:012x}', 'broadcast', 'NODEINFO', 100 - i, backend='meshcore', raw={
+                'payload_typename': 'ADVERT', **({'adv_lat': 50.0 + i / 100, 'adv_lon': -3.0} if i % 4 == 0 else {})}))
+        _, _, client = make(tmp_db)
+        first = client.get('/packets?positions=1&limit=6').get_json()['packets']
+        second = client.get('/packets?positions=1&limit=6&offset=6').get_json()['packets']
+        assert len(first) == 6 and len(second) == 4                       # ten of the forty carry a position
+        assert all(p.get('latitude') for p in first + second)
+        assert len({p['id'] for p in first + second}) == 10
+
+    def test_unique_locations_cover_both_networks(self, tmp_db):
+        self.seed(tmp_db)
+        _, _, client = make(tmp_db)
+        got = client.get('/packets?unique_locations=1').get_json()['packets']
+        assert sorted(p['backend'] for p in got) == ['meshcore', 'meshtastic']
+
+
+class TestExcludingTypes:
+    def test_everything_but_the_named_ports(self, tmp_db):
+        tmp_db.log_packet(_packet('!11112222', '^all', 'POSITION_APP', 5))
+        tmp_db.log_packet(_overheard('REQ', '2fa7' + 'be' * 12, 4))
+        tmp_db.log_packet(_overheard('ANON_REQ', 'a7' + _KEY, 3))
+        tmp_db.log_packet(_packet('!33334444', '^all', 'TELEMETRY_APP', 2))
+        tmp_db.log_packet(_overheard('PATH', '2fa7' + 'be' * 12, 1))
+        _, _, client = make(tmp_db)
+        body = client.get('/packets?port_exclude=ROUTING,ANON_REQ,TRACEROUTE').get_json()
+        assert [p['port_name'] for p in body['packets']] == ['TELEMETRY_APP', 'POSITION_APP']
+        assert body['filtered'] is True and body['total'] == 2
+        both = client.get('/packets?port_exclude=ROUTING,ANON_REQ,TRACEROUTE&backend=meshtastic').get_json()
+        assert both['total'] == 2
+        assert client.get('/packets?port_exclude=' + 'X' * 300).status_code == 400
+
+
+class TestUnknownRecipient:
+    def test_says_what_is_wrong_and_what_fixes_it(self, tmp_db, caplog):
+        orch, _, client = make(tmp_db)
+        login(client)
+        orch.send_error = RecipientUnknownError("mc:565a38574447 is not in this radio's contact list")
+        with caplog.at_level('INFO', logger='meshconsole.web'):
+            resp = client.post('/send-message', json={'destination': 'mc:565a38574447', 'message': 'hi'}, headers=CSRF)
+        assert resp.status_code == 409
+        body = resp.get_json()
+        assert body['success'] is False and body['unknown_recipient'] is True
+        assert "isn't in the radio's contact list" in body['error'] and 'advertise' in body['error']
+        assert 'error_id' not in body                              # an ordinary outcome, not a fault
+        assert not [r for r in caplog.records if r.levelname in ('ERROR', 'CRITICAL') or r.exc_info]
+        assert client.get('/conversations/mc:565a38574447').get_json()['messages'] == []
+

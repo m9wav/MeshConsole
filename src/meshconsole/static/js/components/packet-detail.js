@@ -3,7 +3,8 @@
 import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../lib/dom.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
-import { packetType, packetSignal, packetHops, packetSummary, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
+import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
+import { nodes } from '../lib/nodes.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
 import { isNodeId } from '../lib/nodes.js';
@@ -17,6 +18,14 @@ function tile(label, value, unit = '', sub = '') {
         <span class="tile-value">${value}${unit ? html`<small>${unit}</small>` : ''}</span>${sub ? html`<span class="tile-sub">${sub}</span>` : ''}</div>`;
 }
 
+/** The id line under one end of an overheard packet. */
+function endId(x) {
+    if (x.kind === 'node' || x.kind === 'key') return x.id || '';
+    if (x.kind === 'guess' || x.kind === 'unknown') return x.hash ? `ID ${x.hash}…` : '';
+    if (x.kind === 'channel') return `channel ID ${x.hash}`;
+    return '';
+}
+
 function candidateList(target) {
     if (!target || typeof target !== 'object') return '';
     const names = Array.isArray(target.candidate_names) ? target.candidate_names : [];
@@ -26,6 +35,32 @@ function candidateList(target) {
         return html`${names.slice(0, 4).join(' / ')}${names.length > 4 ? ` +${names.length - 4}` : ''} <span class="faint num">(${conf}% sure)</span>`;
     }
     return html`<span class="mono">${target.hash || ''}</span>`;
+}
+
+/** One end of an overheard packet, spelled out: how it was identified and how surely. */
+function partyDetail(info) {
+    if (info.exact) {
+        return html`${info.name || html`<span class="faint">no name heard yet</span>`}
+            <span class="faint">· named by its key</span> <span class="mono faint">${info.key}</span>`;
+    }
+    const names = Array.isArray(info.candidate_names) ? info.candidate_names : [];
+    const count = n(info.candidates) || 0;
+    const best = info.name || names[0] || '';
+    const id = info.hash ? html`<span class="mono">${info.hash}</span>` : 'that';
+    if (count === 1 && best) return html`${best} <span class="faint">· the only known node with ID ${id}</span>`;
+    if (!count || !best) return html`<span class="faint">No known node has ID ${id}</span>`;
+    const sure = Math.round((n(info.confidence) || 0) * 100);
+    const others = names.filter((x) => x !== best).slice(0, 3);
+    return html`${best} <span class="faint num">(${sure}% sure)</span>
+        <span class="faint">· one of ${count} nodes with ID ${id}${others.length ? html`, with ${others.join(', ')}${count - 1 > others.length ? '…' : ''}` : ''}</span>`;
+}
+
+function overheardNote(p) {
+    const t = rawOf(p).payload_typename;
+    const what = t === 'ANON_REQ'
+        ? 'A login or information request that one node sent to another. It carries the caller\'s key, so the caller is certain; the node it is for is named by one byte, so that end is a best match.'
+        : `A ${t === 'RESPONSE' ? 'reply' : 'request'} that one node sent to another. Its content is encrypted and each end is named by one byte, so both names are best matches.`;
+    return `${what} This station overheard it being relayed and is neither end.`;
 }
 
 function typeSection(p, mounts) {
@@ -115,13 +150,12 @@ function typeSection(p, mounts) {
     }
 
     if (kind === 'routing') {
-        const t = r.payload_typename || '';
-        const sender = p.sender_node;
         const routing = (r.decoded && r.decoded.routing) || {};
-        return html`<dl class="kv">
-            ${row('Kind', packetSummary(p).split(' for ')[0].split(' about ')[0])}
-            ${p.target_node ? row(t === 'ANON_REQ' ? 'About' : 'Target', candidateList(p.target_node)) : ''}
-            ${sender ? row('Requested by', /^[0-9a-f]{12}$/.test(String(sender)) ? html`<span class="mono">${sender}</span>` : String(sender)) : ''}
+        const overheard = p.backend === 'meshcore' && (p.sender || p.target_node);
+        return html`${overheard ? html`<p class="muted">${overheardNote(p)}</p>` : ''}<dl class="kv">
+            ${row('Kind', packetTypeOf(p).label)}
+            ${overheard && p.sender ? row('From', partyDetail(p.sender)) : ''}
+            ${overheard && p.target_node ? row('To', partyDetail(p.target_node)) : ''}
             ${routing.errorReason ? row('Result', routing.errorReason === 'NONE' ? 'Delivered' : String(routing.errorReason)) : ''}
             ${r.route_typename ? row('Route type', String(r.route_typename)) : ''}
         </dl>`;
@@ -136,21 +170,29 @@ function render(body, p, ctx) {
     const r = rawOf(p);
     const sig = packetSignal(p);
     const hops = packetHops(p);
-    const type = packetType(p.port_name);
+    const type = packetTypeOf(p);
     const hasRoute = Array.isArray(p.route_hops) && p.route_hops.length > 0;
-    const senderIsNode = isNodeId(p.from_id);
+    const ends = packetParties(p);
+    // For an overheard packet the node worth opening or filtering by is its real sender,
+    // when the packet names one exactly.
+    const exact = ends && (ends.from.kind === 'node' || ends.from.kind === 'key') && ends.from.id ? ends.from : null;
+    const senderId = ends ? (exact ? exact.id : '') : p.from_id;
+    const senderName = ends ? (exact && exact.name) || '' : p.from_name;
+    const senderIsNode = isNodeId(senderId);
+    const heardBy = ends && p.device_id ? nodes.name(String(p.device_id).replace(/^meshcore:/, ''), '') : '';
 
     setHTML(body, html`
         <section class="drawer-section">
             <div class="pd-flow">
-                <div class="pd-end"><span class="section-title">From</span>${nodeRef(p.from_id, p.from_name, { cls: 'pd-name' })}
-                    <span class="mono faint truncate">${p.from_id}</span></div>
+                <div class="pd-end"><span class="section-title">From</span>${ends ? html`<span class="pd-name">${partyRef(ends.from)}</span>` : nodeRef(p.from_id, p.from_name, { cls: 'pd-name' })}
+                    <span class="mono faint truncate">${ends ? endId(ends.from) : p.from_id}</span></div>
                 <span class="pd-arrow" aria-hidden="true">${icon('arrow-right')}</span>
-                <div class="pd-end"><span class="section-title">To</span><span class="pd-name">${destRef(p)}</span>
-                    <span class="mono faint truncate">${p.to_id}</span></div>
+                <div class="pd-end"><span class="section-title">To</span><span class="pd-name">${ends ? partyRef(ends.to) : destRef(p)}</span>
+                    <span class="mono faint truncate">${ends ? endId(ends.to) : p.to_id}</span></div>
             </div>
             <dl class="kv">
                 ${row('Received', html`${fmtDateTime(p.timestamp)} <span class="faint">(${agoLong(p.timestamp)})</span>`)}
+                ${heardBy ? row('Heard by', heardBy) : ''}
                 ${row('Network', html`${backendBadge(p.backend)} <span class="mono faint">${readableDeviceId(p.device_id)}</span>`)}
                 ${row('Port', html`<span class="mono">${p.port_name}</span>`)}
                 ${row('Signal', sig.level ? signalHTML(p, { numbers: false }) : '')}
@@ -201,9 +243,9 @@ function render(body, p, ctx) {
             ok ? toast.ok('Packet JSON copied.') : toast.error('Copy failed.');
         } else if (act === 'filter') {
             ctx.closeDrawer();
-            router.go('live', { node: p.from_id });
+            router.go('live', { node: senderId });
         } else if (act === 'node') {
-            ctx.openNode(p.from_id, p.from_name);
+            ctx.openNode(senderId, senderName);
         }
     });
     return () => {
@@ -214,7 +256,7 @@ function render(body, p, ctx) {
 
 /** Open the packet detail drawer. ctx: { openNode, closeDrawer } */
 export function openPacket(p, ctx, { push = false } = {}) {
-    const type = packetType(p.port_name);
+    const type = packetTypeOf(p);
     const d = parseTs(p.timestamp);
     openDrawer({
         key: `pkt:${packetKey(p)}`,

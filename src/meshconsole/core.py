@@ -40,6 +40,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
+from meshconsole import memory
 from meshconsole.alerts import AlertManager
 from meshconsole.backend.base import MeshBackend, contacts_snapshot
 from meshconsole.config import DEFAULT_CONFIG_FILE, MeshConsoleConfig
@@ -120,6 +121,8 @@ class MeshtasticTool:
     def __init__(self, device_ip=None, serial_port=None, connection_type=None,
                  sender_filter=None, config_file=None,
                  web_enabled=False, verbose=False):
+        # Before any worker thread exists: see meshconsole.memory.
+        memory.limit_arenas()
         self.settings = MeshConsoleConfig(config_file)
         # The raw ConfigParser; the web layer reads [Security] etc. from it.
         self.config = self.settings.parser
@@ -742,6 +745,7 @@ class MeshtasticTool:
         if self._background_started:
             return
         self._background_started = True
+        memory.start()
         if preload:
             self._load_recent_packets_from_db()
 
@@ -779,6 +783,7 @@ class MeshtasticTool:
             signal.signal(signal.SIGINT, stop_listening)
             signal.signal(signal.SIGTERM, stop_listening)
 
+        memory.start()
         try:
             self._listen()
         except KeyboardInterrupt:

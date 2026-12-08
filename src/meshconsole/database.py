@@ -266,6 +266,11 @@ def _row_to_packet(row) -> dict:
 _PACKET_COLS = 'timestamp, from_id, to_id, port_name, payload, raw_packet, backend, device_id'
 
 
+# Sender IDs that stand for "no particular node": a channel, a broadcast, or
+# overheard MeshCore traffic that does not name its sender ("mc:mesh").
+PLACEHOLDER_NODE_IDS = frozenset({'mc:mesh', 'mc:unknown', 'channel', 'broadcast', 'self'})
+
+
 class DatabaseHandler:
     """Handles database operations in a thread-safe manner."""
 
@@ -280,6 +285,10 @@ class DatabaseHandler:
         ('idx_packets_from_ts', 'CREATE INDEX IF NOT EXISTS idx_packets_from_ts ON packets(from_id, timestamp DESC)'),
         ('idx_packets_to_ts', 'CREATE INDEX IF NOT EXISTS idx_packets_to_ts ON packets(to_id, timestamp DESC)'),
         ('idx_messages_to_ts', 'CREATE INDEX IF NOT EXISTS idx_messages_to_ts ON messages(to_id, timestamp DESC)'),
+        # "Newest packets of this type": without it SQLite collects every row of
+        # the type and sorts them, which takes seconds once a type holds a few
+        # hundred thousand packets.
+        ('idx_packets_port_ts', 'CREATE INDEX IF NOT EXISTS idx_packets_port_ts ON packets(port_name, timestamp DESC)'),
     )
 
     def __init__(self, db_file='meshtastic_messages.db'):
@@ -1224,21 +1233,56 @@ class DatabaseHandler:
             cur.execute(sql, params)
             return cur.fetchall()
 
+    # Port names only the MeshCore backend writes.  Meshtastic's are its
+    # protobuf port names, nearly all ending in _APP, which MeshCore never
+    # uses: a filter on one network can skip the other network's ports
+    # without reading a row.
+    _MESHCORE_ONLY_PORTS = frozenset({
+        'NODEINFO', 'TEXT_MESSAGE', 'TELEMETRY', 'ROUTING', 'TRACEROUTE', 'POSITION',
+        'ANON_REQ', 'GRP_DATA', 'GRP_TXT', 'CONTROL', 'ADVERT', 'ACK', 'PATH', 'RAW',
+    })
+
+    @classmethod
+    def _ports_wanted(cls, port_filter, backend=None):
+        """The port names a filter asks for, less those ``backend`` never writes.
+
+        Returns None when there is no port filter, and an empty list when the
+        filter can match nothing on that network.
+        """
+        if not port_filter:
+            return None
+        ports = list(dict.fromkeys(p.strip() for p in str(port_filter).split(',') if p.strip()))
+        if not ports:
+            return None
+        if backend == 'meshcore':
+            ports = [p for p in ports if not p.endswith('_APP')]
+        elif backend == 'meshtastic':
+            ports = [p for p in ports if p not in cls._MESHCORE_ONLY_PORTS]
+        return ports
+
     @staticmethod
-    def _packet_filter_conditions(port_filter, backend, device_id, include_dm):
-        """WHERE fragments + parameters shared by the filtered fetch and count."""
+    def _packet_filter_conditions(ports, backend, device_id, include_dm, port_exclude=None):
+        """WHERE fragments + parameters shared by the filtered fetch and count.
+
+        ``ports`` is a list of port names (see ``_ports_wanted``) or None.
+        """
         conditions = []
         params = []
 
-        if port_filter:
-            port_values = [p.strip() for p in str(port_filter).split(',') if p.strip()]
-            if len(port_values) == 1:
+        if port_exclude:
+            excluded = [p.strip() for p in str(port_exclude).split(',') if p.strip()]
+            if excluded:
+                conditions.append(f"port_name NOT IN ({','.join('?' * len(excluded))})")
+                params.extend(excluded)
+
+        if ports is not None:
+            if len(ports) == 1:
                 conditions.append('port_name = ?')
-                params.append(port_values[0])
-            elif port_values:
-                placeholders = ','.join('?' * len(port_values))
+                params.append(ports[0])
+            else:
+                placeholders = ','.join('?' * len(ports))
                 conditions.append(f'port_name IN ({placeholders})')
-                params.extend(port_values)
+                params.extend(ports)
 
         if backend and device_id:
             # Match by device_id OR by backend (for old packets without device_id)
@@ -1256,7 +1300,7 @@ class DatabaseHandler:
         return conditions, params
 
     def count_packets_filtered(self, node_filter=None, port_filter=None, backend=None,
-                               device_id=None, include_dm=True, cap=100000):
+                               device_id=None, include_dm=True, cap=100000, port_exclude=None):
         """Number of packets matching the same filters as
         ``fetch_packets_filtered``, counted up to ``cap``.
 
@@ -1264,7 +1308,10 @@ class DatabaseHandler:
         rows match (the count stops there so a huge table is never scanned).
         """
         cap = max(1, int(cap))
-        conditions, params = self._packet_filter_conditions(port_filter, backend, device_id, include_dm)
+        ports = self._ports_wanted(port_filter, backend)
+        if ports == []:
+            return 0, False
+        conditions, params = self._packet_filter_conditions(ports, backend, device_id, include_dm, port_exclude)
         if node_filter:
             conditions.insert(0, '(from_id = ? OR to_id = ?)')
             params = [node_filter, node_filter, *params]
@@ -1280,12 +1327,13 @@ class DatabaseHandler:
         return n, n >= cap
 
     def fetch_packets_filtered(self, node_filter=None, port_filter=None, limit=1000, backend=None,
-                               device_id=None, include_dm=True):
+                               device_id=None, include_dm=True, port_exclude=None):
         """Fetch packets from the database with optional filters.
 
         Args:
             node_filter: Only packets where from_id or to_id matches.
             port_filter: Only packets with this port_name (comma-separated for several).
+            port_exclude: Leave out packets with these port names (comma-separated).
             limit: Maximum number of packets (clamped to 1..5000).
             backend: Only packets from this backend.
             device_id: Only packets from this device.
@@ -1296,7 +1344,10 @@ class DatabaseHandler:
             List of packet dictionaries, newest first.
         """
         limit = clamp_limit(limit)
-        conditions, params = self._packet_filter_conditions(port_filter, backend, device_id, include_dm)
+        ports = self._ports_wanted(port_filter, backend)
+        if ports == []:
+            return []
+        conditions, params = self._packet_filter_conditions(ports, backend, device_id, include_dm, port_exclude)
         extra = (' AND ' + ' AND '.join(conditions)) if conditions else ''
 
         if node_filter:
@@ -1312,6 +1363,18 @@ class DatabaseHandler:
                 f') ORDER BY timestamp DESC LIMIT ?'
             )
             q_params = [node_filter, *params, limit, node_filter, *params, limit, limit]
+        elif ports and len(ports) > 1:
+            # One walk of (port_name, timestamp) per port, newest first, then
+            # the newest of those.  "port_name IN (...)" cannot be read in
+            # time order, so SQLite would fetch every packet of every listed
+            # type and sort them: seconds on a large log.
+            rest, rest_params = self._packet_filter_conditions(None, backend, device_id, include_dm, port_exclude)
+            rest_sql = (' AND ' + ' AND '.join(rest)) if rest else ''
+            walk = (f'SELECT * FROM (SELECT rowid AS rid, {_PACKET_COLS} FROM packets '
+                    f'WHERE port_name = ?{rest_sql} ORDER BY timestamp DESC LIMIT ?)')
+            sql = (f'SELECT {_PACKET_COLS}, rid FROM ({" UNION ALL ".join([walk] * len(ports))}) '
+                   f'ORDER BY timestamp DESC LIMIT ?')
+            q_params = [x for port in ports for x in (port, *rest_params, limit)] + [limit]
         else:
             where_clause = ' AND '.join(conditions) if conditions else '1=1'
             sql = (f'SELECT {_PACKET_COLS}, rowid FROM packets WHERE {where_clause} '
@@ -1806,8 +1869,11 @@ class DatabaseHandler:
                     params,
                 )
                 per_node = cur.fetchall()
-            nodes_last_hour = len(per_node)
             packets_last_hour = sum(cnt for _, cnt in per_node)
+            # Packets filed under a placeholder (overheard traffic whose
+            # sender nobody can name) count as traffic, not as a node.
+            per_node = [r for r in per_node if r[0] not in PLACEHOLDER_NODE_IDS]
+            nodes_last_hour = len(per_node)
             busiest_node, busiest_count = max(
                 per_node, key=lambda r: r[1], default=(None, 0))
             return {

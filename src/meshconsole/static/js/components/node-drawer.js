@@ -6,7 +6,7 @@ import { api } from '../lib/api.js';
 import { openDrawer, closeDrawer, toast, errorState } from '../lib/ui.js';
 import { nodes, nodeState, isNodeId } from '../lib/nodes.js';
 import { parseTs, fmtDateTime, fmtSmart, agoLong, fmtDuration } from '../lib/time.js';
-import { packetType, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf } from '../lib/packets.js';
+import { packetType, packetTypeOf, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf } from '../lib/packets.js';
 import { mountMiniMap } from './minimap.js';
 import { sparkCard } from './sparkline.js';
 import { router } from '../lib/router.js';
@@ -155,13 +155,13 @@ function renderDetail(body, d, ctx, drawer) {
         <section class="drawer-section">
             <h3 class="section-title">${icon('list')} Recent packets</h3>
             ${recent.length ? html`<ul class="nd-recent">${recent.map((p, i) => {
-                const ty = packetType(p.port_name);
+                const ty = packetTypeOf(p);
                 const out = p.from_id === d.id;
                 return html`<li><button type="button" class="nd-pkt" data-nd-pkt="${i}">
                     <span class="num faint">${fmtSmart(p.timestamp)}</span>
                     <span class="nd-dir ${out ? '' : 'in'}" data-tip="${out ? 'Sent by this node' : 'Addressed to this node'}">${icon(out ? 'arrow-up' : 'arrow-down')}</span>
                     <span class="badge badge-type">${ty.label}</span>
-                    <span class="truncate">${packetSummary(p)}</span></button></li>`;
+                    <span class="truncate">${packetSummary(p, { names: true })}</span></button></li>`;
             })}</ul>` : html`<p class="muted">No packets stored for this node.</p>`}
         </section>`);
 

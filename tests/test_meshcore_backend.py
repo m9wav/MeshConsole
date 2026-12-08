@@ -532,6 +532,41 @@ class TestSendOperations:
             thread.join(timeout=2)
             loop.close()
 
+    def _send_refused(self, backend, contacts=None):
+        """send_message against a radio that answers with an error, which the
+        library turns into KeyError('expected_ack')."""
+        loop = asyncio.new_event_loop()
+        backend._loop = loop
+        mock_mc = FakeMeshCore()
+        mock_mc.commands.send_msg_with_retry = AsyncMock(side_effect=KeyError('expected_ack'))
+        backend._meshcore = mock_mc
+        backend._connected = True
+        backend._contacts.update(contacts or {})
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            backend.send_message("mc:deadbeef1234", "Hello!")
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_refusal_for_a_node_that_is_not_a_contact_says_so(self, backend):
+        from meshconsole.errors import MeshtasticToolError, RecipientUnknownError
+        with pytest.raises(RecipientUnknownError) as caught:
+            self._send_refused(backend)
+        assert "not in this radio's contact list" in str(caught.value)
+        assert isinstance(caught.value, MeshtasticToolError)
+        assert caught.value.__cause__ is None and caught.value.__suppress_context__   # no library traceback
+
+    def test_refusal_for_a_known_contact_stays_a_fault(self, backend):
+        from meshconsole.errors import RecipientUnknownError
+        known = {"deadbeef1234": {"public_key": "deadbeef1234" + "00" * 26, "out_path_len": 2, "adv_name": "Known"}}
+        with pytest.raises(RuntimeError) as caught:
+            self._send_refused(backend, known)
+        assert not isinstance(caught.value, RecipientUnknownError)
+        assert "rejected send" in str(caught.value)
+
     def test_send_traceroute_strips_prefix(self, backend):
         loop = asyncio.new_event_loop()
         backend._loop = loop

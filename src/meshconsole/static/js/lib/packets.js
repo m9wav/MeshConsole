@@ -34,18 +34,50 @@ export function packetType(port) {
     return { label: label.charAt(0).toUpperCase() + label.slice(1), icon: 'radio', kind: 'other' };
 }
 
-/** Port names grouped for the "type" filter (value is what the server's port_filter expects). */
+/* What a MeshCore radio overhears is filed under a handful of port names; the
+ * payload type inside says what the packet really is. */
+const MESHCORE_KINDS = {
+    REQ: ['Request', 'corner-down-right'],
+    RESPONSE: ['Response', 'check'],
+    ANON_REQ: ['Info request', 'circle-help'],
+};
+
+/** packetType() for a whole packet: the same, made specific where the packet says more. */
+export function packetTypeOf(p) {
+    const type = packetType(p && p.port_name);
+    if (p && p.backend === 'meshcore' && type.kind === 'routing') {
+        const k = MESHCORE_KINDS[rawOf(p).payload_typename];
+        if (k) return { label: k[0], icon: k[1], kind: type.kind };
+    }
+    return type;
+}
+
+/** Port names grouped for the "type" filter. `value` is what goes in the address and, unless
+ *  `ports` says otherwise, what the server's port_filter expects.
+ *  `positions` asks the server for every packet that carries a position instead: Meshtastic
+ *  position packets and the MeshCore adverts that give coordinates. `exclude` leaves types
+ *  out: the requests, replies and path packets a MeshCore radio overhears in passing can be
+ *  most of the log. */
 export const TYPE_FILTERS = [
     { value: '', label: 'All types' },
+    { value: 'quiet', label: 'All but requests & routing', exclude: 'ROUTING,ROUTING_APP,ANON_REQ,GRP_DATA,TRACEROUTE,CONTROL' },
     { value: 'TEXT_MESSAGE_APP,TEXT_MESSAGE', label: 'Text messages' },
-    { value: 'POSITION_APP', label: 'Position' },
+    { value: 'POSITION_APP', label: 'Positions', positions: true },
     { value: 'NODEINFO_APP,NODEINFO', label: 'Node info / adverts' },
-    { value: 'TELEMETRY_APP', label: 'Telemetry' },
+    { value: 'TELEMETRY_APP', label: 'Telemetry', ports: 'TELEMETRY_APP,TELEMETRY' },
     { value: 'TRACEROUTE_APP,TRACEROUTE', label: 'Traceroute / paths' },
-    { value: 'ROUTING_APP,ROUTING', label: 'Routing' },
+    { value: 'ROUTING_APP,ROUTING', label: 'Requests / routing' },
     { value: 'ANON_REQ', label: 'Info requests' },
     { value: 'GRP_DATA', label: 'Group data' },
 ];
+
+/** Query parameters for a type-filter value. */
+export function typeFilterParams(value) {
+    const f = TYPE_FILTERS.find((t) => t.value === value);
+    if (f && f.positions) return { positions: '1' };
+    if (f && f.exclude) return { port_exclude: f.exclude };
+    return { port_filter: (f && f.ports) || value || '' };
+}
 
 /** Stable identity for keyed list diffing: the server's packet id when it sends one. */
 export function packetKey(p) {
@@ -113,20 +145,103 @@ export function destRef(p) {
     return nodeRef(to, p.to_name);
 }
 
-function targetText(t) {
-    if (!t) return '';
-    if (typeof t === 'string') return t;
-    if (t.candidates === 1 && t.name) return t.name;
-    if (Array.isArray(t.candidate_names) && t.candidate_names.length) {
-        return (t.confidence || 0) >= 0.5 ? t.candidate_names[0] : t.candidate_names.slice(0, 2).join(' / ');
+/* ── Who an overheard packet is from and for ──────────────────────────────
+ * A MeshCore radio hears packets that are passing by. They are encrypted, but
+ * each says a little about its two ends: one byte of each node's key, or for an
+ * info request the caller's whole key. The server turns that into `sender` and
+ * `target_node`; these helpers turn those into something to show. */
+
+const SURE = 0.5;       // below this a one-byte match is not worth naming
+
+function party(info) {
+    if (!info || typeof info !== 'object') return null;
+    if (info.exact) {
+        return info.name
+            ? { kind: 'node', id: info.node_id, name: info.name }
+            : { kind: 'key', id: info.node_id, key: String(info.key || '') };
     }
-    return t.name || t.hash || '';
+    const names = Array.isArray(info.candidate_names) ? info.candidate_names : [];
+    const count = num(info.candidates) || 0;
+    const name = info.name || names[0] || '';
+    if (count === 1 && name) return { kind: 'node', id: info.node_id || '', name };
+    if (name && (num(info.confidence) || 0) >= SURE) {
+        return { kind: 'guess', id: info.node_id || '', name, hash: String(info.hash || ''), count, confidence: num(info.confidence) || 0, names };
+    }
+    return { kind: 'unknown', hash: String(info.hash || ''), count, names };
 }
+
+/**
+ * { from, to } for a packet a MeshCore radio overheard, or null when the packet's own
+ * from/to are the truth (everything on Meshtastic, adverts, messages to this station).
+ * Each end is { kind: 'node'|'key'|'guess'|'unknown'|'channel', … }.
+ */
+export function packetParties(p) {
+    if (!p || p.backend !== 'meshcore') return null;
+    if (p.channel_hash && !isNodeId(p.from_id)) {
+        return { from: { kind: 'unknown', hash: '', count: 0, names: [] }, to: { kind: 'channel', hash: String(p.channel_hash) } };
+    }
+    const from = party(p.sender);
+    const to = party(p.target_node);
+    if (!from && !to) return null;
+    return { from: from || { kind: 'unknown', hash: '', count: 0, names: [] }, to: to || { kind: 'unknown', hash: '', count: 0, names: [] } };
+}
+
+function guessTip(x) {
+    const others = x.count > 1 ? `${x.count} known nodes share the ID ${x.hash}` : `matched from the ID ${x.hash}`;
+    return `Probably ${x.name}. The packet names its ends by one byte only; ${others} (${Math.round(x.confidence * 100)}% sure).`;
+}
+
+function unknownTip(x) {
+    if (!x.hash) return 'The packet does not say who sent it.';
+    const some = x.names.slice(0, 4).join(', ');
+    return x.count
+        ? `One of ${x.count} nodes whose ID starts ${x.hash}${some ? `: ${some}${x.count > 4 ? '…' : ''}` : ''}.`
+        : `A node whose ID starts ${x.hash}; none is known here yet.`;
+}
+
+/** One end of an overheard packet, as a fragment. */
+export function partyRef(x, { cls = '' } = {}) {
+    if (!x) return html`<span class="faint">unknown</span>`;
+    if (x.kind === 'node') return x.id ? nodeRef(x.id, x.name, { cls }) : html`<span class="${cls}">${x.name}</span>`;
+    if (x.kind === 'key') {
+        const short = `${x.key.slice(0, 8)}…`;
+        return html`<button type="button" class="node-ref node-key mono ${cls}" data-node-id="${x.id}" data-node-name="${x.id}"
+            data-tip="A node known only by its key (${x.key}). It has not been heard announcing a name.">${short}</button>`;
+    }
+    if (x.kind === 'guess') {
+        const mark = html`<span class="guess-mark" aria-hidden="true">?</span><span class="sr-only"> (probably)</span>`;
+        return x.id
+            ? html`<button type="button" class="node-ref node-guess ${cls}" data-node-id="${x.id}" data-node-name="${x.name}" data-tip="${guessTip(x)}">${x.name}${mark}</button>`
+            : html`<span class="node-guess ${cls}" data-tip="${guessTip(x)}">${x.name}${mark}</span>`;
+    }
+    if (x.kind === 'channel') return html`<span class="lv-chan faint" data-tip="A channel this station is not on (channel ID ${x.hash}).">${icon('hash')}${x.hash}</span>`;
+    return html`<span class="node-unknown faint" data-tip="${unknownTip(x)}">${x.hash ? html`<span class="mono">${x.hash}</span> ` : ''}unknown</span>`;
+}
+
+/** Plain name of one end, for sentences. '' when there is nothing worth saying. */
+export function partyText(x) {
+    if (!x) return '';
+    if (x.kind === 'node' || x.kind === 'guess') return x.name;
+    if (x.kind === 'key') return `${x.key.slice(0, 8)}…`;
+    return '';
+}
+
+const ADVERT_KINDS = { 1: 'Companion', 2: 'Repeater', 3: 'Room server', 4: 'Sensor' };
 
 const fx = (v, d = 1) => (num(v) === null ? null : num(v).toFixed(d));
 
-/** One-line plain-text summary for a list row. */
-export function packetSummary(p) {
+/** " · first relayed by X" for an overheard packet: the repeater nearest its sender. */
+function heardNear(p) {
+    const hops = Array.isArray(p.route_hops) ? p.route_hops : [];
+    if (!hops.length) return num(rawOf(p).path_len) === 0 ? ' · heard directly' : '';
+    const first = hops[0];
+    const sure = first && first.name && (first.candidates === 1 || (num(first.confidence) || 0) >= SURE);
+    return sure ? ` · first relayed by ${first.name}` : '';
+}
+
+/** One-line plain-text summary for a list row. `names` adds who an overheard packet is
+ *  from and for, for lists that have no sender and destination columns of their own. */
+export function packetSummary(p, { names = false } = {}) {
     const r = rawOf(p);
     const kind = packetType(p.port_name).kind;
     if (kind === 'text') return p.message || r.text || '(no text)';
@@ -137,8 +252,9 @@ export function packetSummary(p) {
     }
     if (kind === 'nodeinfo') {
         if (p.backend === 'meshcore') {
-            const name = p.from_name || String(p.payload || '').replace(/^ADVERT:\s*/, '');
-            return `${name}${hasCoords(p) ? ` · ${fmtCoord(p.latitude)}, ${fmtCoord(p.longitude)}` : ''}`;
+            // The sender column carries the name; say what it is and where.
+            const what = ADVERT_KINDS[num(r.adv_type)] || 'Advert';
+            return hasCoords(p) ? `${what} at ${fmtCoord(p.latitude)}, ${fmtCoord(p.longitude)}` : `${what}, no position given`;
         }
         const u = (r.decoded && r.decoded.user) || {};
         return [u.longName || p.from_name, u.shortName ? `(${u.shortName})` : '', u.hwModel ? `· ${u.hwModel}` : ''].filter(Boolean).join(' ');
@@ -169,17 +285,26 @@ export function packetSummary(p) {
     }
     if (kind === 'routing') {
         const t = r.payload_typename || '';
-        const target = targetText(p.target_node);
-        const sender = typeof p.sender_node === 'string' && !/^[0-9a-f]{12}$/.test(p.sender_node) ? p.sender_node : '';
-        const tail = `${target ? ' for ' + target : ''}${sender ? ' from ' + sender : ''}`;
-        if (t === 'REQ') return `Route request${tail}`;
-        if (t === 'RESPONSE') return `Route response${tail}`;
-        if (t === 'ANON_REQ') return `Info request${target ? ' about ' + target : ''}${sender ? ' from ' + sender : ''}`;
+        if (p.backend === 'meshcore' && (t === 'REQ' || t === 'RESPONSE' || t === 'ANON_REQ')) {
+            // Who and to whom are in the sender and destination columns.
+            const what = t === 'REQ' ? 'Request to a node' : t === 'RESPONSE' ? 'Reply to a request' : 'Login or info request';
+            if (names) {
+                const ends = packetParties(p);
+                const a = ends ? partyText(ends.from) : '';
+                const b = ends ? partyText(ends.to) : '';
+                const short = t === 'REQ' ? 'Request' : t === 'RESPONSE' ? 'Reply' : 'Login or info request';
+                if (a || b) return `${short}${a ? ` from ${a}` : ''}${b ? ` to ${b}` : ''}, overheard`;
+            }
+            return `${what}, overheard${heardNear(p)}`;
+        }
         if (p.backend !== 'meshcore') {
             const err = r.decoded && r.decoded.routing && r.decoded.routing.errorReason;
             return err && err !== 'NONE' ? `Routing error: ${err}` : 'Delivery acknowledgement';
         }
         return typeof p.payload === 'string' && p.payload ? p.payload : 'Routing';
+    }
+    if (p.backend === 'meshcore' && p.channel_hash && p.port_name === 'GRP_DATA') {
+        return `Data for a channel this station is not on, overheard${heardNear(p)}`;
     }
     const pl = typeof p.payload === 'string' ? p.payload : '';
     return pl && pl.length <= 80 && pl !== p.port_name ? pl : packetType(p.port_name).label;

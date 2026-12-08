@@ -45,8 +45,11 @@ from functools import wraps
 from flask import Flask, render_template, jsonify, Response, request, session
 from flask.sessions import SecureCookieSessionInterface
 
-from meshconsole.database import decode_raw_packet, is_dm_packet as _db_is_dm_packet, _TEXT_PORTS as _DM_TEXT_PORTS
-from meshconsole.errors import MeshtasticToolError, TracerouteBusyError, UnknownDeviceError
+from meshconsole.database import (
+    PLACEHOLDER_NODE_IDS, decode_raw_packet, is_dm_packet as _db_is_dm_packet, _TEXT_PORTS as _DM_TEXT_PORTS,
+)
+from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
+from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.models import BackendType
 
 logger = logging.getLogger(__name__)
@@ -849,6 +852,8 @@ def create_app(orchestrator):
             logger.error("cors_enabled = true but Flask-CORS is not installed")
 
     cache = ResponseCache(max_entries=96)
+    # Names of nodes that give their key in a request (see _caller_names).
+    caller_names = ResponseCache(max_entries=1024)
 
     def messages_generation():
         """Part of every chat cache key: changes when a message is stored, so a
@@ -946,6 +951,12 @@ def create_app(orchestrator):
             resp.status_code = 409
             resp.headers['Retry-After'] = '10'
             return resp
+        if isinstance(exc, RecipientUnknownError):
+            # An expected outcome, not a fault: say what would fix it.
+            logger.info(f"{what}: {exc}")
+            return jsonify({'success': False, 'unknown_recipient': True, 'error': (
+                "The radio can't message this node yet: it isn't in the radio's contact list. "
+                "A MeshCore node becomes a contact once this radio hears it advertise.")}), 409
         if isinstance(exc, ConnectionError):
             logger.warning(f"{what}: radio unavailable: {exc}")
             return jsonify({'success': False, 'error': 'The radio is not connected right now'}), 503
@@ -1392,6 +1403,16 @@ def create_app(orchestrator):
         Only top-level keys are added; nested structures are shared with
         the live feed and must not be modified.
         """
+        # One name lookup for all the callers on the page that give their key.
+        callers = set()
+        for packet in packets:
+            raw = packet.get('raw_packet')
+            if packet.get('backend') == 'meshcore' and isinstance(raw, dict):
+                prefix = sender_prefix(raw)
+                if prefix:
+                    callers.add(f'mc:{prefix}')
+        names = _caller_names(callers) if callers else {}
+
         for packet in packets:
             raw = packet.get('raw_packet')
             if not isinstance(raw, dict):
@@ -1417,11 +1438,65 @@ def create_app(orchestrator):
             if packet.get('backend') != 'meshcore':
                 continue
             try:
-                _enrich_meshcore_route(packet, raw)
+                _enrich_meshcore_route(packet, raw, names)
             except Exception as e:
                 logger.debug(f"Route enrichment skipped: {e}")
 
-    def _enrich_meshcore_route(packet, raw):
+    def _hash_party(hash_hex, nearby):
+        """Best guess at the node behind a one-byte hash, as a dict.
+
+        ``nearby`` is the start of the packet's path: the route decoder weighs
+        the candidates by who is known to neighbour those hops.
+        """
+        info = {'hash': hash_hex, 'name': None, 'candidates': 0, 'confidence': 0}
+        hops = orchestrator.decode_route(hash_hex + nearby, 1)
+        if not hops:
+            return info
+        hop = hops[0]
+        count = hop.get('candidates') or 0
+        names = hop.get('candidate_names') or []
+        if count == 1:
+            info.update(name=names[0] if names else hop.get('name'), candidates=1,
+                        confidence=hop.get('confidence', 1.0))
+        elif count > 1:
+            info.update(name=hop.get('name'), candidates=count,
+                        confidence=hop.get('confidence', 0.3), candidate_names=names)
+        if hop.get('node_id'):
+            info['node_id'] = hop['node_id']
+        return info
+
+    def _key_party(key_hex, names):
+        """The node a full public key names: exact, whether or not we know it."""
+        prefix = key_hex[:12]
+        node_id = f'mc:{prefix}'
+        name = names.get(node_id)
+        if name is None:
+            name = _caller_names([node_id]).get(node_id)
+        return {'key': prefix, 'node_id': node_id, 'exact': True, 'candidates': 1,
+                'confidence': 1.0, 'name': name if name and name != node_id and name != prefix else None}
+
+    def _caller_names(node_ids):
+        """Names for MeshCore node ids, remembered for a few minutes so a page
+        of requests from the same few callers costs one lookup each."""
+        found, missing = {}, []
+        for node_id in node_ids:
+            hit = caller_names.get(node_id, ttl=300)
+            if hit is None:
+                missing.append(node_id)
+            else:
+                found[node_id] = hit
+        if missing:
+            try:
+                resolved = orchestrator.resolve_node_names_bulk(missing)
+            except Exception:
+                resolved = {}
+            for node_id in missing:
+                name = resolved.get(node_id) or node_id
+                caller_names.set(node_id, name)
+                found[node_id] = name
+        return found
+
+    def _enrich_meshcore_route(packet, raw, names=None):
         path = raw.get('path', '')
         if not isinstance(path, str):
             path = ''
@@ -1429,60 +1504,35 @@ def create_app(orchestrator):
         if path and len(path) >= 4:
             packet['route_hops'] = orchestrator.decode_route(path, hash_size)
 
-        # Routing target / sender, from the first bytes of the payload:
-        # byte 0 = target hash; byte 1 = sender hash (REQ/RESPONSE) or
-        # bytes 1-32 = sender public key (ANON_REQ).
-        pkt_payload = raw.get('pkt_payload', '')
-        ptype = raw.get('payload_typename', '')
-        if ptype not in ('REQ', 'RESPONSE', 'ANON_REQ') or not isinstance(pkt_payload, str) or len(pkt_payload) < 2:
+        # Who it is from and for.  These are packets the radio overheard, so
+        # the stored sender is at best a placeholder; the first bytes of the
+        # payload say more (see meshcore_rx).
+        parties = rx_parties(raw)
+        if not parties:
+            return
+        nearby = path[:hash_size * 2 * 3]            # up to three RX hops for context
+
+        if parties.get('channel_hash'):
+            packet['channel_hash'] = parties['channel_hash']
             return
 
-        nearby = path[:hash_size * 2 * 3]            # up to three RX hops for context
-        target_hops = orchestrator.decode_route(pkt_payload[:2] + nearby, 1)
-        target_info = {'name': None, 'candidates': 0, 'confidence': 0}
-        if target_hops:
-            hop = target_hops[0]
-            if hop['candidates'] == 1:
-                target_info = {
-                    'name': hop['candidate_names'][0],
-                    'candidates': 1,
-                    'confidence': hop.get('confidence', 1.0),
-                }
-            elif hop['candidates'] > 1:
-                target_info = {
-                    'name': hop.get('name'),
-                    'candidates': hop['candidates'],
-                    'confidence': hop.get('confidence', 0.3),
-                    'candidate_names': hop.get('candidate_names', []),
-                }
-            if hop.get('node_id'):
-                target_info['node_id'] = hop['node_id']
+        target = _hash_party(parties['dest_hash'], nearby)
+        packet['target_node'] = target
 
-        sender_info = None
-        if ptype == 'ANON_REQ' and len(pkt_payload) >= 66:
-            sender_prefix = pkt_payload[2:66].lower()[:12]
-            for b in orchestrator.backends:
-                if b.backend_type.value != 'meshcore':
-                    continue
-                for pfx, contact in contacts_of(b):
-                    full_key = (contact.get('_full_pub_key', '') or '').lower()
-                    if full_key and full_key[:12] == sender_prefix:
-                        sender_info = contact.get('adv_name', '') or pfx
-                        break
-                if sender_info:
-                    break
-            if not sender_info:
-                sender_info = sender_prefix
-        elif ptype in ('REQ', 'RESPONSE') and len(pkt_payload) >= 4:
-            s_hops = orchestrator.decode_route(pkt_payload[2:4].lower() + nearby, 1)
-            if s_hops and s_hops[0]['candidates'] >= 1:
-                hop = s_hops[0]
-                if hop['candidates'] == 1 or hop.get('confidence', 0) >= 0.5:
-                    sender_info = hop.get('name') or hop['candidate_names'][0]
-
-        packet['target_node'] = target_info
-        if sender_info:
-            packet['sender_node'] = sender_info
+        sender = None
+        if parties.get('src_key'):
+            sender = _key_party(parties['src_key'], names or {})
+        elif parties.get('src_hash'):
+            sender = _hash_party(parties['src_hash'], nearby)
+        if not sender:
+            return
+        packet['sender'] = sender
+        # The plain-text form older clients read: a name when we are fairly
+        # sure of one, the key prefix for a caller we cannot name.
+        if sender.get('exact'):
+            packet['sender_node'] = sender.get('name') or sender['key']
+        elif sender.get('name') and (sender.get('candidates') == 1 or sender.get('confidence', 0) >= 0.5):
+            packet['sender_node'] = sender['name']
 
     def _name_packets(packets):
         ids = set()
@@ -1531,37 +1581,65 @@ def create_app(orchestrator):
                     packet['to_name'] = name
         return packets
 
+    # Packets that say where a node is.  Meshtastic sends positions as their
+    # own packet type; a MeshCore node gives its position in its advert.
+    _POSITION_PORTS = 'POSITION_APP,POSITION,NODEINFO'
+
+    def _has_position(packet):
+        lat, lon = packet.get('latitude'), packet.get('longitude')
+        return (isinstance(lat, (int, float)) and isinstance(lon, (int, float))
+                and not isinstance(lat, bool) and (lat != 0 or lon != 0))
+
+    def _position_packets(want, **filters):
+        """The newest ``want`` packets that carry a position, on either network.
+
+        An advert without coordinates is not a position, and whether it has
+        any is only known once it is decoded, so a few more rows are read
+        than are wanted and the read is widened if that was not enough.
+        """
+        fetch = min(5000, want + max(20, want // 4))
+        while True:
+            rows = db.fetch_packets_filtered(port_filter=_POSITION_PORTS, limit=fetch, **filters)
+            kept = [p for p in rows if p.get('port_name') != 'NODEINFO' or _has_position(p)]
+            if len(kept) >= want or len(rows) < fetch or fetch >= 5000:
+                return kept
+            fetch = min(5000, fetch * 2)
+
     @app.route('/packets')
     def get_packets():
         max_packets = max(1, int(orchestrator.max_packets_memory))
         limit = int_arg('limit', min(max_packets, 1000), 1, 1000)
         offset = int_arg('offset', 0, 0, 100000)
         port_filter = str_arg('port_filter', 256)
+        port_exclude = str_arg('port_exclude', 256)
         node_filter = str_arg('node_filter')
         backend_filter = backend_arg()
         device_filter = str_arg('device_id')
         unique_locations = request.args.get('unique_locations', '') == '1'
+        # positions=1: every packet that carries a position, whichever network
+        # it came from (port_filter=POSITION_APP alone is Meshtastic only).
+        positions = request.args.get('positions', '') == '1' and not unique_locations
         authed = is_authenticated()
 
-        filtered = bool(node_filter or port_filter or unique_locations or backend_filter or device_filter)
+        filtered = bool(node_filter or port_filter or port_exclude or unique_locations or positions
+                        or backend_filter or device_filter)
+        if positions:
+            port_filter = _POSITION_PORTS
         if filtered:
-            effective_ports = 'POSITION_APP,NODEINFO_APP,NODEINFO' if unique_locations else (port_filter or None)
-            db_limit = max_packets if unique_locations else (offset + limit)
-            packets = db.fetch_packets_filtered(
-                node_filter=node_filter or None,
-                port_filter=effective_ports,
-                limit=db_limit,
-                backend=backend_filter,
-                device_id=device_filter or None,
-                include_dm=authed,
-            )
-            if unique_locations:
+            scope = dict(node_filter=node_filter or None, backend=backend_filter,
+                         device_id=device_filter or None, include_dm=authed,
+                         port_exclude=port_exclude or None)
+            if positions:
+                packets = _position_packets(offset + limit, **scope)
+            elif unique_locations:
                 seen = {}
-                for packet in packets:
-                    lat, lon = packet.get('latitude'), packet.get('longitude')
-                    if lat is not None and lon is not None:
-                        seen.setdefault((round(lat, 5), round(lon, 5)), packet)
+                for packet in db.fetch_packets_filtered(port_filter=_POSITION_PORTS, limit=max_packets, **scope):
+                    if _has_position(packet):
+                        seen.setdefault((round(packet['latitude'], 5), round(packet['longitude'], 5)), packet)
                 packets = list(seen.values())
+            else:
+                packets = db.fetch_packets_filtered(port_filter=port_filter or None,
+                                                    limit=offset + limit, **scope)
         else:
             packets = _live_packets()
 
@@ -1574,13 +1652,14 @@ def create_app(orchestrator):
         counter = getattr(db, 'count_packets_filtered', None)
         if filtered and not unique_locations and counter:
             # How many rows match in all, not just how many were fetched.
-            count_key = f"pkt-count:{node_filter}:{port_filter}:{backend_filter}:{device_filter}:{int(authed)}"
+            count_key = (f"pkt-count:{node_filter}:{port_filter}:{port_exclude}:{backend_filter}:"
+                         f"{device_filter}:{int(authed)}")
             cached_count = cache.get(count_key, ttl=20)
             if cached_count is None:
                 cached_count = counter(
                     node_filter=node_filter or None, port_filter=port_filter or None,
                     backend=backend_filter, device_id=device_filter or None,
-                    include_dm=authed, cap=100000)
+                    include_dm=authed, cap=100000, port_exclude=port_exclude or None)
                 cache.set(count_key, cached_count)
             total, total_capped = max(cached_count[0], total), bool(cached_count[1])
 
@@ -1722,7 +1801,7 @@ def create_app(orchestrator):
                 nid = node['id']
                 if nid in local_ids:
                     continue        # that's us, not a peer
-                if nid in ('channel', 'broadcast', 'self', 'mc:unknown', 'mc:mesh'):
+                if nid in PLACEHOLDER_NODE_IDS:
                     continue
                 if nid.startswith('mc:') and nid[3:].isdigit():
                     continue        # packet-hash artefacts

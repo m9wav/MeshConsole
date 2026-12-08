@@ -22,6 +22,8 @@ from typing import Optional, Callable
 
 from meshconsole.models import BackendType, ConnectionType, UnifiedPacket, UnifiedNode
 from meshconsole.backend.base import MeshBackend
+from meshconsole.errors import RecipientUnknownError
+from meshconsole.meshcore_rx import UNKNOWN_SENDER, sender_prefix
 
 # How long RX_LOG_DATA signal/path data stays attributable to the event that
 # follows it.  The companion radio emits RX_LOG_DATA immediately before the
@@ -328,7 +330,7 @@ class MeshCoreBackend(MeshBackend):
         elif isinstance(dest, str) and len(dest) >= 64:
             logger.debug(f"Sending to {prefix} via full pubkey ({dest[:12]}...)")
         else:
-            logger.warning(f"Sending to {prefix} with hex prefix only — full key unknown, may fail")
+            logger.info(f"Sending to {prefix} by key prefix: it is not a contact of this radio, so the radio may refuse")
 
         future = asyncio.run_coroutine_threadsafe(
             self._meshcore.commands.send_msg_with_retry(dest, message),
@@ -338,6 +340,12 @@ class MeshCoreBackend(MeshBackend):
             result = future.result(timeout=30)
         except KeyError as e:
             if str(e) == "'expected_ack'":
+                # The radio answered with an error instead of an ACK code.  When
+                # all we could give it was a key prefix, the reason is that the
+                # node is not among its contacts.
+                if not isinstance(dest, dict) and not full_key:
+                    raise RecipientUnknownError(
+                        f"{destination} is not in this radio's contact list") from None
                 raise RuntimeError(
                     f"Device rejected send to {destination} (unknown contact, no path, or queue full)"
                 ) from e
@@ -1095,15 +1103,18 @@ class MeshCoreBackend(MeshBackend):
         if adv_key:
             from_prefix = adv_key[:12]
             from_name = adv_name or self._resolve_contact_name(from_prefix)
-        elif payload_type in ("TRACE", "PATH"):
-            # Trace/path packets are floods — we don't know the originator
-            from_prefix = "mesh"
-            from_name = "Mesh Network"
         else:
-            from_prefix = self._local_pub_key[:12] if self._local_pub_key else "unknown"
-            from_name = adv_name or self._resolve_contact_name(from_prefix)
-            if not adv_name and from_name == from_prefix:
-                from_name = self._device_name or "Local"
+            # Everything else here is a packet this radio overheard on its way
+            # across the mesh: the radio is neither end of it.  An ANON_REQ
+            # carries its sender's public key; the other types name nobody
+            # exactly (the web layer offers a best guess from their one-byte
+            # hashes), so they are filed under the mesh as a whole.
+            from_prefix = sender_prefix(payload)
+            if from_prefix:
+                from_name = self._resolve_contact_name(from_prefix)
+            else:
+                from_prefix = UNKNOWN_SENDER
+                from_name = "Mesh Network"
 
         port_map = {
             "ADVERT": "NODEINFO",
@@ -1115,9 +1126,11 @@ class MeshCoreBackend(MeshBackend):
         }
         port_name = port_map.get(payload_type, payload_type or "RAW")
 
-        # Enrich payload with coordinates from contacts cache if not already present
+        # An advert that leaves its coordinates out gets the ones its node last
+        # gave.  Only adverts: a request carries no position, and its caller's
+        # last known one would be passed off as part of the packet.
         enriched = dict(payload)
-        if not enriched.get("adv_lat") and from_prefix and from_prefix in self._contacts:
+        if adv_key and not enriched.get("adv_lat") and from_prefix in self._contacts:
             contact = self._contacts[from_prefix]
             if contact.get("adv_lat"):
                 enriched["adv_lat"] = contact["adv_lat"]

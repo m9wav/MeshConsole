@@ -1,6 +1,7 @@
 """Tests for database retention (batched pruning, keep-set, size cap,
 space reclamation) and the v4 per-node / info read APIs."""
 
+import contextlib
 import os
 import sqlite3
 import threading
@@ -369,7 +370,78 @@ class TestMigrationSafety:
         with db.lock:
             db.cursor.execute("SELECT name FROM sqlite_master WHERE type='index'")
             names = {r[0] for r in db.cursor.fetchall()}
-        assert {'idx_packets_from_ts', 'idx_packets_to_ts', 'idx_messages_to_ts'} <= names
+        assert {'idx_packets_from_ts', 'idx_packets_to_ts', 'idx_messages_to_ts', 'idx_packets_port_ts'} <= names
+
+    @pytest.mark.parametrize('ports,kwargs', [
+        ('POSITION_APP', {}),
+        ('POSITION_APP,POSITION,NODEINFO', {}),
+        ('ROUTING,ROUTING_APP,TRACEROUTE,TRACEROUTE_APP', {'include_dm': False}),
+        ('POSITION_APP,NODEINFO', {'port_exclude': 'ROUTING'}),
+    ])
+    def test_newest_of_a_type_is_read_in_order_not_sorted(self, db, monkeypatch, ports, kwargs):
+        """"The newest packets of these types" must walk an index newest
+        first, however many packets of the types there are: collecting and
+        sorting them all takes seconds on a large log."""
+        for i in range(300):
+            db.log_packet(pkt(ts(i), port=('POSITION_APP', 'NODEINFO', 'ROUTING', 'TELEMETRY_APP')[i % 4]))
+        ran = []
+        real = db._reader
+
+        @contextlib.contextmanager
+        def recording():
+            with real() as cur:
+                class Recorder:
+                    def execute(self, sql, params=()):
+                        ran.append((sql, list(params)))
+                        return cur.execute(sql, params)
+
+                    def __getattr__(self, name):
+                        return getattr(cur, name)
+                yield Recorder()
+
+        monkeypatch.setattr(db, '_reader', recording)
+        assert db.fetch_packets_filtered(port_filter=ports, limit=60, **kwargs)
+        (sql, params), = ran
+        with real() as cur:
+            cur.execute('EXPLAIN QUERY PLAN ' + sql, params)
+            plan = [(r[1], r[3]) for r in cur.fetchall()]          # (parent step, what it does)
+        walks = [(parent, step) for parent, step in plan if 'packets' in step]
+        assert len(walks) == len(ports.split(',')), plan
+        assert all('idx_packets_port_ts (port_name=?)' in step for _, step in walks), plan
+        # No walk is followed by a sort of the rows it read.  (Merging the
+        # walks sorts their output, which is at most ``limit`` rows each.)
+        sorted_walks = {parent for parent, step in plan if 'TEMP B-TREE' in step} & {parent for parent, _ in walks}
+        assert not sorted_walks, plan
+
+    def test_several_types_come_back_merged_newest_first(self, db):
+        for i in range(40):
+            db.log_packet(pkt(ts(i), port=('POSITION_APP', 'NODEINFO', 'ROUTING')[i % 3], payload=str(i)))
+        got = db.fetch_packets_filtered(port_filter='POSITION_APP, NODEINFO ,POSITION_APP', limit=10)
+        assert [int(p['payload']) for p in got] == [i for i in range(40) if i % 3 != 2][:10]
+        assert len({p['id'] for p in got}) == 10
+        everything = db.fetch_packets_filtered(port_filter='POSITION_APP,NODEINFO', limit=1000)
+        assert len(everything) == 27
+        assert db.count_packets_filtered(port_filter='POSITION_APP,NODEINFO') == (27, False)
+
+    def test_a_network_filter_skips_the_other_networks_types(self, db, monkeypatch):
+        db.log_packet(pkt(ts(3), port='POSITION_APP'))
+        db.log_packet(pkt(ts(2), port='NODEINFO', backend='meshcore'))
+        db.log_packet(pkt(ts(1), port='ATAK_PLUGIN'))
+        both = 'POSITION_APP,POSITION,NODEINFO'
+        assert [p['port_name'] for p in db.fetch_packets_filtered(port_filter=both)] == ['NODEINFO', 'POSITION_APP']
+        assert [p['port_name'] for p in db.fetch_packets_filtered(port_filter=both, backend='meshcore')] == ['NODEINFO']
+        assert [p['port_name'] for p in db.fetch_packets_filtered(port_filter=both, backend='meshtastic')] == ['POSITION_APP']
+        assert db.count_packets_filtered(port_filter=both, backend='meshcore') == (1, False)
+        # A Meshtastic port name that does not end in _APP is still Meshtastic's.
+        assert len(db.fetch_packets_filtered(port_filter='ATAK_PLUGIN', backend='meshtastic')) == 1
+
+        # Nothing on that network can match: answered without a query.
+        def no_query():
+            raise AssertionError('the database was read')
+        monkeypatch.setattr(db, '_reader', no_query)
+        assert db.fetch_packets_filtered(port_filter='POSITION_APP,NODEINFO_APP', backend='meshcore') == []
+        assert db.fetch_packets_filtered(port_filter='NODEINFO,ANON_REQ', backend='meshtastic') == []
+        assert db.count_packets_filtered(port_filter='POSITION_APP', backend='meshcore') == (0, False)
 
     def test_lazy_indexes_deferred_on_large_db(self, tmp_path, monkeypatch):
         path = str(tmp_path / 'big.db')
@@ -699,3 +771,22 @@ def test_raw_packet_roundtrip_through_prune(db):
     rows = db.fetch_packets()
     assert len(rows) == 1 and len(rows[0]) == 8
     assert decode_raw_packet(rows[0][5]) == {'k': 'v' * 500}
+
+
+class TestNetworkHealthCountsNodesNotPlaceholders:
+    def test_overheard_traffic_is_traffic_but_not_a_node(self, db):
+        for i in range(9):
+            db.log_packet(pkt(ts(minutes=i + 1), from_id='mc:mesh', port='ROUTING', backend='meshcore'))
+        for i in range(3):
+            db.log_packet(pkt(ts(minutes=i + 1), from_id='mc:aaaaaaaaaaaa', port='NODEINFO', backend='meshcore'))
+        db.log_packet(pkt(ts(minutes=2), from_id='!aaaa0001', port='POSITION_APP'))
+        health = db.fetch_network_health()
+        assert health['packets_last_hour'] == 13
+        assert health['nodes_last_hour'] == 2
+        assert (health['busiest_node'], health['busiest_count']) == ('mc:aaaaaaaaaaaa', 3)
+
+    def test_only_placeholder_traffic_names_no_busiest_node(self, db):
+        db.log_packet(pkt(ts(minutes=1), from_id='mc:mesh', port='ROUTING', backend='meshcore'))
+        health = db.fetch_network_health()
+        assert health['busiest_node'] is None and health['nodes_last_hour'] == 0 and health['packets_last_hour'] == 1
+
