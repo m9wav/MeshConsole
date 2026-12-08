@@ -317,7 +317,8 @@ class TestShellAndHeaders:
             resp = client.get(path)
             csp = resp.headers['Content-Security-Policy']
             assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
-            assert 'https://*.tile.openstreetmap.org' in csp
+            img_src = next(d.split() for d in csp.split(';') if d.strip().startswith('img-src'))
+            assert 'https://tile.openstreetmap.org' in img_src        # the map tiles' address
             assert resp.headers['X-Content-Type-Options'] == 'nosniff'
             assert resp.headers['X-Frame-Options'] == 'DENY'
             assert resp.headers['Referrer-Policy'] == 'same-origin'

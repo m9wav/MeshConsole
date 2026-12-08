@@ -31,10 +31,21 @@ export function loadD3() {
     return loadScript(vendor('d3/d3.min.js'), 'd3');
 }
 
-export const TILE_URL = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+// OpenStreetMap's tile usage policy (https://operations.osmfoundation.org/policies/tiles/)
+// asks for exactly this address, visible attribution, and a Referer on every
+// tile request.  Browsers that look like browsers and send none are answered
+// with a "403 Access blocked" picture in place of the map.
+export const TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
 export const TILE_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>';
+// The dashboard's own pages are served with `Referrer-Policy: same-origin`,
+// which sends other sites nothing.  Tiles are the one exception: they carry the
+// dashboard's address (scheme and host only, never the page), set per image so
+// the page-wide rule stays strict for everything else.
+export const TILE_REFERRER_POLICY = 'strict-origin-when-cross-origin';
 
 /** Add the standard OSM base layer to a Leaflet map (themed via CSS filter in dark mode). */
 export function addBaseLayer(L, map) {
-    return L.tileLayer(TILE_URL, { maxZoom: 19, attribution: TILE_ATTRIBUTION, subdomains: 'abc' }).addTo(map);
+    return L.tileLayer(TILE_URL, {
+        maxZoom: 19, attribution: TILE_ATTRIBUTION, referrerPolicy: TILE_REFERRER_POLICY,
+    }).addTo(map);
 }

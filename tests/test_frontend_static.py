@@ -11,11 +11,16 @@ Content-Security-Policy can hold.  These tests do, without a browser:
 * every file ``index.html`` references, every relative ES-module import, every
   ``/static/...`` path in a script and every ``url()`` / ``@import`` in a
   stylesheet resolves to a file that is really there;
-* ``static/sw.js`` still has the version placeholder the server stamps.
+* ``static/sw.js`` still has the version placeholder the server stamps;
+* every module parses (one stray bracket stops the whole interface from
+  starting, and nothing else here would notice).
 """
 
+import json
 import os
 import re
+import shutil
+import subprocess
 from html.parser import HTMLParser
 
 import pytest
@@ -75,6 +80,7 @@ def _static_file_exists(url):
 
 
 JS_FILES = _files(JS, '.js')
+NODE = shutil.which('node')         # present in CI; tests that need it are skipped without it
 CSS_FILES = _files(CSS, '.css')
 
 
@@ -223,6 +229,15 @@ class TestModules:
             assert hit is None, (f"{_rel(path)} writes HTML directly ({hit.group(0)!r}); "
                                  f"use html`` + setHTML from lib/dom.js so everything is escaped")
 
+    @pytest.mark.skipif(NODE is None, reason='Node.js is not installed')
+    @pytest.mark.parametrize('path', JS_FILES, ids=_rel)
+    def test_module_parses(self, path):
+        """A syntax error in any one module leaves the page blank."""
+        with open(path, 'rb') as source:
+            done = subprocess.run([NODE, '--input-type=module', '--check'], stdin=source,
+                                  capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, f"{_rel(path)} does not parse:\n{done.stderr[:600]}"
+
     def test_dom_js_is_where_inner_html_lives(self):
         assert re.search(r'\.innerHTML\s*=', _read(DOM_JS))
 
@@ -351,3 +366,69 @@ class TestMaps:
         assert "maps: mapsOn ? '1' : ''" in source                         # the choice lives in the address
         assert ".lv-map'" in source or '.lv-map' in source
 
+
+
+    # OpenStreetMap answers a browser that breaks its tile usage policy with a
+    # "403 Access blocked" picture in place of every tile.  The policy
+    # (https://operations.osmfoundation.org/policies/tiles/) asks for one exact
+    # address and for a Referer on tile requests; the page-wide
+    # ``Referrer-Policy: same-origin`` sends none, so the tiles ask for their own.
+
+    # Values of ``referrerpolicy`` that send a Referer to another site.
+    _SENDS_A_REFERER = {'no-referrer-when-downgrade', 'origin', 'origin-when-cross-origin',
+                        'strict-origin', 'strict-origin-when-cross-origin'}
+
+    def _libs(self):
+        return _strip_js_comments(_read(os.path.join(JS, 'lib', 'libs.js')))
+
+    def test_tiles_come_from_the_address_the_policy_names(self):
+        url = re.search(r"TILE_URL = '([^']+)'", self._libs()).group(1)
+        assert url == 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+
+    def test_tile_host_is_allowed_by_the_content_security_policy(self):
+        from meshconsole.web import CONTENT_SECURITY_POLICY
+        url = re.search(r"TILE_URL = '([^']+)'", self._libs()).group(1)
+        host = re.match(r'(https://[^/]+)/', url).group(1)
+        img_src = next(d.split() for d in CONTENT_SECURITY_POLICY.split(';') if d.strip().startswith('img-src'))
+        assert host in img_src, f"{host} is not in img-src, so the browser would refuse every tile"
+
+    def test_tiles_send_a_referer(self):
+        source = self._libs()
+        policy = re.search(r"TILE_REFERRER_POLICY = '([^']+)'", source).group(1)
+        assert policy in self._SENDS_A_REFERER
+        layer = re.search(r'L\.tileLayer\((.*?)\)\.addTo', source, flags=re.S).group(1)
+        assert 'referrerPolicy: TILE_REFERRER_POLICY' in layer
+        assert 'attribution: TILE_ATTRIBUTION' in layer
+        assert 'subdomains' not in layer            # the a/b/c hosts are not the policy's address
+
+    @pytest.mark.skipif(NODE is None, reason='Node.js is not installed')
+    def test_the_tile_layer_is_made_with_those_settings(self):
+        """Run the real function against a stand-in for Leaflet and read what it asked for."""
+        script = (
+            "import { pathToFileURL } from 'node:url';"
+            "const m = await import(pathToFileURL(process.argv[1]).href);"
+            "const seen = {};"
+            "const L = { tileLayer: (url, options) => { seen.url = url; seen.options = options;"
+            " return { addTo: (map) => { seen.map = map; return 'layer'; } }; } };"
+            "seen.returned = m.addBaseLayer(L, 'the map');"
+            "console.log(JSON.stringify(seen));"
+        )
+        done = subprocess.run([NODE, '--input-type=module', '-e', script, os.path.join(JS, 'lib', 'libs.js')],
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr[:600]
+        seen = json.loads(done.stdout)
+        assert seen['url'] == 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+        assert seen['options']['referrerPolicy'] in self._SENDS_A_REFERER
+        assert 'openstreetmap.org/copyright' in seen['options']['attribution']
+        assert 'subdomains' not in seen['options']
+        assert seen['map'] == 'the map' and seen['returned'] == 'layer'
+
+    def test_the_map_library_honours_the_referrer_option(self):
+        """Leaflet sets it on each tile image from 1.9; an older copy would ignore it."""
+        leaflet = _read(os.path.join(STATIC, 'vendor', 'leaflet', 'leaflet.js'))
+        assert re.search(r'\.referrerPolicy\s*=\s*this\.options\.referrerPolicy', leaflet)
+
+    def test_every_map_uses_the_one_tile_layer(self):
+        """A tile layer made anywhere else would go out without the Referer."""
+        makers = [_rel(path) for path in JS_FILES if 'tileLayer(' in _strip_js_comments(_read(path))]
+        assert makers == [os.path.join('static', 'js', 'lib', 'libs.js')]
