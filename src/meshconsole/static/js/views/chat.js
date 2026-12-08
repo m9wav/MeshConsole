@@ -256,8 +256,7 @@ function channelRow(c) {
             ${isActive ? ctx.raw('aria-current="true"') : ''}>
             <span class="cm-avatar cm-avatar-${c.backend === 'meshcore' ? 'mc' : 'mt'}" aria-hidden="true">${ctx.icon('hash')}</span>
             <span class="cm-item-main">
-                <span class="cm-item-top"><span class="cm-item-name truncate">${name}</span>${ctx.packets.backendBadge(c.backend)}${over
-                    ? html`<span class="cm-ov-badge" data-tip="A public channel this station is not a member of — shown read-only, decoded from its public name.">overheard</span>` : ''}
+                <span class="cm-item-top"><span class="cm-item-name truncate">${name}</span>${ctx.packets.backendBadge(c.backend)}
                     <span class="cm-item-time num">${listTime(c.last_timestamp)}</span></span>
                 <span class="cm-item-bottom"><span class="cm-item-preview truncate">${preview}</span>
                     <span class="cm-unread num" ${unread ? '' : ctx.raw('hidden')}>${unread > 99 ? '99+' : unread}</span></span>
@@ -681,10 +680,9 @@ function renderThreadHead() {
     const n = thread ? thread.messages.length : 0;
     const searching = !!(thread && thread.searchOpen);
     const ch = active.kind === 'channel' ? findChannel(active.name, active.backend) : null;
-    const over = active.kind === 'channel' ? overheardChannel(active.name) : null;
     const name = threadTitle();
     // Only the counter changes on most refreshes: leave the controls (and focus) alone.
-    const sig = `${activeKey}|${searching}|${name}|${!!ch}|${!!over}|${thread ? thread.hours : ''}`;
+    const sig = `${activeKey}|${searching}|${name}|${!!ch}|${thread ? thread.hours : ''}`;
     if (els.head.dataset.sig === sig) {
         const sub = els.head.querySelector('.cm-head-sub');
         if (sub) sub.textContent = subText(n);
@@ -698,8 +696,7 @@ function renderThreadHead() {
         aria-label="${searching ? 'Close search' : 'Search messages'}" data-tip="${searching ? 'Close search' : 'Search messages'}">${ctx.icon(searching ? 'x' : 'search')}</button>`;
     ctx.setHTML(els.head, html`${back}
         <span class="cm-avatar cm-avatar-${backend === 'meshcore' ? 'mc' : 'mt'}" aria-hidden="true">${active.kind === 'channel' ? ctx.icon('hash') : initials(name)}</span>
-        <div class="cm-head-text"><h2><span class="truncate">${name}</span>${ctx.packets.backendBadge(backend)}${over
-            ? html`<span class="cm-ov-badge" data-tip="Overheard — this station is not a member of this channel, so it is read-only.">overheard</span>` : ''}</h2>
+        <div class="cm-head-text"><h2><span class="truncate">${name}</span>${ctx.packets.backendBadge(backend)}</h2>
             <span class="cm-head-sub truncate">${subText(n)}</span></div>
         <div class="cm-head-actions">${search}
             ${active.kind === 'channel' ? html`<select class="select cm-range" data-range aria-label="History period">
@@ -846,7 +843,7 @@ function renderComposer() {
     }
     const over = active.kind === 'channel' ? overheardChannel(active.name) : null;
     if (over) {
-        ctx.setHTML(els.composer, html`<div class="cm-compose-note">${ctx.icon('radio')}<span>Read-only — <b>${active.name}</b> is overheard nearby; this station is not a member. Add it to a radio to join in and send.</span></div>`);
+        ctx.setHTML(els.composer, html`<div class="cm-compose-note">${ctx.icon('radio')}<span>Read-only — this station is not a member of <b>${active.name}</b>. Add it to a radio to join in and send.</span></div>`);
         return;
     }
     if (!canOperate()) {

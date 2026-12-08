@@ -1950,6 +1950,23 @@ class TestOverheardChannels:
         assert devon[0]['on_radio'] is False
         assert body['unknown'] and body['unknown'][0]['packets'] >= 1
 
+    def test_a_channel_is_named_only_once_a_message_is_read_on_it(self, tmp_db):
+        # Data packets alone are too thin to put a name in the list: they stay
+        # as activity under the hash until a message is read on the channel.
+        tmp_db.log_packet(_overheard('GRP_DATA', _craft_group('#devon', 'telemetry'), minutes_ago=3))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert body['recognised'] == []
+        assert [c['packets'] for c in body['unknown']] == [1]
+
+    def test_everyday_public_channels_are_recognised_out_of_the_box(self, tmp_db):
+        for i, name in enumerate(('#yorkshire', '#weather', '#isleofwight', '#devon-chat')):
+            tmp_db.log_packet(_overheard('GRP_TXT', _craft_group(name, 'M0ABC: hello'), minutes_ago=i + 1))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert {c['name'] for c in body['recognised']} == {'#yorkshire', '#weather', '#isleofwight', '#devon-chat'}
+        assert body['unknown'] == []
+
     def test_only_recently_active_channels_are_listed(self, tmp_db):
         # Named or not, a channel silent longer than the 48 h window drops off;
         # a recent one stays.

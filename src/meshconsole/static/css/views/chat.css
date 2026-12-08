@@ -480,20 +480,7 @@
 }
 
 /* ── Overheard channels: public channels this station is not on, listed with
-      the rest but badged and read-only. ──────────────────────────────────── */
-.cm-ov-badge {
-    flex: none;
-    font-size: var(--text-2xs);
-    text-transform: uppercase;
-    letter-spacing: .04em;
-    color: var(--text-3);
-    background: var(--surface-3);
-    border-radius: var(--radius-sm);
-    padding: 0 var(--sp-1);
-    line-height: 1.5;
-}
-
-.cm-head-text h2 .cm-ov-badge { align-self: center; }
+      the rest but read-only. ─────────────────────────────────────────────── */
 .cm-item.is-overheard .cm-item-name { font-weight: 500; }
 
 /* Overheard messages are read-only: a dashed bubble sets them apart from chat

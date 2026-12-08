@@ -681,8 +681,9 @@ def create_app(orchestrator):
     app.secret_key = _load_secret_key(config, orchestrator)
     app.session_interface = _SessionInterface()
     def _channel_book():
-        """Names we try to recognise in overheard group traffic: the curated
-        public list plus any the operator lists in ``[Channels] recognise``."""
+        """Names we try to recognise in overheard group traffic: the built-in
+        public list plus any the operator lists in ``[Channels] recognise``,
+        less any under ``[Channels] exclude``."""
         raw_names = cfg('Channels', 'recognise', '').replace('\n', ',')
         extra = [n.strip() for n in raw_names.split(',') if n.strip()]
         raw_excl = cfg('Channels', 'exclude', '').replace('\n', ',')
@@ -1537,10 +1538,11 @@ def create_app(orchestrator):
             packet['channel_hash'] = parties['channel_hash']
             # Name the channel and, for overheard chat, read it — when its name
             # is one we know.  Unknown channels keep just their hash (activity).
-            decoded = decode_group(raw.get('pkt_payload'), channel_book)
+            is_chat = raw.get('payload_typename') == 'GRP_TXT'
+            decoded = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
             if decoded:
                 packet['channel_name'] = decoded['channel_name']
-                if raw.get('payload_typename') == 'GRP_TXT' and decoded['is_text'] and decoded['text']:
+                if is_chat and decoded['text']:
                     packet['channel_text'] = decoded['text']
             return
 
@@ -2252,11 +2254,11 @@ def create_app(orchestrator):
     def overheard_channels():
         """Group channels this radio has overheard but is not a member of.
 
-        Recognised channels (name known, confirmed by MAC) come with their
-        recent decoded messages; the rest are listed as anonymous activity by
-        channel hash.  Only channels active within the window are listed, so a
-        channel that has fallen silent drops off.  Decryption is read-only and
-        uses name-derived keys only.
+        Recognised channels (name known, and a message read on it within the
+        window) come with their recent decoded messages; the rest are listed as
+        anonymous activity by channel hash.  Only channels active within the
+        window are listed, so a channel that has fallen silent drops off.
+        Decryption is read-only and uses name-derived keys only.
         """
         hours = int_arg('hours', OVERHEARD_WINDOW_HOURS, 1, 720)
         limit = int_arg('limit', 5000, 100, 5000)
@@ -2284,13 +2286,14 @@ def create_app(orchestrator):
                 if not hx:
                     continue
                 ts = pk.get('timestamp') or ''
-                dec = decode_group(raw.get('pkt_payload'), channel_book)
+                is_chat = pk.get('port_name') == 'GRP_TXT'
+                dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
                 if dec:
                     name = dec['channel_name']
                     agg = recognised.setdefault(name, {
                         'name': name, 'hash': dec['channel_hash'],
                         'messages': 0, 'data': 0, 'last': '', 'recent': []})
-                    if pk.get('port_name') == 'GRP_TXT' and dec['is_text'] and dec['text']:
+                    if is_chat and dec['text']:
                         agg['messages'] += 1
                         if len(agg['recent']) < 20:
                             agg['recent'].append({'time': ts, 'text': dec['text']})
@@ -2303,6 +2306,14 @@ def create_app(orchestrator):
                     agg['packets'] += 1
                     if ts > agg['last']:
                         agg['last'] = ts
+            # A channel is listed by name once a message has been read on it.
+            # Data packets alone are too thin to name a channel on, so those
+            # stay as activity under the channel's hash.
+            for name in [n for n, c in recognised.items() if not c['messages']]:
+                c = recognised.pop(name)
+                agg = unknown.setdefault(c['hash'], {'hash': c['hash'], 'packets': 0, 'last': ''})
+                agg['packets'] += c['data']
+                agg['last'] = max(agg['last'], c['last'])
             rec_list = sorted(recognised.values(),
                               key=lambda c: (c['messages'], c['last']), reverse=True)
             for c in rec_list:
@@ -2337,10 +2348,8 @@ def create_app(orchestrator):
             payload = raw.get('pkt_payload')
             if group_channel_hash(payload) != target:
                 continue
-            dec = decode_group(payload, channel_book)
-            if not dec or dec.get('channel_name') != channel_name:
-                continue
-            if not dec.get('is_text') or not dec.get('text'):
+            dec = decode_group(payload, channel_book, text_only=True)
+            if not dec or dec.get('channel_name') != channel_name or not dec.get('text'):
                 continue
             text = dec['text']
             if needle and needle not in text.lower():

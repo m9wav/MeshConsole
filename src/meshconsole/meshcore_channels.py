@@ -7,15 +7,20 @@ the channel's public name -- ``sha256(name)[:16]`` -- so knowing the name is all
 it takes to read it.  That is not a bypass: it is exactly how a radio joins such
 a channel, and the name is published openly for anyone to tune in.
 
-This module keeps a dictionary of candidate channel names, matches an overheard
-packet by its channel-hash byte, confirms the match with the packet's MAC (a
-mismatch is rejected, so a wrong name never decodes to noise), and decrypts the
-text.  The on-air format, taken from the MeshCore library our radios run:
+This module keeps a list of candidate channel names, matches an overheard packet
+by its channel-hash byte, and decrypts it.  The on-air format, taken from the
+MeshCore library our radios run:
 
     pkt_payload = channel_hash(1) | cipher_mac(2) | ciphertext (AES-128-ECB)
     channel_hash = sha256(channel_secret)[0]
     cipher_mac   = HMAC-SHA256(channel_secret, ciphertext)[:2]
     plaintext    = timestamp(4, little-endian) | flags(1) | UTF-8 text  (zero-padded)
+
+A name is only believed when the packet agrees twice over.  The MAC has to
+match, and since that is just two bytes -- one wrong name in 65,536 matches by
+chance -- what comes out also has to carry a believable send time.  Without the
+second check a long list of names would now and then label a stranger's packet
+with a channel that is not there.
 
 Channels secured with a random shared secret (not derived from a name) cannot be
 read this way -- the secret is not guessable -- so only their *activity* (the
@@ -28,16 +33,20 @@ License: MIT
 
 from __future__ import annotations
 
+import hmac
 import logging
 import re
+import time
+import unicodedata
 from hashlib import sha256
 from typing import Iterable
+
+from meshconsole.channel_names import builtin_names
 
 logger = logging.getLogger(__name__)
 
 try:  # rides with the meshcore backend; absent on a core-only install
     from Crypto.Cipher import AES
-    from Crypto.Hash import HMAC, SHA256
     _CRYPTO = True
 except ImportError:  # pragma: no cover - exercised only where pycryptodome is missing
     AES = None
@@ -47,33 +56,16 @@ SECRET_LEN = 16          # AES-128 key: the first 16 bytes of the channel secret
 MAC_LEN = 2              # truncated HMAC in the clear header
 _MIN_PAYLOAD = 1 + MAC_LEN + 16   # hash + mac + one cipher block
 
-# A curated list of well-known public MeshCore channels, weighted to the UK and
-# the South West where these stations listen.  Names are case-sensitive and the
-# '#' is part of the name.  Operators add their own through configuration; this
-# is only a sensible starting point, never a word-guessing list.
-CURATED_NAMES: tuple[str, ...] = (
-    # Defaults and the widest nets
-    "#Public", "#public", "#UK", "#uk", "#England", "#GB",
-    "#Meshcore", "#MeshCore", "#meshcore", "#General", "#general",
-    "#Chat", "#chat", "#Test", "#test", "#testing",
-    # Emergency/safety: only ever surfaced if a radio actually overhears one --
-    # never fabricated -- which can be useful situational awareness. An operator
-    # who would rather not see them lists them under [Channels] exclude.
-    "#Emergency", "#emergency",
-    # Regions
-    "#SouthWest", "#Southwest", "#southwest", "#Westcountry", "#WestCountry",
-    # South West counties and uplands
-    "#Devon", "#Cornwall", "#CornwallandDevon", "#Dorset", "#Somerset",
-    "#Wiltshire", "#Gloucestershire", "#Dartmoor", "#Exmoor", "#Bodmin",
-    # Devon towns
-    "#Plymouth", "#Exeter", "#Torbay", "#Torquay", "#Paignton", "#Barnstaple",
-    "#Bideford", "#Tiverton", "#Okehampton", "#Tavistock", "#Totnes", "#Dawlish",
-    # Cornwall towns
-    "#Truro", "#Falmouth", "#Penzance", "#Newquay", "#Camborne", "#Redruth",
-    "#Helston", "#Launceston", "#Bude", "#Liskeard", "#Saltash", "#StAustell",
-    # Nearby cities
-    "#Bristol", "#Bath", "#Taunton", "#Yeovil",
-)
+# A genuine packet's send time lies between the start of 2024 (before MeshCore;
+# also takes in a radio whose clock was never set) and a little ahead of now.
+EARLIEST_SEND_TIME = 1704067200          # 2024-01-01 00:00 UTC
+CLOCK_AHEAD_ALLOWED = 366 * 86400        # a badly set clock is still a real sender
+
+# The built-in public channels: subjects in common use and places across the UK,
+# written the way channel names are (see channel_names).  Names are
+# case-sensitive and the '#' is part of the name; every one is also matched
+# under its other capitalisations.  Operators add their own in configuration.
+CURATED_NAMES: tuple[str, ...] = builtin_names()
 
 
 def derive_secret(name: str) -> bytes:
@@ -147,7 +139,8 @@ class ChannelBook:
     """A set of candidate channel names, indexed by their on-air hash byte.
 
     ``extra`` names (from the operator's configuration and the radio's own
-    channels) are added to the curated defaults.  Each name is indexed under
+    channels) are added to the built-in ones; ``exclude`` names are left out,
+    whatever their capitalisation.  Each name is indexed under
     every common capitalisation (see :func:`case_variants`) so a channel is
     recognised whatever case it is actually running.  Lookup is by the one-byte
     hash, so only the handful of candidates that share a byte are ever tried.
@@ -160,17 +153,18 @@ class ChannelBook:
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
         self._names: set[str] = set()          # canonical names, as given
         self._forms: set[str] = set()          # every indexed capitalisation
-        self._excluded: set[str] = {e.strip() for e in exclude if (e or "").strip()}
+        # Excluding a name drops it under every capitalisation.
+        self._excluded: set[str] = {e.strip().lower() for e in exclude if (e or "").strip()}
         for name in list(curated) + list(extra):
             self.add(name)
 
     def add(self, name: str) -> None:
         name = (name or "").strip()
-        if not name or name in self._names or name in self._excluded:
+        if not name or name in self._names or name.lower() in self._excluded:
             return
         self._names.add(name)
         for form in case_variants(name):
-            if form in self._excluded or form in self._forms:
+            if form in self._forms:
                 continue
             self._forms.add(form)
             secret = derive_secret(form)
@@ -190,26 +184,42 @@ class ChannelBook:
 
 
 def _verify(secret: bytes, cipher: bytes, mac: bytes) -> bool:
-    h = HMAC.new(secret, digestmod=SHA256)
-    h.update(cipher)
-    return h.digest()[:MAC_LEN] == mac
+    return hmac.compare_digest(hmac.digest(secret, cipher, "sha256")[:MAC_LEN], mac)
 
 
-def decode_group(pkt_payload, book: ChannelBook) -> dict | None:
+def believable_send_time(timestamp: int, now: float | None = None) -> bool:
+    """Whether a decrypted send time could be real: not before MeshCore existed,
+    and not far ahead of this station's clock."""
+    now = time.time() if now is None else now
+    return EARLIEST_SEND_TIME <= timestamp <= now + CLOCK_AHEAD_ALLOWED
+
+
+def _readable(char: str) -> bool:
+    """Whether a character belongs in a typed message (any script, emoji
+    included) rather than in binary data."""
+    return char in "\n\t\r" or unicodedata.category(char) not in ("Cc", "Cn", "Co", "Cs")
+
+
+def decode_group(pkt_payload, book: ChannelBook, now: float | None = None,
+                 text_only: bool = False) -> dict | None:
     """Identify and decrypt an overheard group packet, or ``None``.
 
     Returns ``None`` when the bytes are unusable, the channel is not in the book,
-    or (decisively) the MAC does not confirm any candidate -- so a result is only
-    ever returned for a channel whose name we hold and whose own MAC agrees.
+    or no candidate name is confirmed.  A name is confirmed when the packet's MAC
+    agrees *and* what it decrypts to carries a believable send time -- so a
+    result is only ever returned for a channel whose name we hold and whose
+    packet says so twice.  Pass ``text_only`` for a group *text* packet: its
+    plaintext must then also read as a chat message, which leaves no room for a
+    chance match.
 
     On success::
 
         {
-          "channel_name": "#Devon",     # the confirmed name
+          "channel_name": "#devon",     # the confirmed name
           "channel_hash": "6c",         # the clear hash byte
           "timestamp":    1796750000,   # sender's time, from the plaintext
           "text":         "...",        # decoded UTF-8 (meaningful for GRP_TXT)
-          "is_text":      True,         # whether the plaintext looks like text
+          "is_text":      True,         # whether the plaintext is a chat message
         }
     """
     if not _CRYPTO:
@@ -232,10 +242,22 @@ def decode_group(pkt_payload, book: ChannelBook) -> dict | None:
             continue
         plain = AES.new(secret, AES.MODE_ECB).decrypt(cipher)
         timestamp = int.from_bytes(plain[0:4], "little")
+        if not believable_send_time(timestamp, now):
+            continue                      # a chance MAC match on the wrong name
+        flags = plain[4]
         body = plain[5:].rstrip(b"\0")
-        text = body.decode("utf-8", "replace")
-        printable = sum(c == "\n" or c == "\t" or 32 <= ord(c) < 127 for c in text)
-        is_text = bool(text) and printable / len(text) > 0.8
+        try:
+            text = body.decode("utf-8")
+            valid = True
+        except UnicodeDecodeError:
+            text = body.decode("utf-8", "replace")
+            valid = False
+        readable = sum(_readable(c) for c in text)
+        # A chat message is plain text (message type 0 in the flags byte),
+        # valid UTF-8, and made of characters a person could have typed.
+        is_text = valid and bool(text) and flags >> 2 == 0 and readable / len(text) > 0.8
+        if text_only and not is_text:
+            continue
         return {
             "channel_name": name,
             "channel_hash": hash_hex,

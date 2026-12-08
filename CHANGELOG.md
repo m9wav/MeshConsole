@@ -1,5 +1,30 @@
 # Changelog
 
+## 4.5.0 (2026-12-08)
+
+### Many more public channels are recognised
+
+The built-in list of public MeshCore channels has grown from a few dozen names around the South West to several hundred, and it is now put together the way channels are actually named.
+
+- **Subjects in everyday use**: `#weather`, `#news`, `#ping`, `#bot`, `#wardriving`, `#hamradio`, `#pmr446`, `#sota`, `#local`, `#repeaters` and more, beside `#public`, `#chat`, `#test` and `#emergency`.
+- **Places across the UK and Ireland**: the nations, regions, every county, the islands and uplands, and a couple of hundred cities and towns — with the South West still covered in most detail — plus a few of the largest communities abroad.
+- **Spellings are worked out, not listed.** Channel names are mostly lowercase with the words run together or hyphenated, so a place of several words is matched as `#isleofwight`, `#IsleOfWight`, `#IsleofWight` and `#isle-of-wight`. A region or county is also matched with the usual side-channel endings: `#devon-chat`, `#essexmesh`.
+- The list is public names only — subjects and places on the map. Channels named after a person or a callsign are not in it, nor are channels about someone's identity, health, faith or politics. Add any channel of your own with `[Channels] recognise`.
+
+### A name has to be confirmed twice
+
+A longer list needs a stricter test, because a channel packet's own check is only two bytes and a stranger's packet will now and then pass it by chance.
+
+- A packet is given a channel name only if its check matches **and** what it decrypts to carries a believable send time. A chat packet must also read as a chat message: valid text of the plain message type.
+- A channel appears in the Chat list by name once a message has been read on it. Data packets alone no longer put a name in the list; they stay counted as nearby activity.
+- Messages in any script, and emoji, are recognised as text. Previously a message that was mostly non-Latin characters or emoji could be taken for data and left out.
+- Checking a packet against the list is about ten times faster than before, so the longer list costs nothing noticeable.
+
+### Other changes
+
+- `[Channels] exclude` now leaves a channel out under every capitalisation, matching the way names are recognised. Listing `#emergency` once covers `#Emergency` and `#EMERGENCY` too.
+- Chat: the "overheard" label is gone from the channel list and the conversation header. A channel a radio hears but is not on looks like any other channel — its `#` name and network badge — and still opens read-only, with a note under the conversation saying this station is not a member.
+
 ## 4.4.1 (2026-12-08)
 
 - Channel-name case matching now also covers the first letter of each word in a multi-word name, so a channel written as several words — separated by spaces, hyphens or underscores — is recognised title-cased too (`#west country` also matches `#West Country`). A single glued word with no separators has no word boundaries to find.
