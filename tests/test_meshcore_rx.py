@@ -24,6 +24,16 @@ class TestParties:
         assert parties == {'dest_hash': 'd2', 'src_key': KEY}
         assert sender_prefix(raw('ANON_REQ', 'd2' + KEY + MAC_AND_CIPHER)) == KEY[:12]
 
+    def test_bytes_are_read_like_hex(self):
+        """The radio library gives the payload as bytes; it is hex once stored."""
+        as_bytes = bytes.fromhex('d2' + KEY + MAC_AND_CIPHER)
+        for payload in (as_bytes, bytearray(as_bytes), memoryview(as_bytes)):
+            assert rx_parties(raw('ANON_REQ', payload)) == {'dest_hash': 'd2', 'src_key': KEY}
+            assert sender_prefix(raw('ANON_REQ', payload)) == KEY[:12]
+        assert rx_parties(raw('REQ', bytes.fromhex('2fa7' + MAC_AND_CIPHER))) == {'dest_hash': '2f', 'src_hash': 'a7'}
+        assert rx_parties(raw('GRP_DATA', bytes.fromhex('f0' + MAC_AND_CIPHER))) == {'channel_hash': 'f0'}
+        assert rx_parties(raw('REQ', b'')) == {} and rx_parties(raw('REQ', b'\x2f')) == {}
+
     def test_only_an_anon_request_names_a_sender_exactly(self):
         for kind in ('REQ', 'RESPONSE', 'PATH', 'GRP_DATA', 'ADVERT', 'TRACE', 'ACK'):
             assert sender_prefix(raw(kind, 'd2' + KEY + MAC_AND_CIPHER)) == ''
@@ -96,6 +106,13 @@ class TestOverheardPacketsAreNotOurs:
         assert pkt.port_name == 'ANON_REQ'
         assert pkt.from_id == f'mc:{KEY[:12]}'
         assert pkt.to_id == 'broadcast'
+
+    def test_anon_request_arriving_as_bytes_is_stored_under_its_caller(self, backend):
+        """What the real library delivers: pkt_payload is bytes at this point."""
+        (pkt,) = overheard(backend, raw('ANON_REQ', bytes.fromhex('d2' + KEY + MAC_AND_CIPHER)))
+        assert pkt.from_id == f'mc:{KEY[:12]}'
+        (other,) = overheard(backend, raw('REQ', bytes.fromhex('2fa7' + MAC_AND_CIPHER)))[-1:]
+        assert other.from_id == f'mc:{UNKNOWN_SENDER}'
 
     def test_anon_request_from_a_known_contact_carries_its_name(self, backend):
         backend._contacts[KEY[:12]] = {'adv_name': 'Hill Walker', 'pub_key_prefix': KEY[:12]}

@@ -50,6 +50,10 @@ def rx_parties(raw) -> dict:
         return {}
     kind = raw.get('payload_typename') or ''
     payload = raw.get('pkt_payload')
+    # The radio library hands the payload over as bytes; it is hex text by
+    # the time it has been stored and read back.
+    if isinstance(payload, (bytes, bytearray, memoryview)):
+        payload = bytes(payload).hex()
     if not isinstance(payload, str):
         return {}
 

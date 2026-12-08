@@ -1407,13 +1407,20 @@ class DatabaseHandler:
         Returns:
             The node's long name if found, otherwise the original node_id.
         """
+        if node_id in PLACEHOLDER_NODE_IDS:
+            return node_id
+        # One point lookup per port on (port_name, from_id, timestamp).  With
+        # "port_name IN (...)" SQLite walks every packet the node ever sent
+        # when none of them is a NODEINFO: over a second for a sender with
+        # hundreds of thousands of packets.
+        newest = ('SELECT * FROM (SELECT raw_packet, backend, timestamp FROM packets '
+                  'WHERE port_name = ? AND from_id = ? ORDER BY timestamp DESC LIMIT 1)')
         try:
             with self._reader() as cur:
                 cur.execute(
-                    '''SELECT raw_packet, backend FROM packets
-                       WHERE from_id = ? AND port_name IN ('NODEINFO_APP', 'NODEINFO')
-                       ORDER BY timestamp DESC LIMIT 1''',
-                    (node_id,)
+                    f'SELECT raw_packet, backend FROM ({newest} UNION ALL {newest}) '
+                    f'ORDER BY timestamp DESC LIMIT 1',
+                    ('NODEINFO_APP', node_id, 'NODEINFO', node_id)
                 )
                 row = cur.fetchone()
         except sqlite3.Error as e:

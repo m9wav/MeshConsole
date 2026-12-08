@@ -50,7 +50,10 @@ assert.equal(m.packetTypeOf(null).label, m.packetType(undefined).label);
 // 2. the two ends of an overheard packet
 {
     const ends = m.packetParties(mc('REQ', 'ROUTING', { sender: likely, target_node: sure }));
-    assert.deepEqual(ends.to, { kind: 'node', id: 'mc:2f0000000001', name: 'Ridge Repeater' });      // the only node with that ID
+    // One byte never proves who it is: even the only known node with that ID is a guess.
+    assert.equal(ends.to.kind, 'guess'); assert.equal(ends.to.name, 'Ridge Repeater'); assert.equal(ends.to.count, 1);
+    assert.ok(text(m.partyRef(ends.to)).includes('guess-mark'));
+    assert.ok(text(m.partyRef(ends.to)).includes('the only known node whose ID starts 2f'));
     assert.equal(ends.from.kind, 'guess');
     assert.equal(ends.from.name, 'Valley Room'); assert.equal(ends.from.count, 4); assert.equal(ends.from.hash, 'a7');
 }
@@ -71,9 +74,18 @@ assert.equal(m.packetTypeOf(null).label, m.packetType(undefined).label);
     const ends = m.packetParties(mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' }));
     assert.equal(ends.from.kind, 'unknown'); assert.deepEqual(ends.to, { kind: 'channel', hash: 'f0' });
 }
+// Rows stored before 4.1 sit under the listening station's own ID.
+{
+    const group = m.packetParties(mc('GRP_DATA', 'GRP_DATA', { channel_hash: 'f0', overheard: true }));
+    assert.equal(group.from.kind, 'unknown'); assert.deepEqual(group.to, { kind: 'channel', hash: 'f0' });
+    const control = m.packetParties(mc('CONTROL', 'CONTROL', { overheard: true }));
+    assert.equal(control.from.kind, 'unknown'); assert.equal(control.to.kind, 'unknown');
+}
 // The station that overheard a packet is never shown as its sender.
 for (const p of [mc('REQ', 'ROUTING', { sender: likely, target_node: sure }), mc('ANON_REQ', 'ANON_REQ', { sender: caller, target_node: weak }),
-    mc('RESPONSE', 'ROUTING', { sender: weak, target_node: nobody }), mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' })]) {
+    mc('RESPONSE', 'ROUTING', { sender: weak, target_node: nobody }), mc('GRP_DATA', 'GRP_DATA', { from_id: 'mc:mesh', channel_hash: 'f0' }),
+    mc('GRP_DATA', 'GRP_DATA', { channel_hash: 'f0', overheard: true }), mc('CONTROL', 'CONTROL', { overheard: true }),
+    mc('TRACE', 'TRACEROUTE', { overheard: true })]) {
     const ends = m.packetParties(p);
     assert.notEqual(ends.from.id, OURS);
     assert.ok(!text(m.partyRef(ends.from)).includes('293f0e7dc6da'));
@@ -81,6 +93,7 @@ for (const p of [mc('REQ', 'ROUTING', { sender: likely, target_node: sure }), mc
 // Packets whose own from/to are the truth are left to them.
 assert.equal(m.packetParties({ backend: 'meshtastic', port_name: 'POSITION_APP', sender: likely }), null);
 assert.equal(m.packetParties(mc('ADVERT', 'NODEINFO', { from_id: 'mc:bbbbbbbbbbbb' })), null);
+assert.equal(m.packetParties({ backend: 'meshcore', port_name: 'TEXT_MESSAGE', from_id: 'Dad', to_id: 'channel' }), null);
 assert.equal(m.packetParties(null), null);
 
 // 3. a guess is marked as one, and hostile names stay text

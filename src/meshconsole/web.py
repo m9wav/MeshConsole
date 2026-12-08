@@ -1504,9 +1504,14 @@ def create_app(orchestrator):
         if path and len(path) >= 4:
             packet['route_hops'] = orchestrator.decode_route(path, hash_size)
 
-        # Who it is from and for.  These are packets the radio overheard, so
-        # the stored sender is at best a placeholder; the first bytes of the
-        # payload say more (see meshcore_rx).
+        # An entry of the radio's receive log that is not an advert is a
+        # packet it overheard: whatever sender it was stored under (the
+        # station itself, before 4.1), the station did not send it.
+        if raw.get('payload_typename') and raw.get('payload_typename') != 'ADVERT' and not raw.get('adv_key'):
+            packet['overheard'] = True
+
+        # Who it is from and for: the first bytes of the payload say more
+        # than the stored sender (see meshcore_rx).
         parties = rx_parties(raw)
         if not parties:
             return
@@ -1591,7 +1596,8 @@ def create_app(orchestrator):
                 and not isinstance(lat, bool) and (lat != 0 or lon != 0))
 
     def _position_packets(want, **filters):
-        """The newest ``want`` packets that carry a position, on either network.
+        """``(packets, complete)``: the newest ``want`` packets that carry a
+        position, on either network, and whether that is all there are.
 
         An advert without coordinates is not a position, and whether it has
         any is only known once it is decoded, so a few more rows are read
@@ -1601,8 +1607,9 @@ def create_app(orchestrator):
         while True:
             rows = db.fetch_packets_filtered(port_filter=_POSITION_PORTS, limit=fetch, **filters)
             kept = [p for p in rows if p.get('port_name') != 'NODEINFO' or _has_position(p)]
-            if len(kept) >= want or len(rows) < fetch or fetch >= 5000:
-                return kept
+            complete = len(rows) < fetch            # every matching row has been read
+            if len(kept) >= want or complete or fetch >= 5000:
+                return kept, complete
             fetch = min(5000, fetch * 2)
 
     @app.route('/packets')
@@ -1619,6 +1626,7 @@ def create_app(orchestrator):
         # positions=1: every packet that carries a position, whichever network
         # it came from (port_filter=POSITION_APP alone is Meshtastic only).
         positions = request.args.get('positions', '') == '1' and not unique_locations
+        positions_complete = True
         authed = is_authenticated()
 
         filtered = bool(node_filter or port_filter or port_exclude or unique_locations or positions
@@ -1630,7 +1638,7 @@ def create_app(orchestrator):
                          device_id=device_filter or None, include_dm=authed,
                          port_exclude=port_exclude or None)
             if positions:
-                packets = _position_packets(offset + limit, **scope)
+                packets, positions_complete = _position_packets(offset + limit, **scope)
             elif unique_locations:
                 seen = {}
                 for packet in db.fetch_packets_filtered(port_filter=_POSITION_PORTS, limit=max_packets, **scope):
@@ -1650,7 +1658,23 @@ def create_app(orchestrator):
         total = len(packets)
         total_capped = False
         counter = getattr(db, 'count_packets_filtered', None)
-        if filtered and not unique_locations and counter:
+        if positions:
+            # An advert counts only if it carries coordinates, which is known
+            # only for the ones read.  So unless everything was read, the total
+            # is a floor: every Meshtastic position packet plus the adverts
+            # seen so far.
+            if not positions_complete:
+                total_capped = True
+                if counter:
+                    sure_key = f"pkt-count:{node_filter}:positions-sure:{backend_filter}:{device_filter}:{int(authed)}"
+                    sure = cache.get(sure_key, ttl=20)
+                    if sure is None:
+                        sure = counter(node_filter=node_filter or None, port_filter='POSITION_APP,POSITION',
+                                       backend=backend_filter, device_id=device_filter or None,
+                                       include_dm=authed, cap=100000)
+                        cache.set(sure_key, sure)
+                    total = max(total, sure[0] + sum(1 for p in packets if p.get('port_name') == 'NODEINFO'))
+        elif filtered and not unique_locations and counter:
             # How many rows match in all, not just how many were fetched.
             count_key = (f"pkt-count:{node_filter}:{port_filter}:{port_exclude}:{backend_filter}:"
                          f"{device_filter}:{int(authed)}")

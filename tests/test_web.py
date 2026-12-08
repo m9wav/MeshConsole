@@ -1730,6 +1730,21 @@ class TestOverheardPackets:
         assert group['channel_hash'] == 'f0' and 'sender' not in group and 'target_node' not in group
         assert path['sender']['hash'] == 'a7' and path['target_node']['hash'] == '2f'
 
+    def test_rows_stored_under_the_station_are_marked_overheard(self, tmp_db):
+        """Before 4.1 every overheard packet was stored as sent by the station."""
+        tmp_db.log_packet(_overheard('GRP_DATA', 'f0' + 'be' * 12, 3))
+        tmp_db.log_packet(_overheard('CONTROL', 'aa' * 6, 2))
+        tmp_db.log_packet(_packet('mc:bbbbbbbbbbbb', 'broadcast', 'NODEINFO', 1, backend='meshcore', raw={
+            'payload_typename': 'ADVERT', 'adv_key': 'bb' * 32, 'adv_name': 'Ridge Repeater'}))
+        tmp_db.log_packet(_packet('Dad', 'channel', 'TEXT_MESSAGE', 1, backend='meshcore', text='hello'))
+        _, client = self.client(tmp_db)
+        login(client)
+        by_port = {p['port_name']: p for p in self.rows(client)}
+        assert by_port['GRP_DATA']['overheard'] is True and by_port['GRP_DATA']['channel_hash'] == 'f0'
+        assert by_port['GRP_DATA']['from_id'] == _OUR_MC                    # as stored; the client decides what to show
+        assert by_port['CONTROL']['overheard'] is True
+        assert 'overheard' not in by_port['NODEINFO'] and 'overheard' not in by_port['TEXT_MESSAGE']
+
     def test_malformed_payload_is_left_alone(self, tmp_db):
         tmp_db.log_packet(_overheard('REQ', 'zz'))
         tmp_db.log_packet(_overheard('ANON_REQ', None))
@@ -1789,6 +1804,40 @@ class TestPositionsOnBothNetworks:
         assert len(first) == 6 and len(second) == 4                       # ten of the forty carry a position
         assert all(p.get('latitude') for p in first + second)
         assert len({p['id'] for p in first + second}) == 10
+
+    def test_total_counts_positions_not_every_advert(self, tmp_db):
+        for i in range(40):
+            tmp_db.log_packet(_packet(f'mc:{i:012x}', 'broadcast', 'NODEINFO', 100 - i, backend='meshcore', raw={
+                'payload_typename': 'ADVERT', **({'adv_lat': 50.0 + i / 100, 'adv_lon': -3.0} if i % 4 == 0 else {})}))
+        _, _, client = make(tmp_db)
+        # A first page reads only as far as it needs to: what it has seen is a floor, and says so.
+        first = client.get('/packets?positions=1&limit=6').get_json()
+        assert len(first['packets']) == 6 and 6 <= first['total'] <= 10 and first['total_capped'] is True
+        # Once every row has been read the total is exact: ten of the forty adverts carry a position.
+        deep = client.get('/packets?positions=1&limit=6&offset=6').get_json()
+        assert len(deep['packets']) == 4 and deep['total'] == 10 and 'total_capped' not in deep
+        everything = client.get('/packets?positions=1&limit=1000').get_json()
+        assert len(everything['packets']) == 10 and everything['total'] == 10 and 'total_capped' not in everything
+
+    def test_no_positions_means_a_total_of_none(self, tmp_db):
+        for i in range(30):
+            tmp_db.log_packet(_packet(f'mc:{i:012x}', 'broadcast', 'NODEINFO', i + 1, backend='meshcore',
+                                      raw={'payload_typename': 'ADVERT'}))
+        _, _, client = make(tmp_db)
+        body = client.get('/packets?positions=1').get_json()
+        assert body['packets'] == [] and body['total'] == 0
+
+    def test_total_is_a_floor_when_not_everything_was_read(self, tmp_db):
+        for i in range(120):
+            tmp_db.log_packet(_packet('!11112222', '^all', 'POSITION_APP', i + 1, raw={
+                'decoded': {'position': {'latitude': 50.7, 'longitude': -3.5}}}))
+        for i in range(120):
+            tmp_db.log_packet(_packet(f'mc:{i:012x}', 'broadcast', 'NODEINFO', 200 + i, backend='meshcore', raw={
+                'payload_typename': 'ADVERT', **({'adv_lat': 50.4, 'adv_lon': -3.6} if i % 2 else {})}))
+        _, _, client = make(tmp_db)
+        body = client.get('/packets?positions=1&limit=10').get_json()
+        assert len(body['packets']) == 10 and body['total_capped'] is True
+        assert 120 <= body['total'] <= 180                                 # never the 240 rows on those ports
 
     def test_unique_locations_cover_both_networks(self, tmp_db):
         self.seed(tmp_db)

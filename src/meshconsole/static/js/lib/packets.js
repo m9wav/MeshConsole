@@ -163,8 +163,9 @@ function party(info) {
     const names = Array.isArray(info.candidate_names) ? info.candidate_names : [];
     const count = num(info.candidates) || 0;
     const name = info.name || names[0] || '';
-    if (count === 1 && name) return { kind: 'node', id: info.node_id || '', name };
-    if (name && (num(info.confidence) || 0) >= SURE) {
+    // One byte never proves who it is: the only known node with that ID is still a guess,
+    // because a node this station has not heard of may share it.
+    if (name && (count === 1 || (num(info.confidence) || 0) >= SURE)) {
         return { kind: 'guess', id: info.node_id || '', name, hash: String(info.hash || ''), count, confidence: num(info.confidence) || 0, names };
     }
     return { kind: 'unknown', hash: String(info.hash || ''), count, names };
@@ -177,18 +178,19 @@ function party(info) {
  */
 export function packetParties(p) {
     if (!p || p.backend !== 'meshcore') return null;
-    if (p.channel_hash && !isNodeId(p.from_id)) {
-        return { from: { kind: 'unknown', hash: '', count: 0, names: [] }, to: { kind: 'channel', hash: String(p.channel_hash) } };
-    }
+    const nobody = () => ({ kind: 'unknown', hash: '', count: 0, names: [] });
+    if (p.channel_hash) return { from: nobody(), to: { kind: 'channel', hash: String(p.channel_hash) } };
     const from = party(p.sender);
     const to = party(p.target_node);
-    if (!from && !to) return null;
-    return { from: from || { kind: 'unknown', hash: '', count: 0, names: [] }, to: to || { kind: 'unknown', hash: '', count: 0, names: [] } };
+    // `overheard` covers packets that name neither end, whatever sender they were stored
+    // under: before 4.1 that was the listening station itself.
+    if (!from && !to && !p.overheard) return null;
+    return { from: from || nobody(), to: to || nobody() };
 }
 
 function guessTip(x) {
-    const others = x.count > 1 ? `${x.count} known nodes share the ID ${x.hash}` : `matched from the ID ${x.hash}`;
-    return `Probably ${x.name}. The packet names its ends by one byte only; ${others} (${Math.round(x.confidence * 100)}% sure).`;
+    if (x.count <= 1) return `Probably ${x.name}: the only known node whose ID starts ${x.hash}. The packet names its ends by one byte only.`;
+    return `Probably ${x.name}. The packet names its ends by one byte only; ${x.count} known nodes share the ID ${x.hash} (${Math.round(x.confidence * 100)}% sure).`;
 }
 
 function unknownTip(x) {

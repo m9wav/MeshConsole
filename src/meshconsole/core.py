@@ -44,7 +44,7 @@ from meshconsole import memory
 from meshconsole.alerts import AlertManager
 from meshconsole.backend.base import MeshBackend, contacts_snapshot
 from meshconsole.config import DEFAULT_CONFIG_FILE, MeshConsoleConfig
-from meshconsole.database import DatabaseHandler, decode_raw_packet
+from meshconsole.database import PLACEHOLDER_NODE_IDS, DatabaseHandler, decode_raw_packet
 from meshconsole.devices import (
     HotplugScanner,
     backend_for_detected,
@@ -66,6 +66,9 @@ from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
 from meshconsole.sse import SSEBroker, build_trail
 from meshconsole.supervisor import BackendSupervisor
+
+# What to call a sender that stands for no particular node.
+_PLACEHOLDER_NAMES = {'mc:mesh': 'Mesh Network'}
 
 # Set up module-level logger
 logger = logging.getLogger(__name__)
@@ -928,6 +931,8 @@ class MeshtasticTool:
         for nid in unique_ids:
             if nid in name_map:
                 result[nid] = name_map[nid]
+            elif nid in PLACEHOLDER_NODE_IDS:
+                result[nid] = _PLACEHOLDER_NAMES.get(nid, nid)      # not a node: nothing to look up
             elif db_fallback:
                 # Fallback to DB lookup only for IDs not in live caches
                 result[nid] = self.db_handler.lookup_node_name(nid)

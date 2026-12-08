@@ -790,3 +790,42 @@ class TestNetworkHealthCountsNodesNotPlaceholders:
         health = db.fetch_network_health()
         assert health['busiest_node'] is None and health['nodes_last_hour'] == 0 and health['packets_last_hour'] == 1
 
+
+class TestNameLookup:
+    def test_newest_announcement_wins(self, db):
+        db.log_packet(pkt(ts(minutes=9), from_id='mc:aaaaaaaaaaaa', port='NODEINFO', backend='meshcore',
+                          raw={'adv_name': 'Old Name'}))
+        db.log_packet(pkt(ts(minutes=3), from_id='mc:aaaaaaaaaaaa', port='NODEINFO', backend='meshcore',
+                          raw={'adv_name': 'New Name'}))
+        db.log_packet(pkt(ts(minutes=2), from_id='!aaaa0001', port='NODEINFO_APP',
+                          raw={'decoded': {'user': {'longName': 'Hill Node'}}}))
+        assert db.lookup_node_name('mc:aaaaaaaaaaaa') == 'New Name'
+        assert db.lookup_node_name('!aaaa0001') == 'Hill Node'
+        assert db.lookup_node_name('!never-heard') == '!never-heard'
+
+    def test_a_placeholder_is_answered_without_a_query(self, db, monkeypatch):
+        for i in range(5):
+            db.log_packet(pkt(ts(minutes=i + 1), from_id='mc:mesh', port='ROUTING', backend='meshcore'))
+
+        def no_query():
+            raise AssertionError('the database was read')
+        monkeypatch.setattr(db, '_reader', no_query)
+        assert db.lookup_node_name('mc:mesh') == 'mc:mesh'
+        assert db.lookup_node_name('broadcast') == 'broadcast'
+
+    def test_a_busy_sender_with_no_announcement_is_not_walked(self, db):
+        """The lookup must go straight to the node's announcements, not through
+        every packet the node ever sent."""
+        for i in range(200):
+            db.log_packet(pkt(ts(minutes=i + 1), from_id='!busy0001', port='POSITION_APP'))
+        with db._reader() as cur:
+            cur.execute("EXPLAIN QUERY PLAN SELECT raw_packet, backend FROM ("
+                        "SELECT * FROM (SELECT raw_packet, backend, timestamp FROM packets "
+                        "WHERE port_name = ? AND from_id = ? ORDER BY timestamp DESC LIMIT 1) UNION ALL "
+                        "SELECT * FROM (SELECT raw_packet, backend, timestamp FROM packets "
+                        "WHERE port_name = ? AND from_id = ? ORDER BY timestamp DESC LIMIT 1)) "
+                        "ORDER BY timestamp DESC LIMIT 1", ('NODEINFO_APP', '!busy0001', 'NODEINFO', '!busy0001'))
+            walks = [r[3] for r in cur.fetchall() if 'packets' in r[3]]
+        assert len(walks) == 2 and all('idx_packets_port_from_ts (port_name=? AND from_id=?)' in w for w in walks), walks
+        assert db.lookup_node_name('!busy0001') == '!busy0001'
+

@@ -60,7 +60,7 @@ function overheardNote(p) {
     const what = t === 'ANON_REQ'
         ? 'A login or information request that one node sent to another. It carries the caller\'s key, so the caller is certain; the node it is for is named by one byte, so that end is a best match.'
         : `A ${t === 'RESPONSE' ? 'reply' : 'request'} that one node sent to another. Its content is encrypted and each end is named by one byte, so both names are best matches.`;
-    return `${what} This station overheard it being relayed and is neither end.`;
+    return `${what} This station heard it in passing.`;
 }
 
 function typeSection(p, mounts) {
