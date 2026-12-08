@@ -66,9 +66,19 @@ class TestChannelBook:
         assert "#Mine" not in book.names()         # and an added name can be excluded too
         assert not book.candidates(mc.channel_hash_for("#Devon"))
 
-    def test_emergency_channels_are_not_surfaced_by_default(self):
+    def test_emergency_is_recognised_so_it_shows_when_actually_heard(self):
+        # Emergency/safety chat is read only when a radio actually overhears one
+        # (never fabricated), which can be useful situational awareness; an
+        # operator who would rather not see it can still exclude it.
         names = mc.ChannelBook().names()
-        assert "#Emergency" not in names and "#emergency" not in names
+        assert "#Emergency" in names
+        assert "#Emergency" not in mc.ChannelBook(exclude=["#Emergency"]).names()
+
+    def test_membership_is_by_name(self):
+        book = mc.ChannelBook()
+        assert "#Devon" in book
+        assert "#NotAChannelWeHold" not in book
+        assert "#Devon" not in mc.ChannelBook(exclude=["#Devon"])
 
 
 class TestDecode:

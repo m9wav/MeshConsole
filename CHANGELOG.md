@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.3.0 (2026-12-08)
+
+### Overheard channels live in the one Chat list
+
+The separate "Overheard nearby" panel is gone. The public channels your radios can hear but are not members of now sit in the **Channels** list alongside the ones you are on, each marked **overheard**. Open one and it reads like any other conversation — its decoded messages in the main pane, oldest to newest, searchable, with history ranges — but read-only, since this station is not a member. A footer still counts the channels active nearby whose names are not known.
+
+- Recognised channels are decoded on demand for the thread view, read-only, using only the channel's public name as the key. Nothing is transmitted.
+- Emergency and safety channels are back in the built-in recognised list. They are only ever read if a radio actually overhears one — never fabricated — which can be useful situational awareness. An operator who would rather not see them still lists them under `[Channels] exclude`.
+
+### API
+
+- `GET /channel-messages/<name>` now returns decoded overheard chat (each message flagged `overheard`) for a recognised channel this station is not on, when it has no stored member messages. Honours `hours`, `search` and `limit`.
+
 ## 4.2.2 (2026-12-08)
 
 - Overheard channels: emergency and safety channels are no longer in the built-in recognised list, so their traffic is never decoded and shown by default. A new `[Channels] exclude` setting drops any channel from being surfaced, whether it is in the built-in list or one you added.

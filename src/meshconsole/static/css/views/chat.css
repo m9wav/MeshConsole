@@ -479,9 +479,8 @@
     .cm-spin { animation-duration: 2.4s; }
 }
 
-/* ── Overheard channels (read-only: public channels this station is not on) ── */
-.cm-ov-item { border-bottom: 1px solid var(--border); }
-.cm-ov-head { width: 100%; }
+/* ── Overheard channels: public channels this station is not on, listed with
+      the rest but badged and read-only. ──────────────────────────────────── */
 .cm-ov-badge {
     flex: none;
     font-size: var(--text-2xs);
@@ -493,18 +492,16 @@
     padding: 0 var(--sp-1);
     line-height: 1.5;
 }
-.cm-ov-msgs {
-    padding: var(--sp-2) var(--sp-4) var(--sp-3) calc(var(--sp-4) + 2.4rem);
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    background: var(--surface-2);
-}
-.cm-ov-msg { display: flex; gap: var(--sp-2); align-items: baseline; font-size: var(--text-sm); }
-.cm-ov-time { flex: none; color: var(--text-3); font-size: var(--text-2xs); }
-.cm-ov-text { color: var(--text-1); word-break: break-word; }
-.cm-ov-hint { margin: var(--sp-1) 0 0; color: var(--text-3); font-size: var(--text-xs); display: flex; gap: var(--sp-1); align-items: center; }
-.cm-ov-hint svg { flex: none; width: 1em; height: 1em; }
+
+.cm-head-text h2 .cm-ov-badge { align-self: center; }
+.cm-item.is-overheard .cm-item-name { font-weight: 500; }
+
+/* Overheard messages are read-only: a dashed bubble sets them apart from chat
+   this station takes part in. */
+.cm-msg.is-overheard { align-self: flex-start; align-items: flex-start; }
+.cm-msg.is-overheard .cm-bubble { border-style: dashed; background: var(--surface-1); }
+
+/* Footer line: channels whose names are unknown, shown only as activity. */
 .cm-ov-unknown {
     margin: 0;
     padding: var(--sp-2) var(--sp-4);

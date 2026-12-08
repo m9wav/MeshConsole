@@ -2308,6 +2308,45 @@ def create_app(orchestrator):
         except Exception as e:
             return server_error('Reading overheard channels', e, recognised=[], unknown=[])
 
+    def _overheard_channel_messages(channel_name, hours, limit, search):
+        """Decoded chat for a recognised channel this station only overhears.
+
+        The station is not a member, so this traffic is never stored as channel
+        messages; it lives as raw group packets and is decoded here on demand,
+        read-only, with the name-derived key.  Returns oldest-first, or empty
+        when the name is not one we recognise."""
+        if channel_name not in channel_book:
+            return []
+        target = channel_hash_for(channel_name)
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+        needle = (search or '').lower()
+        out = []
+        for pk in db.fetch_packets_filtered(port_filter='GRP_TXT', backend='meshcore', limit=5000):
+            ts = pk.get('timestamp') or ''
+            if ts < cutoff:
+                continue
+            raw = pk.get('raw_packet')
+            if not isinstance(raw, dict):
+                continue
+            payload = raw.get('pkt_payload')
+            if group_channel_hash(payload) != target:
+                continue
+            dec = decode_group(payload, channel_book)
+            if not dec or dec.get('channel_name') != channel_name:
+                continue
+            if not dec.get('is_text') or not dec.get('text'):
+                continue
+            text = dec['text']
+            if needle and needle not in text.lower():
+                continue
+            out.append({
+                'timestamp': ts, 'from_id': '', 'from_name': '', 'message': text,
+                'snr': pk.get('snr'), 'rssi': pk.get('rssi'),
+                'backend': 'meshcore', 'overheard': True,
+            })
+        out.sort(key=lambda m: m['timestamp'])
+        return out[-limit:]
+
     @app.route('/channel-messages/<path:channel_name>')
     def get_channel_messages(channel_name):
         if len(channel_name) > 128:
@@ -2325,6 +2364,10 @@ def create_app(orchestrator):
         try:
             messages = db.fetch_channel_messages(
                 channel_name, limit=limit, hours=hours, search=search, backend=backend)
+            # A recognised channel this station is not a member of has no stored
+            # channel messages; read its overheard chat on demand instead.
+            if not messages and backend in (None, '', 'meshcore'):
+                messages = _overheard_channel_messages(channel_name, hours, limit, search)
             # MeshCore channel senders are already names; only resolve real ids
             node_ids = {m['from_id'] for m in messages
                         if (m.get('from_id') or '').startswith(('mc:', '!', 'channel'))}

@@ -54,7 +54,11 @@ CURATED_NAMES: tuple[str, ...] = (
     # Defaults and the widest nets
     "#Public", "#public", "#UK", "#uk", "#England", "#GB",
     "#Meshcore", "#MeshCore", "#meshcore", "#General", "#general",
-    "#Chat", "#chat", "#Test", "#test", "#testing",   # no emergency/safety channels by default
+    "#Chat", "#chat", "#Test", "#test", "#testing",
+    # Emergency/safety: only ever surfaced if a radio actually overhears one --
+    # never fabricated -- which can be useful situational awareness. An operator
+    # who would rather not see them lists them under [Channels] exclude.
+    "#Emergency", "#emergency",
     # Regions
     "#SouthWest", "#Southwest", "#southwest", "#Westcountry", "#WestCountry",
     # South West counties and uplands
@@ -141,6 +145,9 @@ class ChannelBook:
 
     def __len__(self) -> int:
         return len(self._names)
+
+    def __contains__(self, name) -> bool:
+        return (name or "").strip() in self._names
 
 
 def _verify(secret: bytes, cipher: bytes, mac: bytes) -> bool:

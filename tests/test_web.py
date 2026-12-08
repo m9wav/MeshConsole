@@ -1957,3 +1957,32 @@ class TestOverheardChannels:
         _, _, client = make(tmp_db)
         body = client.get('/overheard-channels').get_json()
         assert all(c['hash'] for c in body['unknown'])        # unknown entries always carry a hash
+
+    def test_overheard_channel_opens_as_a_readonly_thread(self, tmp_db):
+        # A recognised channel the station is not on has no stored channel
+        # messages; its chat is decoded on demand for the unified thread view.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'net at 8'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'see you there'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        body = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()
+        assert [m['message'] for m in body['messages']] == ['net at 8', 'see you there']   # oldest first
+        assert all(m['overheard'] is True and m['is_self'] is False for m in body['messages'])
+
+    def test_unknown_channel_thread_stays_empty(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'hush')))
+        _, _, client = make(tmp_db)
+        body = client.get('/channel-messages/%23NobodyKnowsThis?backend=meshcore').get_json()
+        assert body['messages'] == []
+
+    def test_overheard_thread_search_filters_the_decoded_text(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'net at 8'), minutes_ago=2))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'weather looks wet'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        body = client.get('/channel-messages/%23Devon?backend=meshcore&search=weather').get_json()
+        assert [m['message'] for m in body['messages']] == ['weather looks wet']
+
+    def test_excluded_channel_has_no_readable_thread(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'should stay hidden')))
+        _, _, client = make(tmp_db, channels={'exclude': '#Devon'})
+        body = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()
+        assert body['messages'] == []
