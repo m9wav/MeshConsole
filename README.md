@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.0.2" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.0.2" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.1.0" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.1.0" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -33,6 +33,7 @@ Version 4 is a rebuild from the radio drivers up to the pixels.
 - **The database stops growing.** Optional retention prunes old packets in the background while keeping chat history and every node's last known position.
 - **Alerts.** Get a webhook (Discord, Slack or plain JSON) when a node you care about goes quiet, a battery runs low, one of your radios drops, or a keyword appears in a channel.
 - **A Raspberry Pi image.** Flash it, plug in a radio, open `http://meshconsole.local/`. No network cable? It walks you through Wi-Fi from your phone.
+- **New in 4.1:** traffic a MeshCore radio overhears is shown with its real caller and target, the Positions filter covers both networks, and filtering by type takes milliseconds on a log of more than a million packets.
 
 Upgrading from 3.x? Your `config.ini` and database work as they are; see [Upgrading](#upgrading-from-3x).
 
@@ -121,7 +122,8 @@ To use a configuration file somewhere else, put `--config` before the command, a
 | ![Topology map](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/topology.png) | ![Chat](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/chat.png) |
 | ![Stats](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/stats.png) | ![Node details](https://raw.githubusercontent.com/m9wav/MeshConsole/main/docs/screenshots/node.png) |
 
-- **Live** shows every packet as it arrives, one line each. Filter by network, radio, packet type or node; the filter lives in the address bar, so you can bookmark or share it. Click a row for the decoded packet, its route with per-hop confidence, a map if it carries a position, and the raw JSON. **Expand maps** puts a map under every position packet in the list itself.
+- **Live** shows every packet as it arrives, one line each. Filter by network, radio, packet type or node; the filter lives in the address bar, so you can bookmark or share it. **Positions** lists positions from both networks (Meshtastic position packets and the MeshCore adverts that carry coordinates), and **All but requests & routing** hides the relayed chatter a MeshCore radio overhears. Click a row for the decoded packet, its route with per-hop confidence, a map if it carries a position, and the raw JSON. **Expand maps** puts a map under every position packet in the list itself.
+  - Packets a MeshCore radio overhears between other nodes are shown with their real ends, not as traffic from your station. An info request carries its caller's key, so the caller is certain. Requests and replies name each end by a single byte, so MeshConsole shows the most likely node in italics with a `?`, and the details say how sure the match is.
 - **Chat** holds channels and direct messages. Channels from Meshtastic and MeshCore are kept apart even when they share a name. Direct messages need a login.
 - **Nodes** is a sortable, searchable table of everything heard, with honest online, quiet and offline states. Click a node name anywhere for its details: last heard, where it is on the map, telemetry history and recent packets.
 - **Topology** has three modes: a clustered **map** with link lines and live packet trails, a force-directed **graph** of MeshCore routes with neighbourhood focus, and **Cinema**, which replays any time window of mesh activity.
@@ -302,6 +304,8 @@ Both paths can be changed in `config.ini`.
 **Still seeing the old interface after upgrading.** Hard-refresh (`Ctrl`/`⌘`+`Shift`+`R`).
 
 **The dashboard is up but a radio shows as down.** That's by design: MeshConsole keeps retrying in the background. The log says why.
+
+**Memory use on Linux.** MeshConsole limits the C library's memory pools to two and returns unused memory to the system every five minutes. To turn that off, set `MESHCONSOLE_MEMORY_TUNING=0` in the service's environment; a `MALLOC_ARENA_MAX` you set yourself is respected.
 
 ## Development
 

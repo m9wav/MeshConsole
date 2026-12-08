@@ -1,5 +1,41 @@
 # Changelog
 
+## 4.1.0 (2026-12-08)
+
+### Overheard MeshCore traffic shows who it is really from
+
+A MeshCore radio hears requests, replies and path packets on their way between other nodes. These were listed as sent by the listening station itself; on a busy mesh that was more than half of the Live log.
+
+- An **info request** (a login or status request, `ANON_REQ`) carries its caller's public key, so Live now shows the caller and the node it was sent to. A caller that has never announced a name is shown by its key.
+- **Requests, responses and path packets** name each end by a single byte. Live shows the most likely node for each end, in italics with a `?`, and only when the match is likely enough to be worth naming. The packet details say how sure the match is and how many known nodes share that ID.
+- Rows are labelled **Request**, **Response** and **Info request** instead of all being "Routing", and the summary names the repeater that relayed the packet first.
+- The packet details gain a "Heard by" line for the station that received the packet.
+- This applies to packets already in the database. New packets are also stored under their caller, or under no node at all when the packet names nobody, so node filters, exports, the "busiest node" figure and the live map trails no longer credit the listening station.
+
+### Live filters
+
+- **Positions covers both networks.** The filter used to list Meshtastic position packets only. MeshCore nodes give their position in their adverts, so adverts that carry coordinates are now included, with a summary such as "Repeater at 50.35481, -4.78091".
+- **New filter: "All but requests & routing"** hides the relayed chatter and leaves messages, positions, adverts and telemetry.
+- The Telemetry filter includes MeshCore telemetry.
+- **Type filters are fast on large databases.** On a log of 1.5 million packets, Positions, Requests / routing and the other type filters took 2 to 7 seconds; they now take a few milliseconds. This uses a new index, which existing databases build in the background shortly after the first start (a few seconds and about 70 MB on that log).
+
+### Fixes
+
+- Sending a direct message to a MeshCore node that is not in the radio's contact list now says so, and says what fixes it. It was reported as a general failure with an error reference.
+- Stats: packets that name no sender are counted as traffic, not as a node, in "busiest node" and the node count.
+- A MeshCore request is no longer stamped with a position. Only adverts carry one.
+
+### Memory
+
+- **Much less memory on Linux.** The C library keeps a separate pool of freed memory for every few threads and almost never gives it back, so a dashboard with dozens of request threads ended up holding hundreds of megabytes it was not using. MeshConsole now limits those pools to two and returns unused memory to the system every five minutes. Under the same heavy load against a log of 1.5 million packets, the process settled at about 500 MB instead of 1.4 GB, at the same speed.
+- Nothing changes on other systems. `MALLOC_ARENA_MAX` in the environment overrides the limit, and `MESHCONSOLE_MEMORY_TUNING=0` turns both measures off.
+
+### API
+
+- `GET /packets?positions=1` returns packets that carry a position from either network; `port_exclude=A,B` leaves port names out.
+- MeshCore packets in `/packets` carry `sender` and `target_node` objects (`hash` or `key`, `name`, `candidates`, `confidence`, `node_id` when known, `exact` for a sender named by its key) and `channel_hash` for group packets. `sender_node` is unchanged.
+- A send to an unknown MeshCore recipient answers `409` with `unknown_recipient: true`.
+
 ## 4.0.2 (2026-12-07)
 
 - **Maps open by themselves.** A node's details and a position packet's details now show the map straight away; the extra "Show on map" click is gone.
