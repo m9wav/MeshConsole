@@ -446,9 +446,14 @@ class TestChatNotes:
 
     def test_join_advice_needs_a_signed_in_operator(self):
         composer = self._composer()
-        gate = composer.index('if (!canOperate()) { els.composer.hidden = true;')
-        advice = composer.index('is not a member of')
-        assert composer.index('if (over) {') < gate < advice
+        signed_out = composer.index('Sign in as the operator to send')
+        assert signed_out < composer.index('Listening only.')
+
+    def test_signed_out_every_channel_gets_the_same_composer(self):
+        """Nothing about the channel is looked at before the sign-in prompt."""
+        composer = self._composer()
+        before = composer[:composer.index('Sign in as the operator to send')]
+        assert 'findChannel' not in before and '_listened' not in before
 
     def test_radio_advice_needs_a_signed_in_operator(self):
         composer = self._composer()
@@ -462,3 +467,33 @@ class TestChatNotes:
         gate = body.index(": !canOperate() ? ''")
         assert gate < body.index('configured on the radio itself')
         assert gate < body.index('only its history is available')
+
+
+class TestListenedChannelsLookTheSame:
+    """A channel the radios only listen to is shown like one of the station's own."""
+
+    CHAT = os.path.join(JS, 'views', 'chat.js')
+
+    def _function(self, name):
+        source = _read(self.CHAT)
+        start = source.index(f'function {name}(')
+        return source[start:source.index('\nfunction ', start + 1)]
+
+    def test_no_styling_of_its_own(self):
+        assert 'overheard' not in _read(os.path.join(CSS, 'views', 'chat.css')).lower()
+        assert 'is-overheard' not in _read(self.CHAT)
+
+    def test_a_message_is_drawn_without_asking_which_kind_of_channel(self):
+        body = self._function('buildMsg')
+        assert 'overheard' not in body and '_listened' not in body
+        assert 'nodeRef(who.id, who.name)' in body            # the sender is a node to click, as anywhere
+
+    def test_the_only_mark_on_a_row_is_for_the_operator(self):
+        row = self._function('channelRow')
+        assert row.count('_listened') == 1
+        assert 'c._listened && canOperate()' in row
+
+    def test_one_list_holds_both_kinds(self):
+        assert 'channels.concat(listened)' in _read(self.CHAT)
+        listing = self._function('renderList')
+        assert 'listedChannels(' in listing and listing.count('.map(channelRow)') == 2      # the list, and the spare slots

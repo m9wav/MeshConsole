@@ -24,7 +24,7 @@ from meshconsole.models import BackendType, ConnectionType, UnifiedPacket, Unifi
 from meshconsole.backend.base import MeshBackend
 from meshconsole.errors import RecipientUnknownError
 from meshconsole.meshcore_rx import UNKNOWN_SENDER, sender_prefix
-from meshconsole.meshcore_channels import group_channel_hash
+from meshconsole.meshcore_channels import derive_hash, derive_secret, group_channel_hash, group_sender
 
 # How long RX_LOG_DATA signal/path data stays attributable to the event that
 # follows it.  The companion radio emits RX_LOG_DATA immediately before the
@@ -415,6 +415,10 @@ class MeshCoreBackend(MeshBackend):
             self._channels.sort(key=lambda c: c.get('_idx', 0))
         ch['channel_name'] = channel_name
         ch['_resolved_name'] = channel_name
+        # Set by name alone, the radio derives the key from the name: keep our
+        # copy in step, or traffic would go on being sorted by the old key.
+        ch['channel_secret'] = derive_secret(channel_name)
+        ch['channel_hash'] = derive_hash(ch['channel_secret'])
         logger.info(f"Channel {channel_idx} set to '{channel_name}' on {self.device_id}")
         return True
 
@@ -426,8 +430,30 @@ class MeshCoreBackend(MeshBackend):
             name = ch.get('_resolved_name', '') or f'Channel {idx}'
             if name.startswith('#'):
                 name = name[1:]
-            result.append({'index': idx, 'name': name})
+            result.append({'index': idx, 'name': name, 'hash': ch.get('channel_hash') or ''})
         return result
+
+    def channel_keys(self) -> set:
+        """The keys of the channels this radio is on.
+
+        A key says exactly which channel it is; the one-byte hash on air is
+        shared by many."""
+        keys = set()
+        for ch in list(self._channels):
+            name = ch.get('_resolved_name') or ch.get('channel_name') or ''
+            if not name:
+                continue                              # an empty slot
+            secret = ch.get('channel_secret')
+            if isinstance(secret, str):
+                try:
+                    secret = bytes.fromhex(secret)
+                except ValueError:
+                    secret = None
+            if isinstance(secret, (bytes, bytearray)) and len(secret) == 16:
+                keys.add(bytes(secret))
+            elif name.startswith('#'):
+                keys.add(derive_secret(name))
+        return keys
 
     def _channel_by_index(self, channel_idx: int) -> dict | None:
         """Look a channel up by its device slot, not its position in our list."""
@@ -815,11 +841,10 @@ class MeshCoreBackend(MeshBackend):
             # MeshCore convention: message text is "SenderName: actual message"
             from_name = "Unknown"
             from_id = "channel"
-            if ": " in text:
-                embedded_name = text.split(": ", 1)[0]
-                if 0 < len(embedded_name) <= 32:
-                    from_name = embedded_name
-                    from_id = embedded_name
+            embedded_name = group_sender(text)
+            if embedded_name:
+                from_name = embedded_name
+                from_id = embedded_name
 
         rx_snr, rx_rssi, _rx_path, _rx_hs = self._take_rx_context()
         snr = payload.get("snr") or rx_snr

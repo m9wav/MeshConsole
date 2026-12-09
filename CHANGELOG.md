@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.7.0 (2026-12-09)
+
+### Every channel reads the same
+
+A channel your radios hear but are not on used to look like a lesser thing: listed after your own, with dashed bubbles, no sender names and nothing to click. It is the same chat, so it is now shown the same way.
+
+- **Senders are named, and are nodes you can click.** A message on a listened-to channel shows who sent it above the bubble, as on your own channels, and the name opens that node whenever it is one the station knows.
+- **One list.** Your own channels and the ones you only listen to sit together, most recently active first, with the same rows: the last speaker and what they said, the time, and an unread count.
+- **Same thread.** Ordinary bubbles, messages grouped by sender, and the channel details button works. Details show the channel's ID, and for a listened-to channel the radios that hear it.
+- **Signed out, there is nothing to tell them apart.** Every channel offers the same "Sign in as the operator to send". Signed in, a listened-to channel carries a faint mark in the list and a one-line note where the message box would be, because sending needs a radio on the channel.
+- **New messages arrive promptly.** A thread on a listened-to channel now refreshes as its messages are heard, instead of waiting for the next slow tick.
+
+### Fixed
+
+- With more than one MeshCore radio, a channel that one radio was on could be listed a second time because another radio heard it. Channels are now told apart by their key, so each appears once.
+- A message on a listened-to channel that was heard more than once (by a second radio, or again as a repeater passed it on) was shown and counted once per hearing. It is now one message, at the time it was first heard.
+- Renaming a MeshCore channel from MeshConsole left the old key in memory until the next restart, so traffic went on being sorted by the name the channel used to have.
+
 ## 4.6.1 (2026-12-09)
 
 ### Station notes are for the operator

@@ -318,3 +318,18 @@ class TestLearningFromChat:
         assert "#devon" in book and "#newcomer" in book
         assert mc.decode_group(craft("#newcomer", "hi"), book)["text"] == "hi"
         assert mc.decode_group(craft("#village1", "hi"), book) is None
+
+
+class TestGroupSender:
+    """A group packet names no sender; the text does, by convention."""
+
+    def test_the_name_before_the_colon(self):
+        from meshconsole.meshcore_channels import group_sender
+        assert group_sender('M0ABC: evening all') == 'M0ABC'
+        assert group_sender('Ridge Repeater 🗼: on air') == 'Ridge Repeater 🗼'
+        assert group_sender('M0ABC: time is 20:15: late') == 'M0ABC'       # only the first colon counts
+
+    def test_text_that_names_nobody(self):
+        from meshconsole.meshcore_channels import group_sender
+        for text in ('', None, 'no sender here', ': nobody', 'http://example.org', 'x' * 33 + ': too long for a name'):
+            assert group_sender(text) == ''

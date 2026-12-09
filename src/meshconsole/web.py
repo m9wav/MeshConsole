@@ -50,7 +50,8 @@ from meshconsole.database import (
 )
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
-from meshconsole.meshcore_channels import ChannelBook, decode_group, group_channel_hash, channel_hash_for
+from meshconsole.meshcore_channels import (
+    ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash, group_sender)
 from meshconsole.models import BackendType
 
 logger = logging.getLogger(__name__)
@@ -900,6 +901,34 @@ def create_app(orchestrator):
         """Part of every chat cache key: changes when a message is stored, so a
         cached answer can never hide a message that has just arrived."""
         return getattr(db, 'messages_generation', 0)
+
+    def group_generation():
+        """The same for channel chat that is read from group packets."""
+        return getattr(db, 'group_generation', 0)
+
+    def same_packet(payload, seen):
+        """Whether this very group packet has been counted already.
+
+        A message is often heard more than once -- by a second radio, or again
+        as a repeater passes it on.  The bytes are then identical; somebody
+        saying the same thing twice sends a new packet with a new time in it."""
+        key = payload.lower() if isinstance(payload, str) else bytes(payload or b'').hex()
+        if key in seen:
+            return True
+        seen.add(key)
+        return False
+
+    def own_channel_keys():
+        """Keys of the channels the station's radios are on."""
+        keys = set()
+        for b in orchestrator.backends:
+            held = getattr(b, 'channel_keys', None)
+            if callable(held):
+                try:
+                    keys |= set(held())
+                except Exception:
+                    pass
+        return keys
 
     # ── Request helpers ───────────────────────────────────────
 
@@ -2237,6 +2266,7 @@ def create_app(orchestrator):
                         'device_id': lc.get('device_id', ''),
                         'devices': [device],
                         'backend': btype,
+                        'hash': lc.get('hash', ''),
                         'message_count': act.get('message_count', 0),
                         'last_timestamp': act.get('last_timestamp', ''),
                         'last_message': act.get('last_message', ''),
@@ -2277,14 +2307,16 @@ def create_app(orchestrator):
 
     @app.route('/overheard-channels')
     def overheard_channels():
-        """Group channels this radio has overheard but is not a member of.
+        """Group channels the radios hear that none of them is on.
 
         Recognised channels (name known -- built in, configured, or mentioned in
         channel chat -- and a message read on it within the window) come with
         their recent decoded messages; the rest are listed as
         anonymous activity by channel hash.  Only channels active within the
         window are listed, so a channel that has fallen silent drops off.
-        Decryption is read-only and uses name-derived keys only.
+        A channel one of the radios is on is left out: its messages are stored
+        as that channel's own.  Decryption is read-only and uses name-derived
+        keys only.
         """
         hours = int_arg('hours', OVERHEARD_WINDOW_HOURS, 1, 720)
         limit = int_arg('limit', 5000, 100, 5000)
@@ -2293,19 +2325,19 @@ def create_app(orchestrator):
         if cached:
             return json_response(cached)
         try:
-            own = set()
-            try:
-                own = {channel_hash_for(c.get('name', '')) for c in orchestrator.get_channels() if c.get('name')}
-            except Exception:
-                pass
+            own = own_channel_keys()
+            is_own = {}
             cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
             packets = db.fetch_packets_filtered(
                 port_filter='GRP_TXT,GRP_DATA', backend='meshcore', limit=limit)
+            # Oldest first: a message heard again keeps the time it was first heard.
+            packets.sort(key=lambda p: p.get('timestamp') or '')
             learn_channel_names()
             # A message read on one channel may name another, which the same
             # packets can then be read against: go round again when it does.
             for _ in range(3):
                 recognised, unknown, learnt = {}, {}, 0
+                seen = set()
                 for pk in packets:
                     if (pk.get('timestamp') or '') < cutoff:
                         continue
@@ -2320,15 +2352,28 @@ def create_app(orchestrator):
                     dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=is_chat)
                     if dec:
                         name = dec['channel_name']
+                        if name not in is_own:
+                            is_own[name] = derive_secret(name) in own
+                        if is_own[name]:
+                            # One of our own channels, heard by a radio that is
+                            # not on it: the radio that is has stored it already.
+                            if is_chat and dec['text'] and learn_names:
+                                learnt += channel_book.learn(dec['text'])
+                            continue
                         agg = recognised.setdefault(name, {
                             'name': name, 'hash': dec['channel_hash'],
-                            'messages': 0, 'data': 0, 'last': '', 'recent': []})
+                            'messages': 0, 'data': 0, 'last': '', 'recent': [], 'devices': []})
+                        device = pk.get('device_id') or ''
+                        if device and device not in agg['devices']:
+                            agg['devices'].append(device)
+                        if same_packet(raw.get('pkt_payload'), seen):
+                            continue                  # heard again: one message, not two
                         if is_chat and dec['text']:
                             agg['messages'] += 1
                             if learn_names:
                                 learnt += channel_book.learn(dec['text'])
-                            if len(agg['recent']) < 20:
-                                agg['recent'].append({'time': ts, 'text': dec['text']})
+                            agg['recent'].append({'time': ts, 'text': dec['text'],
+                                                  'sender': group_sender(dec['text'])})
                         else:
                             agg['data'] += 1
                         if ts > agg['last']:
@@ -2348,10 +2393,9 @@ def create_app(orchestrator):
                 agg = unknown.setdefault(c['hash'], {'hash': c['hash'], 'packets': 0, 'last': ''})
                 agg['packets'] += c['data']
                 agg['last'] = max(agg['last'], c['last'])
-            rec_list = sorted(recognised.values(),
-                              key=lambda c: (c['messages'], c['last']), reverse=True)
-            for c in rec_list:
-                c['on_radio'] = c['hash'] in own
+            for c in recognised.values():
+                c['recent'] = c['recent'][-20:][::-1]                        # the latest, newest first
+            rec_list = sorted(recognised.values(), key=lambda c: c['last'], reverse=True)
             unk_list = sorted(unknown.values(), key=lambda c: c['packets'], reverse=True)
             body = dumps({'recognised': rec_list, 'unknown': unk_list, 'hours': hours})
             cache.set(key, body)
@@ -2360,12 +2404,13 @@ def create_app(orchestrator):
             return server_error('Reading overheard channels', e, recognised=[], unknown=[])
 
     def _overheard_channel_messages(channel_name, hours, limit, search):
-        """Decoded chat for a recognised channel this station only overhears.
+        """Chat on a recognised channel that none of the radios is on.
 
-        The station is not a member, so this traffic is never stored as channel
-        messages; it lives as raw group packets and is decoded here on demand,
-        read-only, with the name-derived key.  Returns oldest-first, or empty
-        when the name is not one we recognise."""
+        This traffic is never stored as channel messages; it lives as raw group
+        packets and is decoded here on demand, read-only, with the name-derived
+        key.  Each message comes back shaped like a stored one, sender included,
+        so a reader is shown the two kinds of channel in the same way.  Returns
+        oldest-first, or empty when the name is not one we recognise."""
         learn_channel_names()
         if channel_name not in channel_book:
             return []
@@ -2373,7 +2418,10 @@ def create_app(orchestrator):
         cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
         needle = (search or '').lower()
         out = []
-        for pk in db.fetch_packets_filtered(port_filter='GRP_TXT', backend='meshcore', limit=5000):
+        seen = set()
+        heard = db.fetch_packets_filtered(port_filter='GRP_TXT', backend='meshcore', limit=5000)
+        # Oldest first: a message heard again keeps the time it was first heard.
+        for pk in sorted(heard, key=lambda p: p.get('timestamp') or ''):
             ts = pk.get('timestamp') or ''
             if ts < cutoff:
                 continue
@@ -2389,12 +2437,16 @@ def create_app(orchestrator):
             text = dec['text']
             if needle and needle not in text.lower():
                 continue
+            if same_packet(payload, seen):
+                continue                              # heard again: one message, not two
             out.append({
-                'timestamp': ts, 'from_id': '', 'from_name': '', 'message': text,
-                'snr': pk.get('snr'), 'rssi': pk.get('rssi'),
-                'backend': 'meshcore', 'overheard': True,
+                'timestamp': ts,
+                'from_id': group_sender(text) or 'channel',
+                'to_id': f'channel:{channel_name}',
+                'message': text,
+                'backend': 'meshcore',
+                'device_id': pk.get('device_id') or '',
             })
-        out.sort(key=lambda m: m['timestamp'])
         return out[-limit:]
 
     @app.route('/channel-messages/<path:channel_name>')
@@ -2406,7 +2458,7 @@ def create_app(orchestrator):
         search = str_arg('search', 128) or None
         backend = backend_arg()
 
-        cache_key = (f"ch-msgs:{messages_generation()}:{channel_name}:{limit}:{hours}:"
+        cache_key = (f"ch-msgs:{messages_generation()}:{group_generation()}:{channel_name}:{limit}:{hours}:"
                      f"{search or ''}:{backend or ''}")
         cached = cache.get(cache_key, ttl=15)
         if cached:

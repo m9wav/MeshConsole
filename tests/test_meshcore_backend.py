@@ -777,3 +777,50 @@ class TestHealthAndDebounce:
             backend.send_message("mc:aabbccddeeff", "hi")
         with pytest.raises(ConnectionError):
             backend.send_traceroute("mc:aabbccddeeff")
+
+
+class TestOwnChannelKeys:
+    """Which channels the radio is on, told apart by key and kept current."""
+
+    def test_keys_come_from_the_radio(self, backend):
+        from meshconsole.meshcore_channels import derive_secret
+        fixed = bytes(range(16))
+        backend._channels = [
+            {'_idx': 0, '_resolved_name': 'Public', 'channel_secret': fixed},
+            {'_idx': 1, '_resolved_name': '#test', 'channel_secret': derive_secret('#test').hex()},   # hex is fine too
+            {'_idx': 2, '_resolved_name': '#named-only'},                                             # no key held: derive it
+            {'_idx': 3, '_resolved_name': '', 'channel_secret': bytes(16)},                           # an empty slot
+        ]
+        assert backend.channel_keys() == {fixed, derive_secret('#test'), derive_secret('#named-only')}
+
+    def test_the_channel_list_carries_the_channel_id(self, backend):
+        backend._channels = [{'_idx': 1, '_resolved_name': '#test', 'channel_hash': 'd9'}]
+        assert backend.get_channels() == [{'index': 1, 'name': 'test', 'hash': 'd9'}]
+
+    def test_renaming_a_channel_moves_its_key(self, backend):
+        """The radio derives the key from the new name. Our copy has to follow,
+        or its traffic would still be sorted by the key the channel used to have."""
+        import threading
+        from meshconsole.meshcore_channels import channel_hash_for, derive_secret
+
+        class Commands:
+            async def set_channel(self, idx, name):
+                return None
+
+        class Radio:
+            commands = Commands()
+
+        loop = asyncio.new_event_loop()
+        worker = threading.Thread(target=loop.run_forever, daemon=True)
+        worker.start()
+        try:
+            backend._meshcore, backend._loop = Radio(), loop
+            backend._channels = [{'_idx': 1, '_resolved_name': '#Devon', 'channel_name': '#Devon',
+                                  'channel_secret': derive_secret('#Devon'), 'channel_hash': channel_hash_for('#Devon')}]
+            assert backend.set_channel(1, '#devon') is True
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            worker.join(timeout=5)
+            loop.close()
+        assert backend.channel_keys() == {derive_secret('#devon')}
+        assert backend._own_channel_hashes() == {channel_hash_for('#devon')}

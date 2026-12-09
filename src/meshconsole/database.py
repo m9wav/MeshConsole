@@ -299,6 +299,7 @@ class DatabaseHandler:
         # Bumped whenever a message is stored; lets the web layer drop cached
         # chat answers the moment there is something new to show.
         self.messages_generation = 0
+        self.group_generation = 0        # goes up with every group chat packet stored
 
         # Read-connection pool
         self._read_pool: 'queue.LifoQueue[sqlite3.Connection]' = queue.LifoQueue()
@@ -1200,6 +1201,8 @@ class DatabaseHandler:
                 )
                 rowid = self.cursor.lastrowid
                 self.conn.commit()
+                if row[3] == 'GRP_TXT':
+                    self.group_generation += 1
                 logger.debug("Packet logged to database.")
                 return rowid
             except sqlite3.Error as e:

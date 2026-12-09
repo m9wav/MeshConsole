@@ -479,14 +479,10 @@
     .cm-spin { animation-duration: 2.4s; }
 }
 
-/* ── Overheard channels: public channels this station is not on, listed with
-      the rest but read-only. ─────────────────────────────────────────────── */
-.cm-item.is-overheard .cm-item-name { font-weight: 500; }
-
-/* Overheard messages are read-only: a dashed bubble sets them apart from chat
-   this station takes part in. */
-.cm-msg.is-overheard { align-self: flex-start; align-items: flex-start; }
-.cm-msg.is-overheard .cm-bubble { border-style: dashed; background: var(--surface-1); }
+/* ── A channel the radios only listen to looks like any other. The operator
+      alone gets a faint mark on its row, since sending there is not possible. */
+.cm-listen { display: inline-flex; flex: none; color: var(--text-3); opacity: 0.75; }
+.cm-listen .icon { font-size: 12px; }
 
 /* Footer line: channels whose names are unknown, shown only as activity. */
 .cm-ov-unknown {

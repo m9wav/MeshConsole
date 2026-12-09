@@ -217,7 +217,7 @@ export function partyRef(x, { cls = '' } = {}) {
             : html`<span class="node-guess ${cls}" data-tip="${guessTip(x)}">${x.name}${mark}</span>`;
     }
     if (x.kind === 'channel') {
-        if (x.name) return html`<span class="lv-chan" data-tip="Channel ${x.name} (ID ${x.hash}) — overheard; this station is not a member.">${icon('hash')}${x.name.replace(/^#/, '')}</span>`;
+        if (x.name) return html`<span class="lv-chan" data-tip="Channel ${x.name} (ID ${x.hash})">${icon('hash')}${x.name.replace(/^#/, '')}</span>`;
         return html`<span class="lv-chan faint" data-tip="A channel this station is not on (channel ID ${x.hash}).">${icon('hash')}${x.hash}</span>`;
     }
     return html`<span class="node-unknown faint" data-tip="${unknownTip(x)}">${x.hash ? html`<span class="mono">${x.hash}</span> ` : ''}unknown</span>`;

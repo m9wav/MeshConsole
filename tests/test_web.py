@@ -1946,8 +1946,8 @@ class TestOverheardChannels:
         body = client.get('/overheard-channels').get_json()
         devon = [c for c in body['recognised'] if c['name'] == '#Devon']
         assert devon and devon[0]['messages'] == 2
-        assert {m['text'] for m in devon[0]['recent']} == {'first', 'second'}
-        assert devon[0]['on_radio'] is False
+        assert [m['text'] for m in devon[0]['recent']] == ['second', 'first']      # newest first
+        assert 'on_radio' not in devon[0]                 # a channel a radio is on is not listed here at all
         assert body['unknown'] and body['unknown'][0]['packets'] >= 1
 
     def test_a_channel_is_named_only_once_a_message_is_read_on_it(self, tmp_db):
@@ -2043,7 +2043,84 @@ class TestOverheardChannels:
         _, _, client = make(tmp_db)
         body = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()
         assert [m['message'] for m in body['messages']] == ['net at 8', 'see you there']   # oldest first
-        assert all(m['overheard'] is True and m['is_self'] is False for m in body['messages'])
+        assert all(m['is_self'] is False for m in body['messages'])
+
+    def test_a_listened_message_is_shaped_like_a_stored_one(self, tmp_db):
+        # The reader shows both kinds of channel the same way, so a message read
+        # from a group packet has to carry what a stored one does: above all its
+        # sender, which is what makes the name in the thread a node to click.
+        tmp_db.log_message(_ts(4), 'M0ABC', 'channel:test', 'TEXT_MESSAGE', 'M0ABC: on our own channel',
+                           backend='meshcore')
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: net at 8'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'no name on this one'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        (stored,) = client.get('/channel-messages/test?backend=meshcore').get_json()['messages']
+        named, bare = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()['messages']
+        assert set(named) == set(stored)                     # the same fields, nothing to tell them apart by
+        assert (named['from_id'], named['from_name']) == ('G4XYZ', 'G4XYZ')
+        assert named['message'] == 'G4XYZ: net at 8'         # as stored ones are: the reader trims the name
+        assert named['to_id'] == 'channel:#Devon' and named['backend'] == 'meshcore'
+        assert bare['from_id'] == 'channel'                  # what a stored message with no name gets too
+
+    def test_the_list_names_who_spoke_last(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: first'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'M0ABC: latest'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        (devon,) = client.get('/overheard-channels').get_json()['recognised']
+        assert (devon['recent'][0]['sender'], devon['recent'][0]['text']) == ('M0ABC', 'M0ABC: latest')
+
+    def test_channels_are_listed_most_recent_first(self, tmp_db):
+        for _ in range(3):
+            tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#devon', 'G4XYZ: busy'), minutes_ago=30))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#cornwall', 'M0ABC: just now'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert [c['name'] for c in body['recognised']] == ['#cornwall', '#devon']
+
+    def test_the_radios_that_hear_a_channel_are_named(self, tmp_db):
+        packet = _overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: hello'))
+        tmp_db.log_packet({**packet, 'device_id': 'mc-1'})
+        _, _, client = make(tmp_db)
+        (devon,) = client.get('/overheard-channels').get_json()['recognised']
+        assert devon['devices'] == ['mc-1']
+
+    def test_a_channel_a_radio_is_on_is_not_listed_a_second_time(self, tmp_db):
+        # With two radios, the one that is not on '#test' hears it as group
+        # packets while the one that is stores its messages. It is one channel.
+        from meshconsole.meshcore_channels import derive_secret
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#test', 'G4XYZ: one of ours'), minutes_ago=2))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Test', 'G4XYZ: another spelling'), minutes_ago=1))
+        orch, _, client = make(tmp_db)
+        orch.backends[1].channel_keys = lambda: {derive_secret('#test')}
+        body = client.get('/overheard-channels').get_json()
+        # '#Test' has its own key: it is a different channel, and still listed.
+        assert [c['name'] for c in body['recognised']] == ['#Test']
+        assert body['unknown'] == []                         # nor does ours turn up as a bare hash
+
+    def test_a_message_heard_twice_is_one_message(self, tmp_db):
+        # Two radios hear the same packet, and one of them hears it again as a
+        # repeater passes it on. Saying the same thing a second time is a new
+        # packet, and stays.
+        once = _craft_group('#Devon', 'G4XYZ: net at 8', timestamp=1796750000)
+        again = _craft_group('#Devon', 'G4XYZ: net at 8', timestamp=1796750090)
+        tmp_db.log_packet({**_overheard('GRP_TXT', once, minutes_ago=5), 'device_id': 'mc-1'})
+        tmp_db.log_packet({**_overheard('GRP_TXT', once, minutes_ago=5), 'device_id': 'mc-2'})
+        tmp_db.log_packet({**_overheard('GRP_TXT', once.upper(), minutes_ago=4), 'device_id': 'mc-1'})
+        tmp_db.log_packet({**_overheard('GRP_TXT', again, minutes_ago=3), 'device_id': 'mc-1'})
+        _, _, client = make(tmp_db)
+        (devon,) = client.get('/overheard-channels').get_json()['recognised']
+        assert devon['messages'] == 2 and len(devon['recent']) == 2
+        assert sorted(devon['devices']) == ['mc-1', 'mc-2']
+        thread = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()['messages']
+        assert [m['message'] for m in thread] == ['G4XYZ: net at 8', 'G4XYZ: net at 8']
+
+    def test_a_new_message_shows_without_waiting_for_the_cache(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: first'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        url = '/channel-messages/%23Devon?backend=meshcore'
+        assert len(client.get(url).get_json()['messages']) == 1
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'M0ABC: second'), minutes_ago=1))
+        assert [m['from_id'] for m in client.get(url).get_json()['messages']] == ['G4XYZ', 'M0ABC']
 
     def test_unknown_channel_thread_stays_empty(self, tmp_db):
         tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'hush')))

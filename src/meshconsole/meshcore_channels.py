@@ -90,6 +90,19 @@ def channel_hash_for(name: str) -> str:
     return derive_hash(derive_secret(name))
 
 
+MAX_SENDER_NAME = 32     # the longest node name a radio can hold
+
+
+def group_sender(text: str) -> str:
+    """Who sent a channel message, read from its text.
+
+    A group packet names no sender in the clear.  By convention the text reads
+    ``Name: message``, and that is all anyone on the channel has to go on.
+    Returns ``''`` when the text does not start that way."""
+    name, sep, _rest = (text or "").partition(": ")
+    return name if sep and 0 < len(name) <= MAX_SENDER_NAME else ""
+
+
 def _as_bytes(payload) -> bytes | None:
     if isinstance(payload, (bytes, bytearray, memoryview)):
         return bytes(payload)
