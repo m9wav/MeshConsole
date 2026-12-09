@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.8.0 (2026-12-09)
+
+### Whoever sent a channel message can be clicked
+
+A MeshCore channel message says who sent it in its text only, so a sender was a node to click only when exactly one node the station knew went by that name. Most people chatting never announce themselves widely enough to be known that way, which left most names in a thread as plain text.
+
+- **Every sender in Chat opens a panel.** A name that belongs to one known node opens that node, as before. Any other name opens the same panel with what has been heard under it: when it was first and last heard, how many messages in the last day, and its recent messages with the channel each was on.
+- **Names that might be a known node say so.** When several known nodes go by the name, the panel lists them. When none does but a known node's name differs only in spacing, symbols or emoji, that node is offered as a similar name. Neither is picked for you.
+- **The same in the packet list.** A channel message in Live shows its sender in the From column, clickable in the same way, whether the station is on the channel or only hears it.
+
+### Fixed
+
+- Opening a channel message from the packet list could show "(no text)" although the row itself showed the message. The panel now shows the same words as the row. A message that cannot be read says why instead.
+
 ## 4.7.0 (2026-12-09)
 
 ### Every channel reads the same

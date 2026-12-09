@@ -1485,7 +1485,8 @@ class TestNewEndpoints:
         node = client.get('/api/node/!11112222').get_json()
         assert set(node) == {'id', 'name', 'short_name', 'backend', 'hw_model', 'role', 'first_seen',
                              'last_seen', 'position', 'telemetry', 'packets_24h', 'port_counts',
-                             'neighbors', 'recent_packets'}
+                             'neighbors', 'recent_packets', 'name_only'}
+        assert node['name_only'] is False
         assert node['name'] == 'Hilltop' and node['short_name'] == 'HILL'
         assert node['hw_model'] == 'TBEAM' and node['role'] == 'ROUTER' and node['backend'] == 'meshtastic'
         assert node['position']['lat'] == pytest.approx(50.7)
@@ -2061,6 +2062,51 @@ class TestOverheardChannels:
         assert named['message'] == 'G4XYZ: net at 8'         # as stored ones are: the reader trims the name
         assert named['to_id'] == 'channel:#Devon' and named['backend'] == 'meshcore'
         assert bare['from_id'] == 'channel'                  # what a stored message with no name gets too
+
+    def test_a_message_read_off_the_air_says_who_sent_it(self, tmp_db):
+        # The packet list shows the sender of a channel message the same way
+        # whichever kind of channel it was on.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: net at 8'), minutes_ago=2))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'no name on this one'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        bare, named = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert named['channel_text'] == 'G4XYZ: net at 8' and named['channel_sender'] == 'G4XYZ'
+        assert bare['channel_text'] == 'no name on this one' and 'channel_sender' not in bare
+
+    def test_a_sender_known_by_name_only_has_a_page(self, tmp_db):
+        # Stored under the name on one of the station's own channels: there is
+        # no key, so the name is all there is to look it up by.
+        tmp_db.log_packet(_packet('M0ABC', 'channel:test', 'TEXT_MESSAGE', 5, backend='meshcore',
+                                  text='M0ABC: on our own channel'))
+        _, _, client = make(tmp_db)
+        who = client.get('/api/node/M0ABC').get_json()
+        assert who['name_only'] is True and who['backend'] == 'meshcore'
+        assert who['name'] == 'M0ABC' and who['packets_24h'] == 1
+        assert [p['message'] for p in who['recent_packets']] == ['M0ABC: on our own channel']
+
+    def test_a_sender_heard_only_off_the_air_has_one_too(self, tmp_db):
+        again = _craft_group('#Devon', 'G4XYZ: net at 8')
+        tmp_db.log_packet(_overheard('GRP_TXT', again, minutes_ago=9))
+        tmp_db.log_packet(_overheard('GRP_TXT', again, minutes_ago=8))            # passed on by a repeater
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#cornwall', 'G4XYZ: and here'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'M0ABC: somebody else'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        who = client.get('/api/node/G4XYZ').get_json()
+        assert who['name_only'] is True and who['backend'] == 'meshcore'
+        assert who['packets_24h'] == 2 and who['port_counts'] == {'GRP_TXT': 2}   # heard twice is one message
+        assert [(p['channel_name'], p['channel_text']) for p in who['recent_packets']] == [
+            ('#cornwall', 'G4XYZ: and here'), ('#Devon', 'G4XYZ: net at 8')]      # newest first
+        assert who['first_seen'] < who['last_seen']
+        assert client.get('/api/node/G4XY').status_code == 404                    # the whole name, or nothing
+
+    def test_what_a_sender_said_on_both_kinds_of_channel_is_together(self, tmp_db):
+        tmp_db.log_packet(_packet('G4XYZ', 'channel:test', 'TEXT_MESSAGE', 6, backend='meshcore',
+                                  text='G4XYZ: on our own channel'))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: net at 8'), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        who = client.get('/api/node/G4XYZ').get_json()
+        assert who['packets_24h'] == 2
+        assert [p['port_name'] for p in who['recent_packets']] == ['GRP_TXT', 'TEXT_MESSAGE']
 
     def test_the_list_names_who_spoke_last(self, tmp_db):
         tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: first'), minutes_ago=3))

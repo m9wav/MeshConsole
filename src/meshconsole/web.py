@@ -1598,6 +1598,9 @@ def create_app(orchestrator):
                 packet['channel_name'] = decoded['channel_name']
                 if is_chat and decoded['text']:
                     packet['channel_text'] = decoded['text']
+                    who = group_sender(decoded['text'])
+                    if who:
+                        packet['channel_sender'] = who
             return
 
         target = _hash_party(parties['dest_hash'], nearby)
@@ -2001,7 +2004,13 @@ def create_app(orchestrator):
                 if live is not None:
                     break
 
-            if summary.get('last_seen') is None and live is None:
+            # A MeshCore channel message names its sender in its text only.  A
+            # sender that has not been heard announcing itself is known by that
+            # name alone: no key, so no node id.
+            name_only = not node_id.startswith(('!', 'mc:'))
+            heard = _heard_from(node_id) if name_only else []
+
+            if summary.get('last_seen') is None and live is None and not heard:
                 return jsonify({'success': False, 'error': 'Unknown node'}), 404
 
             # resolve_node_name falls back to the bare id (or the key prefix for
@@ -2037,6 +2046,23 @@ def create_app(orchestrator):
             recent = db.fetch_packets_filtered(node_filter=node_id, limit=20, include_dm=authed)
             if not authed:
                 recent = [p for p in recent if not is_dm(p)]
+
+            first_seen = summary.get('first_seen')
+            last_seen = summary.get('last_seen') or (live.last_seen if live else None)
+            packets_24h = summary.get('packets_24h', 0)
+            port_counts = dict(summary.get('port_counts', {}))
+            if heard:
+                # What was read off the air counts as much as what was stored.
+                times = [p.get('timestamp') or '' for p in heard]
+                day_ago = (datetime.now() - timedelta(hours=24)).isoformat()
+                in_day = sum(1 for t in times if t >= day_ago)
+                if in_day:
+                    port_counts['GRP_TXT'] = port_counts.get('GRP_TXT', 0) + in_day
+                    packets_24h += in_day
+                first_seen = min(t for t in (first_seen, min(times)) if t)
+                last_seen = max(t for t in (last_seen, max(times)) if t)
+                recent = sorted(recent + heard[:20], key=lambda p: p.get('timestamp') or '',
+                                reverse=True)[:20]
             _name_packets(recent)
             _enrich_packets(recent)
 
@@ -2044,17 +2070,18 @@ def create_app(orchestrator):
                 'id': node_id,
                 'name': name,
                 'short_name': short_name,
-                'backend': info.get('backend') or backend_of(node_id),
+                'backend': info.get('backend') or ('meshcore' if name_only else backend_of(node_id)),
                 'hw_model': info.get('hw_model') or '',
                 'role': info.get('role') or '',
-                'first_seen': summary.get('first_seen'),
-                'last_seen': summary.get('last_seen') or (live.last_seen if live else None),
+                'first_seen': first_seen,
+                'last_seen': last_seen,
                 'position': position,
                 'telemetry': telemetry,
-                'packets_24h': summary.get('packets_24h', 0),
-                'port_counts': summary.get('port_counts', {}),
+                'packets_24h': packets_24h,
+                'port_counts': port_counts,
                 'neighbors': _node_neighbors(node_id),
                 'recent_packets': recent,
+                'name_only': name_only,
             })
             return json_response(body)
         except Exception as e:
@@ -2402,6 +2429,41 @@ def create_app(orchestrator):
             return json_response(body)
         except Exception as e:
             return server_error('Reading overheard channels', e, recognised=[], unknown=[])
+
+    def _heard_from(sender, hours=OVERHEARD_WINDOW_HOURS):
+        """Packets of the channel messages one named sender was heard sending
+        on channels none of the radios is on: newest first, each message once.
+
+        A channel message names its sender inside its text only, so they are
+        found by reading every group message of the window; that one reading
+        is kept for half a minute and answers for every sender.  Messages on
+        the radios' own channels are left out: those are stored under the
+        sender's name."""
+        key = f'heard-from:{hours}'
+        by_sender = cache.get(key, ttl=30)
+        if by_sender is None:
+            learn_channel_names()
+            own = own_channel_keys()
+            cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+            by_sender, seen = {}, set()
+            heard = db.fetch_packets_filtered(port_filter='GRP_TXT', backend='meshcore', limit=5000)
+            # Oldest first: a message heard again keeps the time it was first heard.
+            for pk in sorted(heard, key=lambda p: p.get('timestamp') or ''):
+                if (pk.get('timestamp') or '') < cutoff:
+                    continue
+                raw = pk.get('raw_packet')
+                if not isinstance(raw, dict):
+                    continue
+                payload = raw.get('pkt_payload')
+                dec = decode_group(payload, channel_book, text_only=True)
+                who = group_sender(dec.get('text') or '') if dec else ''
+                if not who or derive_secret(dec['channel_name']) in own or same_packet(payload, seen):
+                    continue
+                by_sender.setdefault(who, []).append(pk)
+            for packets in by_sender.values():
+                packets.reverse()
+            cache.set(key, by_sender)
+        return [dict(p) for p in by_sender.get(sender, ())]
 
     def _overheard_channel_messages(channel_name, hours, limit, search):
         """Chat on a recognised channel that none of the radios is on.

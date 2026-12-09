@@ -137,6 +137,41 @@ export function nodeRef(id, name, { cls = '' } = {}) {
     return html`<span class="${cls}">${label}</span>`;
 }
 
+/* A MeshCore channel message says who sent it in its text only ("Name: hello"), so its
+ * sender is a name, not a node id. */
+const NOT_A_NAME = new Set(['', 'unknown', 'channel', 'self']);
+
+/** Whether a channel message's sender label is somebody's name. */
+export function isSenderName(name) {
+    return typeof name === 'string' && !isNodeId(name) && !NOT_A_NAME.has(name.trim().toLowerCase());
+}
+
+/** The sender of a channel message, by name. Opens that node when exactly one known node
+ *  goes by the name, and otherwise what has been heard under the name. */
+export function senderRef(name, { cls = '' } = {}) {
+    const label = String(name ?? '');
+    if (!isSenderName(label)) return html`<span class="${cls}">${label || 'Unknown'}</span>`;
+    const id = nodes.idForName(label);
+    return id
+        ? html`<button type="button" class="node-ref ${cls}" data-node-id="${id}" data-node-name="${label}">${label}</button>`
+        : html`<button type="button" class="node-ref ${cls}" data-sender="${label}">${label}</button>`;
+}
+
+/** Sender cell of a packet whose own from and to are the truth. */
+export function fromRef(p, { cls = '' } = {}) {
+    // A MeshCore channel message is stored under its sender's name.
+    if (p.backend === 'meshcore' && !isNodeId(p.from_id) && String(p.to_id ?? '').startsWith('channel:')) {
+        return senderRef(p.from_name || p.from_id, { cls });
+    }
+    return nodeRef(p.from_id, p.from_name, { cls });
+}
+
+/** What a text packet says, or '' when it could not be read. */
+export function packetText(p) {
+    if (p.backend === 'meshcore' && p.channel_hash) return p.channel_text || '';
+    return p.message || rawOf(p).text || '';
+}
+
 /** Destination cell: broadcast, channel or node. */
 export function destRef(p) {
     const to = String(p.to_id ?? '');
@@ -174,12 +209,18 @@ function party(info) {
 /**
  * { from, to } for a packet a MeshCore radio overheard, or null when the packet's own
  * from/to are the truth (everything on Meshtastic, adverts, messages to this station).
- * Each end is { kind: 'node'|'key'|'guess'|'unknown'|'channel', … }.
+ * Each end is { kind: 'node'|'key'|'guess'|'unknown'|'channel'|'sender', … }. A channel
+ * message that could be read names its sender in its text: that end is { kind: 'sender', name }.
  */
 export function packetParties(p) {
     if (!p || p.backend !== 'meshcore') return null;
     const nobody = () => ({ kind: 'unknown', hash: '', count: 0, names: [] });
-    if (p.channel_hash) return { from: nobody(), to: { kind: 'channel', hash: String(p.channel_hash), name: p.channel_name || '' } };
+    if (p.channel_hash) {
+        return {
+            from: isSenderName(p.channel_sender) ? { kind: 'sender', name: p.channel_sender } : nobody(),
+            to: { kind: 'channel', hash: String(p.channel_hash), name: p.channel_name || '' },
+        };
+    }
     const from = party(p.sender);
     const to = party(p.target_node);
     // `overheard` covers packets that name neither end, whatever sender they were stored
@@ -205,6 +246,7 @@ function unknownTip(x) {
 export function partyRef(x, { cls = '' } = {}) {
     if (!x) return html`<span class="faint">unknown</span>`;
     if (x.kind === 'node') return x.id ? nodeRef(x.id, x.name, { cls }) : html`<span class="${cls}">${x.name}</span>`;
+    if (x.kind === 'sender') return senderRef(x.name, { cls });
     if (x.kind === 'key') {
         const short = `${x.key.slice(0, 8)}…`;
         return html`<button type="button" class="node-ref node-key mono ${cls}" data-node-id="${x.id}" data-node-name="${x.id}"
@@ -226,7 +268,7 @@ export function partyRef(x, { cls = '' } = {}) {
 /** Plain name of one end, for sentences. '' when there is nothing worth saying. */
 export function partyText(x) {
     if (!x) return '';
-    if (x.kind === 'node' || x.kind === 'guess') return x.name;
+    if (x.kind === 'node' || x.kind === 'guess' || x.kind === 'sender') return x.name;
     if (x.kind === 'key') return `${x.key.slice(0, 8)}…`;
     if (x.kind === 'channel') return x.name || (x.hash ? `#${x.hash}` : '');
     return '';
@@ -251,13 +293,14 @@ export function packetSummary(p, { names = false } = {}) {
     const r = rawOf(p);
     const kind = packetType(p.port_name).kind;
     if (kind === 'text') {
+        const text = packetText(p);
+        if (text) return text;
         if (p.backend === 'meshcore' && p.channel_hash) {
-            if (p.channel_text) return p.channel_text;
             return p.channel_name
                 ? `Message on ${p.channel_name}, overheard — could not read`
                 : `Chat on a channel this station is not on, overheard${heardNear(p)}`;
         }
-        return p.message || r.text || '(no text)';
+        return '(no text)';
     }
     if (kind === 'position') {
         if (!hasCoords(p)) return 'Position (no fix)';

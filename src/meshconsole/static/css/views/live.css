@@ -249,6 +249,7 @@
 .nd-copy { max-width: 100%; min-width: 0; padding: 0 var(--sp-1); color: var(--text-3); }
 .nd-copy .mono { font-size: var(--text-xs); }
 .nd-first { font-size: var(--text-xs); }
+.nd-note { margin-top: var(--sp-3); font-size: var(--text-sm); }
 .nd-pos { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: auto; font-size: var(--text-2xs); }
 .nd-ports { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .nd-ports b { color: var(--text-2); font-weight: 600; }

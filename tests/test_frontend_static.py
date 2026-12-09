@@ -487,6 +487,7 @@ class TestListenedChannelsLookTheSame:
         body = self._function('buildMsg')
         assert 'overheard' not in body and '_listened' not in body
         assert 'nodeRef(who.id, who.name)' in body            # the sender is a node to click, as anywhere
+        assert 'senderRef(who.name)' in body                  # ...and so is one known by name only
 
     def test_the_only_mark_on_a_row_is_for_the_operator(self):
         row = self._function('channelRow')
@@ -497,3 +498,42 @@ class TestListenedChannelsLookTheSame:
         assert 'channels.concat(listened)' in _read(self.CHAT)
         listing = self._function('renderList')
         assert 'listedChannels(' in listing and listing.count('.map(channelRow)') == 2      # the list, and the spare slots
+
+
+
+class TestChannelSendersOpen:
+    """Whoever sent a channel message can be clicked, in Chat and in the packet list,
+    and a packet's panel shows the words its row does."""
+
+    PACKETS = os.path.join(JS, 'lib', 'packets.js')
+    DETAIL = os.path.join(JS, 'components', 'packet-detail.js')
+    DRAWER = os.path.join(JS, 'components', 'node-drawer.js')
+
+    def test_one_reading_of_a_text_packet_for_the_row_and_the_panel(self):
+        packets, detail = _read(self.PACKETS), _read(self.DETAIL)
+        assert 'export function packetText(p)' in packets
+        assert 'p.channel_text' in packets[packets.index('export function packetText(p)'):][:300]
+        assert 'const text = packetText(p);' in packets[packets.index('export function packetSummary('):]
+        assert 'const text = packetText(p);' in detail
+        assert '(no text)' not in detail                     # says why instead, when there is nothing to read
+
+    def test_a_sender_known_by_name_is_a_button(self):
+        packets = _read(self.PACKETS)
+        ref = packets[packets.index('export function senderRef('):packets.index('export function fromRef(')]
+        assert 'data-node-id="${id}"' in ref and 'data-sender="${label}"' in ref
+        assert "kind: 'sender'" in packets[packets.index('export function packetParties('):]
+        assert "'[data-sender]'" in _read(os.path.join(JS, 'app.js'))
+
+    def test_the_packet_list_uses_it(self):
+        assert 'fromRef(p)' in _read(os.path.join(JS, 'views', 'live.js'))
+        assert "fromRef(p, { cls: 'pd-name' })" in _read(self.DETAIL)
+
+    def test_a_name_opens_the_same_panel_as_a_node(self):
+        drawer = _read(self.DRAWER)
+        opener = drawer[drawer.index('export function openNode('):]
+        assert 'isSenderName(id)' in opener and 'channel nickname' not in drawer
+        assert 'nodes.named(d.id)' in drawer and 'nodes.similar(d.id)' in drawer
+        # No key to address: nothing to message or trace.
+        gate = drawer.index("${byName ? html`<p class=\"muted nd-note\">")
+        assert gate < drawer.index('data-nd="dm"')
+

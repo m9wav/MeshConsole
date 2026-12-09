@@ -41,6 +41,10 @@ function normalise(n) {
     };
 }
 
+/** A name with everything but its letters and digits taken out: "Gaz IW 🌴" and "gaz-iw" are alike. */
+const plain = (s) => str(s).normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const newestFirst = (a, b) => ageSeconds(a.lastSeen) - ageSeconds(b.lastSeen);
+
 /** A string that identifies one concrete node (as opposed to a channel sender label). */
 export function isNodeId(id) {
     return typeof id === 'string' && (/^![0-9a-f]{8}$/i.test(id) || /^mc:[0-9a-f]{6,64}$/i.test(id));
@@ -82,6 +86,17 @@ export const nodes = {
     idForName(name) {
         const hits = byName.get(String(name || '').toLowerCase());
         return hits && hits.length === 1 ? hits[0].id : null;
+    },
+    /** Every known node that goes by exactly this name, most recently heard first. */
+    named(name) {
+        return (byName.get(str(name).toLowerCase()) || []).slice().sort(newestFirst);
+    },
+    /** Known nodes whose name differs from this one only in spacing, symbols or emoji. */
+    similar(name, limit = 5) {
+        const want = plain(name);
+        if (want.length < 3) return [];
+        const exact = str(name).toLowerCase();
+        return list.filter((n) => n.name.toLowerCase() !== exact && plain(n.name) === want).sort(newestFirst).slice(0, limit);
     },
     /** Case-insensitive search over name, short name and id. */
     search(query, limit = 8) {

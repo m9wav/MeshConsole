@@ -287,6 +287,12 @@ function boot() {
         e.stopPropagation();
         ctx.openNode(el.getAttribute('data-node-id'), el.getAttribute('data-node-name') || '');
     });
+    // A channel message's sender that is known by name only opens what was heard under the name.
+    on(document, 'click', '[data-sender]', (e, el) => {
+        e.preventDefault();
+        e.stopPropagation();
+        ctx.openNode(el.getAttribute('data-sender'), el.getAttribute('data-sender'));
+    });
 
     const showPalette = () => openPalette({ views: VIEWS, openNode: (id, name) => ctx.openNode(id, name) });
     $('#palette-open').addEventListener('click', showPalette);

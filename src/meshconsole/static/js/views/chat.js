@@ -457,7 +457,7 @@ function buildMsg(m, prev) {
     const showSender = !m.is_self && isChannel;
     const el = ctx.node(ctx.html`
         <div class="cm-msg${m.is_self ? ' is-self' : ''}${grouped ? ' is-grouped' : ''}" data-key="${msgKey(m)}">
-            ${showSender ? ctx.html`<div class="cm-msg-sender" style="--h:${hashStr(who.name) % 360}">${ctx.packets.nodeRef(who.id, who.name)}</div>` : ''}
+            ${showSender ? ctx.html`<div class="cm-msg-sender" style="--h:${hashStr(who.name) % 360}">${ctx.isNodeId(who.id) ? ctx.packets.nodeRef(who.id, who.name) : ctx.packets.senderRef(who.name)}</div>` : ''}
             <div class="cm-bubble"><span class="cm-body"></span>
                 <span class="cm-meta num">${metaBits(m)}<time datetime="${d ? d.toISOString() : ''}" data-tip="${ctx.time.fmtDateTime(m.timestamp)}">${ctx.time.fmtClock(m.timestamp, false)}</time></span></div>
         </div>`);

@@ -1,12 +1,16 @@
 /* Node drawer: opened from anywhere a node name appears ([data-node-id]).
  * Uses /api/node/<id> (+ /telemetry) when the server has them and otherwise
- * derives the same picture from /nodes and /packets?node_filter=. */
+ * derives the same picture from /nodes and /packets?node_filter=.
+ *
+ * A MeshCore channel message names its sender in its text only, so a sender that
+ * has not been heard announcing itself is known by name alone ([data-sender]).
+ * It gets the same drawer, with what was heard under the name. */
 import { html, icon, setHTML, node, copyText, on } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import { openDrawer, closeDrawer, toast, errorState } from '../lib/ui.js';
 import { nodes, nodeState, isNodeId } from '../lib/nodes.js';
 import { parseTs, fmtDateTime, fmtSmart, agoLong, fmtDuration } from '../lib/time.js';
-import { packetType, packetTypeOf, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf } from '../lib/packets.js';
+import { packetType, packetTypeOf, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf, isSenderName } from '../lib/packets.js';
 import { mountMiniMap } from './minimap.js';
 import { sparkCard } from './sparkline.js';
 import { router } from '../lib/router.js';
@@ -33,7 +37,11 @@ async function fetchNode(id) {
     const dir = nodes.get(id);
     const packets = ((pk && pk.packets) || []);
     const from = packets.filter((p) => p.from_id === id);
-    if (!dir && !packets.length) throw new api.ApiError('Nothing has been heard from this node yet.', 404, null);
+    if (!dir && !packets.length) {
+        // A name is still a name with nothing stored under it: say so, and offer the nodes it may be.
+        if (!isNodeId(id)) return { id, name: id, backend: 'meshcore', name_only: true, recent_packets: [], port_counts: {}, neighbors: [] };
+        throw new api.ApiError('Nothing has been heard from this node yet.', 404, null);
+    }
     const pos = from.find(hasCoords);
     const tel = from.find((p) => packetType(p.port_name).kind === 'telemetry');
     const info = from.find((p) => packetType(p.port_name).kind === 'nodeinfo');
@@ -58,6 +66,7 @@ async function fetchNode(id) {
             air_util_tx: num(tel.air_util_tx), snr: sig.snr, rssi: sig.rssi, ts: tel.timestamp,
             uptime: num(tel.uptime_hours) !== null ? tel.uptime_hours * 3600 + (tel.uptime_minutes || 0) * 60 : null,
         } : (sig.snr !== null || sig.rssi !== null ? { snr: sig.snr, rssi: sig.rssi, ts: from[0].timestamp } : null),
+        name_only: !isNodeId(id),
         packets_24h: null,
         packets_sample: from.filter((p) => { const d = parseTs(p.timestamp); return d && d.getTime() >= dayAgo; }).length,
         port_counts: ports,
@@ -94,15 +103,26 @@ function tile(label, value, unit = '', sub = '') {
         <span class="tile-value">${value}${unit ? html`<small>${unit}</small>` : ''}</span>${sub ? html`<span class="tile-sub">${sub}</span>` : ''}</div>`;
 }
 
+/** The channel a message was sent on, as its sender's list shows it. */
+function heardOn(p) {
+    const to = String(p.to_id ?? '');
+    const name = p.channel_name || (to.startsWith('channel:') ? to.slice(8) : '');
+    return name ? `#${name.replace(/^#/, '')}` : '';
+}
+
 function renderDetail(body, d, ctx, drawer) {
     const state = nodeState(d.last_seen);
     const t = d.telemetry || {};
     const authed = store_auth().authenticated || !store_auth().required;
-    drawer.setTitle(d.name || d.id, d.short_name ? `${d.short_name} · ${d.id}` : d.id);
+    // Known by the name on its channel messages only: no key, so nothing to message or trace.
+    const byName = !!d.name_only || !isNodeId(d.id);
+    const sameName = byName ? nodes.named(d.id) : [];
+    const alike = byName ? nodes.similar(d.id) : [];
+    drawer.setTitle(d.name || d.id, byName ? 'Known by name only' : d.short_name ? `${d.short_name} · ${d.id}` : d.id);
 
     const tiles = [];
     tiles.push(tile('Last heard', d.last_seen ? agoLong(d.last_seen) : '—', '', d.last_seen ? fmtDateTime(d.last_seen, false) : ''));
-    if (num(d.packets_24h) !== null) tiles.push(tile('Packets 24 h', d.packets_24h.toLocaleString()));
+    if (num(d.packets_24h) !== null) tiles.push(tile(byName ? 'Messages 24 h' : 'Packets 24 h', d.packets_24h.toLocaleString()));
     if (num(t.battery) !== null) tiles.push(tile('Battery', t.battery > 100 ? 'USB' : t.battery, t.battery > 100 ? '' : '%', num(t.voltage) !== null ? `${t.voltage.toFixed(2)} V` : ''));
     else if (num(t.voltage) !== null) tiles.push(tile('Voltage', t.voltage.toFixed(2), 'V'));
     if (num(t.snr) !== null) tiles.push(tile('SNR', t.snr, 'dB', num(t.rssi) !== null ? `${t.rssi} dBm` : ''));
@@ -120,14 +140,22 @@ function renderDetail(body, d, ctx, drawer) {
                 ${backendBadge(d.backend)}
                 ${d.hw_model ? html`<span class="badge badge-type">${d.hw_model}</span>` : ''}
                 ${d.role ? html`<span class="badge">${d.role}</span>` : ''}
-                <button class="btn btn-ghost btn-sm nd-copy" type="button" data-nd="copy" data-tip="Copy node id">${icon('copy')}<span class="mono truncate">${d.id}</span></button>
+                ${byName ? '' : html`<button class="btn btn-ghost btn-sm nd-copy" type="button" data-nd="copy" data-tip="Copy node id">${icon('copy')}<span class="mono truncate">${d.id}</span></button>`}
             </div>
-            <div class="nd-actions">
+            ${byName ? html`<p class="muted nd-note">${sameName.length > 1
+                ? `${sameName.length} known nodes go by this name, and a channel message does not say which of them sent it.`
+                : 'Known only by the name on its channel messages. It has not been heard announcing itself, so there is no key, position or hardware to show.'}</p>`
+            : html`<div class="nd-actions">
                 <button class="btn btn-sm" type="button" data-nd="filter">${icon('filter')} Show in Live</button>
                 <button class="btn btn-sm" type="button" data-nd="dm">${icon(authed ? 'send' : 'lock')} Message</button>
                 <button class="btn btn-sm" type="button" data-nd="trace">${icon(authed ? 'route' : 'lock')} Traceroute</button>
-            </div>
+            </div>`}
         </section>
+
+        ${sameName.length || alike.length ? html`<section class="drawer-section">
+            <h3 class="section-title">${icon('radio-tower')} ${sameName.length ? 'Nodes with this name' : 'Nodes with a similar name'}</h3>
+            <ul class="nd-neigh">${(sameName.length ? sameName : alike).map((x) => html`<li>${nodeRef(x.id, x.name)}<span class="faint num">${x.lastSeen ? agoLong(x.lastSeen) : ''}</span></li>`)}</ul>
+        </section>` : ''}
 
         <section class="drawer-section"><div class="pd-tiles">${tiles}</div>
             ${d.first_seen ? html`<p class="faint nd-first">First heard ${fmtDateTime(d.first_seen, false)}</p>` : ''}</section>
@@ -147,22 +175,23 @@ function renderDetail(body, d, ctx, drawer) {
             <ul class="nd-neigh">${neighbors.map((nb) => html`<li>${nodeRef(nb.id, nb.name)}<span class="faint num">${nb.count ?? ''}${nb.count ? '×' : ''}</span></li>`)}</ul>
         </section>` : ''}
 
-        ${ports.length ? html`<section class="drawer-section">
+        ${ports.length && !byName ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('layers')} Traffic by type${d.source === 'derived' ? ' (recent sample)' : ''}</h3>
             <div class="nd-ports">${ports.map(([port, count]) => html`<span class="chip">${packetType(port).label}<b class="num">${count}</b></span>`)}</div>
         </section>` : ''}
 
         <section class="drawer-section">
-            <h3 class="section-title">${icon('list')} Recent packets</h3>
+            <h3 class="section-title">${icon('list')} ${byName ? 'Recent messages' : 'Recent packets'}</h3>
             ${recent.length ? html`<ul class="nd-recent">${recent.map((p, i) => {
                 const ty = packetTypeOf(p);
-                const out = p.from_id === d.id;
+                // A message read off the air is stored under the radio that heard it.
+                const out = byName || p.from_id === d.id;
                 return html`<li><button type="button" class="nd-pkt" data-nd-pkt="${i}">
                     <span class="num faint">${fmtSmart(p.timestamp)}</span>
-                    <span class="nd-dir ${out ? '' : 'in'}" data-tip="${out ? 'Sent by this node' : 'Addressed to this node'}">${icon(out ? 'arrow-up' : 'arrow-down')}</span>
-                    <span class="badge badge-type">${ty.label}</span>
+                    <span class="nd-dir ${out ? '' : 'in'}" data-tip="${out ? (byName ? 'Sent under this name' : 'Sent by this node') : 'Addressed to this node'}">${icon(out ? 'arrow-up' : 'arrow-down')}</span>
+                    <span class="badge badge-type">${(byName && heardOn(p)) || ty.label}</span>
                     <span class="truncate">${packetSummary(p, { names: true })}</span></button></li>`;
-            })}</ul>` : html`<p class="muted">No packets stored for this node.</p>`}
+            })}</ul>` : html`<p class="muted">${byName ? 'Nothing heard under this name in the last two days.' : 'No packets stored for this node.'}</p>`}
         </section>`);
 
     const cleanups = [];
@@ -230,14 +259,15 @@ export function initNodeDrawer({ getAuth }) {
 /** Open the node drawer. ctx: { openPacket } */
 export function openNode(id, name, ctx, { push = true } = {}) {
     if (!id) return;
-    if (!isNodeId(id)) {
-        toast.info('This sender is a channel nickname, not a single node, so there is no node page for it.');
+    const byName = !isNodeId(id);
+    if (byName && !isSenderName(id)) {
+        toast.info('This message does not say who sent it.');
         return;
     }
     openDrawer({
         key: `node:${id}`,
         title: nodes.name(id, name) || id,
-        subtitle: id,
+        subtitle: byName ? 'Known by name only' : id,
         render(body, drawer) {
             let cleanup = null;
             let alive = true;

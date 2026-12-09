@@ -3,7 +3,7 @@
 import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../lib/dom.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
-import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
+import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
 import { nodes } from '../lib/nodes.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
@@ -63,14 +63,27 @@ function overheardNote(p) {
     return `${what} This station heard it in passing.`;
 }
 
+/** Why a text packet has nothing to show. */
+function unreadNote(p) {
+    if (p.backend === 'meshcore' && p.channel_hash) {
+        return p.channel_name
+            ? `This message on ${p.channel_name} could not be read.`
+            : `This message is encrypted for a channel that has not been identified (channel ID ${p.channel_hash}), so it cannot be read here.`;
+    }
+    return 'This packet carried no text.';
+}
+
 function typeSection(p, mounts) {
     const r = rawOf(p);
     const kind = packetType(p.port_name).kind;
 
     if (kind === 'text') {
+        // The same words the list shows for this packet.
+        const text = packetText(p);
+        if (!text) return html`<p class="muted">${unreadNote(p)}</p>`;
         mounts.push((root) => {
             const b = root.querySelector('[data-msg]');
-            if (b) b.replaceChildren(linkify(p.message || r.text || '(no text)'));
+            if (b) b.replaceChildren(linkify(text));
         });
         return html`<div class="pd-bubble" data-msg></div>`;
     }
@@ -184,8 +197,8 @@ function render(body, p, ctx) {
     setHTML(body, html`
         <section class="drawer-section">
             <div class="pd-flow">
-                <div class="pd-end"><span class="section-title">From</span>${ends ? html`<span class="pd-name">${partyRef(ends.from)}</span>` : nodeRef(p.from_id, p.from_name, { cls: 'pd-name' })}
-                    <span class="mono faint truncate">${ends ? endId(ends.from) : p.from_id}</span></div>
+                <div class="pd-end"><span class="section-title">From</span>${ends ? html`<span class="pd-name">${partyRef(ends.from)}</span>` : fromRef(p, { cls: 'pd-name' })}
+                    <span class="mono faint truncate">${ends ? endId(ends.from) : senderIsNode ? p.from_id : ''}</span></div>
                 <span class="pd-arrow" aria-hidden="true">${icon('arrow-right')}</span>
                 <div class="pd-end"><span class="section-title">To</span><span class="pd-name">${ends ? partyRef(ends.to) : destRef(p)}</span>
                     <span class="mono faint truncate">${ends ? endId(ends.to) : p.to_id}</span></div>

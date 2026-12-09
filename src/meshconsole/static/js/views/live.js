@@ -1,7 +1,7 @@
 /* Live view: dense, keyed, virtualised packet log with filters in the URL. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
-import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, nodeRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
+import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -112,7 +112,7 @@ function createRow(p) {
             <span class="lv-time num" role="gridcell" data-tip="${fmtDateTime(p.timestamp)}">${fmtList(p.timestamp)}</span>
             <span class="lv-net" role="gridcell">${backendBadge(p.backend)}</span>
             <span class="lv-type" role="gridcell" title="${type.label}">${icon(type.icon)}<span>${type.label}</span></span>
-            <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${ends ? partyRef(ends.from) : nodeRef(p.from_id, p.from_name)}</span>
+            <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${ends ? partyRef(ends.from) : fromRef(p)}</span>
                 <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${ends ? partyRef(ends.to) : destRef(p)}</span></span>
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
             <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
