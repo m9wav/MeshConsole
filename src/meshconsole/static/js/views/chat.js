@@ -843,6 +843,8 @@ function renderComposer() {
     }
     const over = active.kind === 'channel' ? overheardChannel(active.name) : null;
     if (over) {
+        // How to join is advice for whoever runs the station: a visitor gets no note at all.
+        if (!canOperate()) { els.composer.hidden = true; ctx.setHTML(els.composer, null); return; }
         ctx.setHTML(els.composer, html`<div class="cm-compose-note">${ctx.icon('radio')}<span>Read-only — this station is not a member of <b>${active.name}</b>. Add it to a radio to join in and send.</span></div>`);
         return;
     }
@@ -967,6 +969,7 @@ function openChannelInfo() {
     const canManage = canOperate() && ch.index >= 0 && manageable.length > 0;
     const note = canManage ? ''
         : !canOperate() && ch.index >= 0 && manageable.length ? 'Sign in as the operator to rename this channel.'
+        : !canOperate() ? ''   // the rest is about running the station: signed-in only
         : ch.backend === 'meshtastic' ? 'Meshtastic channels are configured on the radio itself.'
         : !devices.length ? 'No radio is connected for this channel, so only its history is available.' : '';
     const m = ctx.ui.openModal({

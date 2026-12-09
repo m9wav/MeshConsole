@@ -432,3 +432,33 @@ class TestMaps:
         """A tile layer made anywhere else would go out without the Referer."""
         makers = [_rel(path) for path in JS_FILES if 'tileLayer(' in _strip_js_comments(_read(path))]
         assert makers == [os.path.join('static', 'js', 'lib', 'libs.js')]
+
+
+class TestChatNotes:
+    """Notes about running the station are for its operator, not for visitors."""
+
+    CHAT = os.path.join(JS, 'views', 'chat.js')
+
+    def _composer(self):
+        source = _read(self.CHAT)
+        start = source.index('function renderComposer()')
+        return source[start:source.index('\nfunction ', start + 1)]
+
+    def test_join_advice_needs_a_signed_in_operator(self):
+        composer = self._composer()
+        gate = composer.index('if (!canOperate()) { els.composer.hidden = true;')
+        advice = composer.index('is not a member of')
+        assert composer.index('if (over) {') < gate < advice
+
+    def test_radio_advice_needs_a_signed_in_operator(self):
+        composer = self._composer()
+        signed_out = composer.index('Sign in as the operator to send')
+        assert signed_out < composer.index('no connected radio carries this channel')
+
+    def test_channel_details_keep_station_notes_for_the_operator(self):
+        source = _read(self.CHAT)
+        start = source.index('function openChannelInfo()')
+        body = source[start:source.index('const m = ctx.ui.openModal', start)]
+        gate = body.index(": !canOperate() ? ''")
+        assert gate < body.index('configured on the radio itself')
+        assert gate < body.index('only its history is available')

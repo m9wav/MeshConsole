@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.6.1 (2026-12-09)
+
+### Station notes are for the operator
+
+- In Chat, a channel the station only listens to no longer tells every visitor that the station is not a member and how to add it to a radio. That note is now shown to the signed-in operator only; a visitor sees the messages and nothing underneath.
+- The channel details window likewise keeps its notes about how the radios are set up for the operator.
+
 ## 4.6.0 (2026-12-08)
 
 ### Channel names are learned from the air
