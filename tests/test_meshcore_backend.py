@@ -86,6 +86,9 @@ class FakeMeshCore:
     async def start_auto_message_fetching(self):
         pass
 
+    def set_decrypt_channel_logs(self, value):
+        self.matching_paths = value
+
     @classmethod
     async def create_ble(cls, address, pin=None):
         return cls()
@@ -321,6 +324,18 @@ class TestChannelMessageConversion:
                 ("ADVERT", "aabbcc", 1, 3, 0)):         # not a group text at all
             self._heard(backend, kind, path, size)
             assert "path" not in self._deliver(backend, path_len=hops, path_hash_mode=mode), (kind, path)
+
+    def test_nothing_is_guessed_after_the_library_looked_and_found_no_frame(self, backend):
+        self._heard(backend, "GRP_TXT", "aabbcc")
+        assert "path" not in self._deliver(backend, path_len=3, path_hash_mode=0, txt_hash=1234)
+
+    def test_connecting_asks_the_library_to_match_messages_to_their_frames(self):
+        import inspect
+        from meshconsole.backend.meshcore import MeshCoreBackend
+        source = inspect.getsource(MeshCoreBackend._async_connect)
+        assert 'set_decrypt_channel_logs' in source and 'ask(True)' in source
+        # ...and a library too old to have it is left alone
+        assert 'getattr(self._meshcore, "set_decrypt_channel_logs", None)' in source
 
     def test_a_path_the_radio_gives_is_kept(self, backend):
         self._heard(backend, "GRP_TXT", "ddeeff")

@@ -560,6 +560,11 @@ class TestMessagePathAndPeople:
         # A delivered message gives a mode where the receive log gives a size.
         assert 'path_hash_size' in detail and 'path_hash_mode' in detail
 
+    def test_a_packet_with_hops_but_no_path_says_so(self):
+        detail = _read(self.DETAIL)
+        assert 'The radio did not report which repeaters those were.' in detail
+        assert 'Heard directly: no repeater passed this on.' in detail
+
     def test_the_map_draws_only_named_and_placed_hops(self):
         source = _read(self.PATHMAP)
         assert "h.how !== 'unknown'" in source

@@ -724,6 +724,17 @@ class MeshCoreBackend(MeshBackend):
         self._meshcore.subscribe(EventType.RX_LOG_DATA, self._on_rx_log_data)
         self._meshcore.subscribe(EventType.MESSAGES_WAITING, self._on_messages_waiting)
 
+        # A delivered channel message says how many hops it took, not which
+        # repeaters they were.  The library can match the message to the frame
+        # that carried it and hand over that frame's path.  Older releases did
+        # so unasked; newer ones wait to be told.
+        ask = getattr(self._meshcore, "set_decrypt_channel_logs", None)
+        if callable(ask):
+            try:
+                ask(True)
+            except Exception as exc:
+                logger.debug(f"Channel path matching not turned on: {exc}")
+
         # Fetch contacts — payload is dict[full_pubkey_hex -> contact_dict]
         contacts_result = await self._meshcore.commands.get_contacts(lastmod=0)
         if contacts_result and hasattr(contacts_result, "payload") and contacts_result.payload:
@@ -856,12 +867,14 @@ class MeshCoreBackend(MeshBackend):
             enriched["snr"] = snr
         if rssi is not None:
             enriched["rssi"] = rssi
-        # Some radios deliver a channel message with the number of hops it
-        # took but not the path.  The receive-log frame just before it is the
-        # one that carried it: take its path, but only when the two agree on
-        # what it was -- a group text, the same number of hops, named by the
-        # same number of bytes.
-        if not enriched.get("path") and rx_path and rx_type == "GRP_TXT":
+        # A library that does not match a message to its frame leaves the
+        # path out.  The receive-log frame just before the message is the one
+        # that carried it: take its path, but only when the two agree on what
+        # it was -- a group text, the same number of hops, named by the same
+        # number of bytes.  A library that looked and found nothing (it leaves
+        # txt_hash) has the better answer, so nothing is guessed after it.
+        if (not enriched.get("path") and rx_path and rx_type == "GRP_TXT"
+                and "txt_hash" not in payload):
             hops, mode = payload.get("path_len"), payload.get("path_hash_mode")
             if (isinstance(hops, int) and not isinstance(hops, bool)
                     and len(rx_path) == hops * rx_hs * 2

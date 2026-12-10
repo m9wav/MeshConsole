@@ -282,6 +282,10 @@ function render(body, p, ctx) {
         </section>` : hasRoute ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('route')} Path to this station · ${p.route_hops.length} hops</h3>
             ${routePathHTML(p.route_hops, { legend: true })}
+        </section>` : p.backend === 'meshcore' && hops !== null ? html`<section class="drawer-section">
+            <h3 class="section-title">${icon('route')} Path to this station</h3>
+            <p class="muted">${hops === 0 ? 'Heard directly: no repeater passed this on.'
+                : `Passed on ${hops} time${hops === 1 ? '' : 's'} on the way here. The radio did not report which repeaters those were.`}</p>
         </section>` : ''}
 
         <section class="drawer-section">

@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.9.2 (2026-12-10)
+
+### Fixed
+
+- **Channel messages with a hop count but no route.** The MeshCore library can match a delivered channel message to the frame that carried it, which is where the message's path comes from. Releases up to 2.3.0 did this unasked; later ones wait to be told, so a station on a newer library recorded how many hops each message took and nothing else. MeshConsole now asks for the matching when it connects. The fallback added in 4.9.1 stays for a library that cannot do it, and no longer guesses after the library has looked and found nothing.
+- A message whose path was never recorded now says so when opened ("Passed on 12 times on the way here. The radio did not report which repeaters those were.") instead of showing no path section at all. A message heard directly says that too.
+
 ## 4.9.1 (2026-12-10)
 
 ### Fixed
