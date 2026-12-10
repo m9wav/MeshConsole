@@ -1,12 +1,14 @@
 /* Packet detail drawer: decoded fields for every packet type, the route path,
  * a lazy mini-map and the raw JSON. */
 import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../lib/dom.js';
+import { api } from '../lib/api.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
 import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
 import { nodes } from '../lib/nodes.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
+import { mountPathMap } from './path-map.js';
 import { isNodeId } from '../lib/nodes.js';
 import { router } from '../lib/router.js';
 
@@ -178,6 +180,57 @@ function typeSection(p, mounts) {
     return payload ? html`<p class="pd-payload mono">${payload}</p>` : html`<p class="muted">No decoded content for this packet type.</p>`;
 }
 
+/** The path a MeshCore packet carries: { hex, size, hops }, or null. */
+function pathOf(p) {
+    if (p.backend !== 'meshcore') return null;
+    const r = rawOf(p);
+    const hex = typeof r.path === 'string' ? r.path : '';
+    // The radio's receive log gives bytes per hop; a delivered message gives a mode, one less.
+    const size = [1, 2, 3].includes(Number(r.path_hash_size)) ? Number(r.path_hash_size)
+        : [1, 2].includes(Number(r.path_hash_mode)) ? Number(r.path_hash_mode) + 1 : 1;
+    if (!hex || hex.length % (size * 2)) return null;
+    return { hex, size, hops: hex.length / (size * 2) };
+}
+
+/** What the path section says above the map. */
+function pathNote(hops) {
+    const n = hops.length;
+    const named = hops.filter((h) => h.how !== 'unknown').length;
+    const count = named === n ? (n === 1 ? 'The repeater is identified.' : `All ${n} repeaters identified.`)
+        : named ? `${named} of ${n} repeaters identified.`
+        : n === 1 ? 'The repeater could not be identified.' : `None of the ${n} repeaters could be identified.`;
+    if (hops.every((h) => h.how === 'certain')) return count;
+    return `${count} A path names each repeater by the start of its key, so a name is shown only where a link seen on other paths confirms it.`;
+}
+
+/** Fill the path section from the server's reading of the path. Returns a cleanup function. */
+function mountPath(host, p, path) {
+    let cleanup = null;
+    let alive = true;
+    api.get('/api/path', { params: { path: path.hex, size: path.size }, stream: 'packet-path' }).then((d) => {
+        if (!alive) return;
+        const hops = (d && d.hops) || [];
+        if (!hops.length) throw new Error('No path');
+        setHTML(host, html`<p class="pd-path-note muted">${pathNote(hops)}</p>
+            <div data-path-map></div>
+            ${routePathHTML(hops)}`);
+        const mapHost = host.querySelector('[data-path-map]');
+        cleanup = mountPathMap(mapHost, d);
+        if (!cleanup) mapHost.remove();
+    }).catch((e) => {
+        if (!alive || api.isAbort(e)) return;
+        // The path as the packet list reads it is better than nothing.
+        setHTML(host, Array.isArray(p.route_hops) && p.route_hops.length
+            ? routePathHTML(p.route_hops, { legend: true })
+            : html`<p class="muted">The path could not be read.</p>`);
+    });
+    return () => {
+        alive = false;
+        api.cancel('packet-path');
+        if (cleanup) cleanup();
+    };
+}
+
 function render(body, p, ctx) {
     const mounts = [];
     const r = rawOf(p);
@@ -185,6 +238,8 @@ function render(body, p, ctx) {
     const hops = packetHops(p);
     const type = packetTypeOf(p);
     const hasRoute = Array.isArray(p.route_hops) && p.route_hops.length > 0;
+    const path = pathOf(p);
+    if (path) mounts.push((root) => mountPath(root.querySelector('[data-path]'), p, path));
     const ends = packetParties(p);
     // For an overheard packet the node worth opening or filtering by is its real sender,
     // when the packet names one exactly.
@@ -220,7 +275,11 @@ function render(body, p, ctx) {
             ${typeSection(p, mounts)}
         </section>
 
-        ${hasRoute ? html`<section class="drawer-section">
+        ${path ? html`<section class="drawer-section">
+            <h3 class="section-title">${icon('route')} Path to this station · ${path.hops} hop${path.hops === 1 ? '' : 's'}</h3>
+            <div class="pd-path" data-path><div class="nd-loading" aria-busy="true"><span class="skeleton" style="width:70%"></span>
+                <span class="skeleton" style="width:100%;height:120px"></span></div></div>
+        </section>` : hasRoute ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('route')} Path to this station · ${p.route_hops.length} hops</h3>
             ${routePathHTML(p.route_hops, { legend: true })}
         </section>` : ''}

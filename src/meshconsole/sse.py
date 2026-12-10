@@ -12,6 +12,8 @@ import logging
 import queue
 import threading
 
+from meshconsole.path_solver import path_hash_size
+
 logger = logging.getLogger(__name__)
 
 
@@ -102,7 +104,7 @@ def build_trail(packet_dict: dict, db_handler, decode_route) -> list[dict]:
         return []
 
     path_hex = raw.get('path', '') or ''
-    hash_size = raw.get('path_hash_size', 1) or 1
+    hash_size = path_hash_size(raw)
     hops: list[dict] = []
     if path_hex and len(path_hex) >= 2 * hash_size:
         try:

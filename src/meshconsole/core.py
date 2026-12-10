@@ -62,6 +62,7 @@ from meshconsole.logging_setup import configure_logging
 from meshconsole.mesh_graph import build_device_edge_counts, build_mesh_graph
 from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
+from meshconsole.path_solver import PathSolver, path_hash_size
 from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
 from meshconsole.sse import SSEBroker, build_trail
@@ -169,6 +170,10 @@ class MeshtasticTool:
         self._start_retention()
 
         self.route_analyzer = RouteAnalyzer(self.db_handler)
+        # Names the repeaters on a path from links seen on fully named paths.
+        self.path_solver = PathSolver(self.db_handler)
+        if not len(self.path_solver.book):
+            threading.Thread(target=self._backfill_path_links, name='path-links', daemon=True).start()
         self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup)
         self._sse = SSEBroker(max_subscribers=self.settings.sse_max_clients)
 
@@ -498,11 +503,15 @@ class MeshtasticTool:
         if backend_str == 'meshcore':
             path_hex = raw.get('path', '')
             if path_hex and len(path_hex) >= 4:
+                hash_size = path_hash_size(raw)
                 try:
-                    hash_size = raw.get('path_hash_size', 1) or 1
                     self.route_analyzer.learn_route(self.decode_route(path_hex, hash_size))
                 except Exception as e:
                     logger.debug(f"Route learning failed: {e}")
+                try:
+                    self.path_solver.learn(path_hex, hash_size)
+                except Exception as e:
+                    logger.debug(f"Path link learning failed: {e}")
 
         # 3. Materialise NODEINFO observations into nodes_live
         if packet.port_name in _NODEINFO_PORTS:
@@ -1402,6 +1411,26 @@ class MeshtasticTool:
     def _get_nodeinfo_evidence(self) -> dict[str, dict]:
         return self._decoder.get_nodeinfo_evidence()
 
+    def _backfill_path_links(self, max_rows: int = 300000) -> None:
+        """Learn the links that traffic already in the database shows.
+
+        Runs once, in the background, the first time there are none: without
+        it a path could only be named from what is heard after the upgrade."""
+        started = time.time()
+        paths = links = 0
+        try:
+            for raw in self.db_handler.iter_recent_meshcore_raw(max_rows):
+                size = path_hash_size(raw)
+                if size < 2 or not raw.get('path'):
+                    continue
+                paths += 1
+                links += self.path_solver.learn(raw.get('path'), size)
+            self.path_solver.book.flush()
+        except Exception as e:
+            logger.warning(f"Path links backfill stopped: {e}")
+        logger.info(f"Path links: read {paths} fully named paths from history, "
+                    f"{len(self.path_solver.book)} links known ({time.time() - started:.1f}s)")
+
     def decode_route(self, path_hex: str, hash_size: int = 1) -> list[dict]:
         """Decode a MeshCore path to a list of hop dicts.
 
@@ -1516,6 +1545,11 @@ class MeshtasticTool:
             self.route_analyzer.flush()
         except Exception as e:
             logger.error(f"Error flushing route analyzer: {e}")
+
+        try:
+            self.path_solver.book.flush()
+        except Exception as e:
+            logger.error(f"Error saving path links: {e}")
 
         try:
             stop_prune = getattr(self.db_handler, 'stop_prune_thread', None)

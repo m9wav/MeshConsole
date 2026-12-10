@@ -537,3 +537,45 @@ class TestChannelSendersOpen:
         gate = drawer.index("${byName ? html`<p class=\"muted nd-note\">")
         assert gate < drawer.index('data-nd="dm"')
 
+
+
+class TestMessagePathAndPeople:
+    """A chat message opens the way it took to get here, and a channel lists who has been on it."""
+
+    CHAT = os.path.join(JS, 'views', 'chat.js')
+    DETAIL = os.path.join(JS, 'components', 'packet-detail.js')
+    PATHMAP = os.path.join(JS, 'components', 'path-map.js')
+    ROUTE = os.path.join(JS, 'components', 'route-path.js')
+
+    def test_the_hop_count_on_a_message_opens_its_packet(self):
+        chat = _read(self.CHAT)
+        bits = chat[chat.index('function metaBits('):chat.index('function buildMsg(')]
+        assert 'data-msg-packet="${m.packet_id}"' in bits
+        assert "'[data-msg-packet]'" in chat and '/api/packet/' in chat and 'ctx.openPacket(d.packet)' in chat
+
+    def test_the_packet_panel_reads_the_path_from_the_server_and_draws_it(self):
+        detail = _read(self.DETAIL)
+        assert "api.get('/api/path'" in detail and 'mountPathMap(mapHost, d)' in detail
+        assert 'routePathHTML(hops)' in detail              # chips and map say the same thing
+        # A delivered message gives a mode where the receive log gives a size.
+        assert 'path_hash_size' in detail and 'path_hash_mode' in detail
+
+    def test_the_map_draws_only_named_and_placed_hops(self):
+        source = _read(self.PATHMAP)
+        assert "h.how !== 'unknown'" in source
+        assert 'b.step - a.step === 1' in source            # dashed where it bridges hops it cannot show
+        assert 'tip.textContent' in source                   # names go in as text, never as markup
+
+    def test_an_unnamed_hop_shows_no_guess(self):
+        route = _read(self.ROUTE)
+        assert "if (hop.how) return hop.how === 'unknown' ? 'none' : 'high';" in route
+        assert "hop.how === 'unknown' ? ''" in route
+
+    def test_a_channel_lists_who_has_been_on_it(self):
+        chat = _read(self.CHAT)
+        assert 'const PEOPLE_DAYS = 7;' in chat and '/channel-people/' in chat
+        row = chat[chat.index('function personRow('):chat.index('function openPeople(')]
+        # A person is a node: shown the same way whichever kind of sender it is.
+        assert 'ctx.packets.nodeRef(p.id, p.name)' in row and 'ctx.packets.senderRef(' in row
+        assert 'name only' not in row.lower()
+

@@ -1,5 +1,21 @@
 # Changelog
 
+## 4.9.0 (2026-12-10)
+
+### How a message got here
+
+- **A message's hop count opens its route.** In Chat, each received channel message shows how many hops it took. Click it for the message's packet, with the repeaters it passed through in order and the route drawn on a map as far as your station.
+- **Only repeaters that can be named are named.** A MeshCore path names each repeater by the start of its key: one byte on older firmware, which dozens of known nodes share, or two or three on newer firmware, which usually names one. MeshConsole now learns which repeaters hear each other from the paths that name their hops in full, and names a one-byte hop only where such a link joins it to the hop beside it. Measured against paths whose repeaters are known, hops named this way were right 99 times in 100; picking the nearest node that shares the byte was right about one time in three. A hop with no link to go by is shown as its ID and left off the map, and the line is dashed where it bridges one.
+- **It gets better as it listens.** The links are kept between restarts, and the first start after upgrading reads them from the traffic already stored. Every path in the packet list opens the same panel.
+
+### Who is on a channel
+
+- Each channel in Chat has a people button with a count. It lists everyone heard on the channel in the last seven days, most recent first, with how much they said and when they were last heard. Each name opens that node, as a sender's name in the thread does.
+
+### Fixed
+
+- A message delivered by the companion radio with two- or three-byte path hashes was read one byte at a time, so it showed twice or three times as many hops as it took, under the wrong repeater names. About one message in ten was affected, and the same misreading fed the path learning.
+
 ## 4.8.0 (2026-12-09)
 
 ### Whoever sent a channel message can be clicked

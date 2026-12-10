@@ -53,6 +53,7 @@ from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
     ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash, group_sender)
 from meshconsole.models import BackendType
+from meshconsole.path_solver import MAX_PATH_BYTES, PathSolver, path_hash_size, split_path
 
 logger = logging.getLogger(__name__)
 
@@ -906,6 +907,38 @@ def create_app(orchestrator):
         """The same for channel chat that is read from group packets."""
         return getattr(db, 'group_generation', 0)
 
+    # Names the repeaters on a MeshCore path (see path_solver).
+    path_solver = getattr(orchestrator, 'path_solver', None) or PathSolver(db)
+
+    def _hop_count(raw, backend):
+        """How many times a packet was passed on before it was heard, or None."""
+        if not isinstance(raw, dict):
+            return None
+        whole = lambda v: isinstance(v, int) and not isinstance(v, bool)   # noqa: E731
+        if backend == 'meshcore':
+            hops = raw.get('path_len')
+            return hops if whole(hops) and 0 <= hops < MAX_PATH_BYTES else None
+        start, limit = raw.get('hopStart'), raw.get('hopLimit')
+        return start - limit if whole(start) and whole(limit) and start >= limit else None
+
+    def _station_point():
+        """Where the station's MeshCore radio says it is, ``{lat, lon, name}``, or None."""
+        for b in getattr(orchestrator, 'backends', []):
+            local = getattr(b, 'local_node_id', None) or ''
+            if not str(local).startswith('mc:'):
+                continue
+            try:
+                own = b.get_nodes().get(local)
+            except Exception:
+                own = None
+            lat, lon = getattr(own, 'latitude', None), getattr(own, 'longitude', None)
+            name = getattr(own, 'display_name', '') or ''
+            if not (lat and lon):
+                lat, lon = path_solver.position(local[3:]) or (None, None)
+            if lat and lon:
+                return {'lat': float(lat), 'lon': float(lon), 'name': name}
+        return None
+
     def same_packet(payload, seen):
         """Whether this very group packet has been counted already.
 
@@ -1570,7 +1603,7 @@ def create_app(orchestrator):
         path = raw.get('path', '')
         if not isinstance(path, str):
             path = ''
-        hash_size = raw.get('path_hash_size', 1) or 1
+        hash_size = path_hash_size(raw)
         if path and len(path) >= 4:
             packet['route_hops'] = orchestrator.decode_route(path, hash_size)
 
@@ -2087,6 +2120,41 @@ def create_app(orchestrator):
         except Exception as e:
             return server_error('Reading node', e)
 
+    @app.route('/api/packet/<int:packet_id>')
+    def api_packet(packet_id):
+        """One stored packet, as the packet list gives it."""
+        try:
+            packet = db.fetch_packet(packet_id)
+            if not packet or (not is_authenticated() and is_dm(packet)):
+                return jsonify({'success': False, 'error': 'Unknown packet'}), 404
+            _name_packets([packet])
+            _enrich_packets([packet])
+            return json_response(dumps({'packet': packet}))
+        except Exception as e:
+            return server_error('Reading packet', e)
+
+    @app.route('/api/path')
+    def api_path():
+        """The repeaters a MeshCore path went through, in the order travelled.
+
+        Query: ``path`` (hex, as a packet carries it) and ``size`` (bytes per
+        hop, 1 to 3).  A hop is named only when the packet names it outright
+        or a link seen on a fully named path joins it to its neighbour; the
+        rest come back as ``how: unknown``.  ``station`` is where this
+        station is, when its radio says."""
+        path_hex = str_arg('path', MAX_PATH_BYTES * 2)
+        size = int_arg('size', 1, 1, 3)
+        if not split_path(path_hex, size):
+            raise BadRequest("'path' is not a packet path")
+        try:
+            station = _station_point()
+            hops = path_solver.solve(path_hex, size,
+                                     station=(station['lat'], station['lon']) if station else None)
+            return jsonify({'hops': hops, 'station': station,
+                            'named': sum(1 for h in hops if h['how'] != 'unknown')})
+        except Exception as e:
+            return server_error('Reading path', e, hops=[])
+
     # ── Sending ───────────────────────────────────────────────
 
     def _send_direct(destination, data):
@@ -2508,8 +2576,21 @@ def create_app(orchestrator):
                 'message': text,
                 'backend': 'meshcore',
                 'device_id': pk.get('device_id') or '',
+                'packet_id': pk.get('id'),
+                'hops': _hop_count(raw, 'meshcore'),
             })
         return out[-limit:]
+
+    def _attach_packets(channel_name, messages):
+        """Give each stored channel message the packet it came in: its id, and
+        how many hops it took.  A message this station sent has neither."""
+        if not messages:
+            return
+        index = db.fetch_channel_packet_index(channel_name, messages[0]['timestamp'])
+        for m in messages:
+            packet_id, stored = index.get((m['timestamp'], m['from_id']), (None, None))
+            m['packet_id'] = packet_id
+            m['hops'] = _hop_count(decode_raw_packet(stored), m.get('backend')) if packet_id else None
 
     @app.route('/channel-messages/<path:channel_name>')
     def get_channel_messages(channel_name):
@@ -2530,7 +2611,9 @@ def create_app(orchestrator):
                 channel_name, limit=limit, hours=hours, search=search, backend=backend)
             # A recognised channel this station is not a member of has no stored
             # channel messages; read its overheard chat on demand instead.
-            if not messages and backend in (None, '', 'meshcore'):
+            if messages:
+                _attach_packets(channel_name, messages)
+            elif backend in (None, '', 'meshcore'):
                 messages = _overheard_channel_messages(channel_name, hours, limit, search)
             # MeshCore channel senders are already names; only resolve real ids
             node_ids = {m['from_id'] for m in messages
@@ -2545,6 +2628,44 @@ def create_app(orchestrator):
             return json_response(body)
         except Exception as e:
             return server_error('Reading channel messages', e, messages=[])
+
+    @app.route('/channel-people/<path:channel_name>')
+    def channel_people(channel_name):
+        """Who has spoken on a channel in the last few days, most recent first."""
+        if len(channel_name) > 128:
+            raise BadRequest('Channel name is too long')
+        days = int_arg('days', 7, 1, 30)
+        backend = backend_arg()
+        cache_key = f"ch-people:{channel_name}:{days}:{backend or ''}"
+        cached = cache.get(cache_key, ttl=60)
+        if cached:
+            return json_response(cached)
+        try:
+            people = db.fetch_channel_people(channel_name, days=days, backend=backend)
+            if not people and backend in (None, '', 'meshcore'):
+                # A channel none of the radios is on: its chat is read off the air.
+                spoke = {}
+                for m in _overheard_channel_messages(channel_name, days * 24, 5000, None):
+                    who = spoke.setdefault(m['from_id'], {'from_id': m['from_id'], 'messages': 0, 'last': ''})
+                    who['messages'] += 1
+                    who['last'] = max(who['last'], m['timestamp'])
+                people = sorted(spoke.values(), key=lambda w: w['last'], reverse=True)
+            # A message that names nobody is nobody's.
+            people = [w for w in people if w['from_id'] not in ('channel', 'Unknown')]
+            ids = [w['from_id'] for w in people if w['from_id'].startswith(('mc:', '!'))]
+            names = orchestrator.resolve_node_names_bulk(ids) if ids else {}
+            local_ids = set(_local_ids())
+            body = dumps({'channel_name': channel_name, 'days': days, 'people': [{
+                'id': w['from_id'],
+                'name': names.get(w['from_id'], w['from_id']),
+                'messages': w['messages'],
+                'last': w['last'],
+                'is_self': w['from_id'] in local_ids or w['from_id'] == 'self',
+            } for w in people]})
+            cache.set(cache_key, body)
+            return json_response(body)
+        except Exception as e:
+            return server_error('Reading who is on the channel', e, people=[])
 
     # ── Direct messages ───────────────────────────────────────
 
@@ -3070,7 +3191,7 @@ def create_app(orchestrator):
                 if backend == 'meshcore':
                     rp = decode_raw_packet(raw)
                     path_hex = rp.get('path', '') if isinstance(rp, dict) else ''
-                    hash_size = (rp.get('path_hash_size') or 1) if isinstance(rp, dict) else 1
+                    hash_size = path_hash_size(rp)
                     if isinstance(path_hex, str) and len(path_hex) >= 2 * hash_size:
                         for hop in orchestrator.decode_route(path_hex, hash_size):
                             hop_name = hop.get('name')

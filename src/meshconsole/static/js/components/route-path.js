@@ -26,6 +26,8 @@ function remember(hop) {
 
 /** high: one candidate or confidence ≥ 0.7 · mid: ≥ 0.4 · low: guesses · none: unknown hash */
 export function hopConfidence(hop) {
+    // A hop matched by link (/api/path) is either named or it is not: nothing in between.
+    if (hop.how) return hop.how === 'unknown' ? 'none' : 'high';
     const c = Number(hop.candidates) || 0;
     const conf = Number(hop.confidence) || 0;
     if (!hop.name && !c) return 'none';
@@ -50,7 +52,7 @@ export function routePathHTML(hops, { max = 0, legend = false } = {}) {
     const shown = max && hops.length > max ? hops.slice(0, max) : hops;
     const chips = shown.map((hop, i) => {
         const conf = hopConfidence(hop);
-        const label = hop.name || (Array.isArray(hop.candidate_names) && hop.candidate_names[0]) || '';
+        const label = hop.how === 'unknown' ? '' : hop.name || (Array.isArray(hop.candidate_names) && hop.candidate_names[0]) || '';
         const token = remember(hop);
         return html`${i ? html`<span class="route-sep" aria-hidden="true">${icon('chevron-right')}</span>` : ''}<button
             type="button" class="hop" data-hop="${token}" data-conf="${conf}" aria-haspopup="dialog" aria-expanded="false"
@@ -63,7 +65,39 @@ export function routePathHTML(hops, { max = 0, legend = false } = {}) {
         <div class="route-legend" aria-hidden="true"><span><i class="l-high"></i>resolved</span><span><i class="l-mid"></i>likely</span><span><i class="l-low"></i>ambiguous / unknown</span></div>` : ''}`;
 }
 
+const HOW = {
+    certain: ['Named by the packet', 'badge-ok'],
+    linked: ['Matched by a known link', 'badge-ok'],
+    unknown: ['Not identified', ''],
+};
+
+/** Popover for a hop the server matched by link: how it was named, or why it was not. */
+function matchedContent(hop) {
+    const id = hopNodeId(hop);
+    const share = Number(hop.candidates) || 0;
+    const names = Array.isArray(hop.candidate_names) ? hop.candidate_names : [];
+    const [label, badge] = HOW[hop.how] || HOW.unknown;
+    const why = hop.how === 'certain' ? 'The packet gives enough of this repeater\'s key to name it.'
+        : hop.how === 'linked' ? 'The packet gives only the first byte of this repeater\'s key. A link seen on a path that named its repeaters in full joins it to the hop beside it.'
+        : share ? `The packet gives only the start of this repeater's key. ${share} known node${share === 1 ? ' has' : 's have'} a key that starts this way, and no known link says which one it was.`
+        : 'No known node has a key that starts this way.';
+    return html`
+        <div class="popover-title">${hop.name || 'Unknown repeater'}</div>
+        <dl class="kv">
+            <dt>Hash</dt><dd class="mono">${hop.hash || '—'}</dd>
+            <dt>Match</dt><dd><span class="badge ${badge}">${label}</span></dd>
+        </dl>
+        <p class="hop-why">${why}</p>
+        ${hop.how === 'unknown' && names.length ? html`<div class="hop-cands"><div class="section-title">Repeaters it could be</div>
+            <ul>${names.slice(0, 8).map((n) => html`<li class="truncate">${n}</li>`)}</ul></div>` : ''}
+        ${id ? html`<div class="popover-actions">
+            <button class="btn btn-sm" type="button" data-hop-act="filter" data-id="${id}">${icon('filter')} Filter by this node</button>
+            <button class="btn btn-sm" type="button" data-hop-act="open" data-id="${id}">${icon('radio-tower')} Open node</button>
+        </div>` : ''}`;
+}
+
 function popoverContent(hop) {
+    if (hop.how) return matchedContent(hop);
     const conf = hopConfidence(hop);
     const id = hopNodeId(hop);
     const all = Array.isArray(hop.candidate_names) ? hop.candidate_names : [];

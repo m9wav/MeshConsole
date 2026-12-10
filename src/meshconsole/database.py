@@ -381,6 +381,19 @@ class DatabaseHandler:
                 'ON route_adjacency(node_hash, neighbor_hash)'
             )
 
+            # Links between repeaters, learned from paths that name their
+            # hops in full (see path_solver).  ``b`` is '@station' for a
+            # repeater this station hears directly.
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS path_links (
+                    a TEXT NOT NULL,
+                    b TEXT NOT NULL,
+                    count INTEGER DEFAULT 1,
+                    last_seen TEXT,
+                    PRIMARY KEY (a, b)
+                )
+            ''')
+
             # Message indexes for conversation queries (v3.8.0)
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(from_id, to_id, timestamp DESC)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC)')
@@ -1859,6 +1872,112 @@ class DatabaseHandler:
         except sqlite3.Error as e:
             logger.error(f"Failed to load route adjacency: {e}")
             return []
+
+    # ── Links between repeaters ──────────────────────────────
+
+    def load_path_links(self) -> list[tuple[str, str, int]]:
+        """Every learned link as ``(a, b, count)``."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT a, b, count FROM path_links')
+                return cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load path links: {e}")
+            return []
+
+    def batch_upsert_path_links(self, rows: list[tuple[str, str, int, str]]) -> None:
+        """Add sightings of links: rows of ``(a, b, times seen, timestamp)``."""
+        if not rows:
+            return
+        with self.lock:
+            try:
+                self.cursor.executemany(
+                    '''INSERT INTO path_links (a, b, count, last_seen) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(a, b)
+                       DO UPDATE SET count = count + excluded.count, last_seen = excluded.last_seen''',
+                    rows,
+                )
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to save path links: {e}")
+
+    def iter_recent_meshcore_raw(self, max_rows: int = 300000, chunk: int = 2000):
+        """Raw packets of the newest ``max_rows`` rows that came from MeshCore,
+        newest first.  Read a chunk at a time so nothing else waits on it."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT MAX(rowid) FROM packets')
+                top = cur.fetchone()[0] or 0
+        except sqlite3.Error as e:
+            logger.error(f"iter_recent_meshcore_raw failed: {e}")
+            return
+        floor = max(0, top - max(0, int(max_rows)))
+        while top > floor:
+            low = max(floor, top - chunk)
+            try:
+                with self._reader() as cur:
+                    cur.execute("SELECT raw_packet FROM packets WHERE rowid > ? AND rowid <= ? "
+                                "AND backend = 'meshcore' ORDER BY rowid DESC", (low, top))
+                    rows = cur.fetchall()
+            except sqlite3.Error as e:
+                logger.error(f"iter_recent_meshcore_raw failed: {e}")
+                return
+            for (stored,) in rows:
+                try:
+                    raw = decode_raw_packet(stored)
+                except Exception:
+                    continue
+                if isinstance(raw, dict):
+                    yield raw
+            top = low
+
+    # ── One packet, and the packets behind a channel's messages ──
+
+    def fetch_packet(self, packet_id: int):
+        """The packet with this id as the web-facing dict, or None."""
+        try:
+            with self._reader() as cur:
+                cur.execute(f'SELECT {_PACKET_COLS}, rowid FROM packets WHERE rowid = ?', (int(packet_id),))
+                row = cur.fetchone()
+        except (sqlite3.Error, TypeError, ValueError) as e:
+            logger.error(f"fetch_packet failed: {e}")
+            return None
+        return _row_to_packet(row) if row else None
+
+    def fetch_channel_packet_index(self, channel_name: str, since: str) -> dict:
+        """``{(timestamp, from_id): (packet id, raw packet)}`` for the packets
+        addressed to a channel since ``since``.  A stored channel message has
+        the timestamp and sender of the packet it came in."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT rowid, timestamp, from_id, raw_packet FROM packets '
+                            'WHERE to_id = ? AND timestamp >= ?', (f'channel:{channel_name}', since))
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"fetch_channel_packet_index failed: {e}")
+            return {}
+        return {(ts, from_id): (rowid, stored) for rowid, ts, from_id, stored in rows}
+
+    def fetch_channel_people(self, channel_name: str, days: int = 7, backend: str | None = None) -> list[dict]:
+        """Who has spoken on a channel lately: ``[{from_id, messages, last}]``,
+        most recent first."""
+        params: list = [f'channel:{channel_name}', (datetime.now() - timedelta(days=days)).isoformat()]
+        clause = ''
+        if backend:
+            clause = ' AND backend = ?'
+            params.append(backend)
+        try:
+            with self._reader() as cur:
+                cur.execute(f'''
+                    SELECT from_id, COUNT(*), MAX(timestamp) FROM messages
+                    WHERE to_id = ? AND timestamp >= ?{clause}
+                    GROUP BY from_id ORDER BY MAX(timestamp) DESC
+                ''', params)
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"fetch_channel_people failed: {e}")
+            return []
+        return [{'from_id': r[0], 'messages': r[1], 'last': r[2]} for r in rows if r[0]]
 
     # ── Network health queries (v3.11.0) ─────────────────────
 

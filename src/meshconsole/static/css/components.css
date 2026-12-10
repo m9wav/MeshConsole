@@ -1197,6 +1197,46 @@ details.disclosure > :not(summary) {
     box-shadow: 0 0 0 4px var(--accent-soft), var(--shadow-1);
 }
 
+/* ── Path map ──────────────────────────────────────────────────────────── */
+.pathmap {
+    height: 260px;
+    margin-bottom: var(--sp-3);
+}
+
+.path-pin {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--surface-1);
+    border: 2px solid var(--accent);
+    color: var(--text);
+    font: 600 10px/1 var(--font-ui);
+    font-variant-numeric: tabular-nums;
+    box-shadow: var(--shadow-1);
+}
+
+.path-pin-station {
+    width: 18px;
+    height: 18px;
+    background: var(--accent);
+    border-color: var(--surface-1);
+    box-shadow: 0 0 0 4px var(--accent-soft), var(--shadow-1);
+}
+
+.pd-path-note {
+    margin-bottom: var(--sp-3);
+    font-size: var(--text-sm);
+}
+
+.hop-why {
+    margin-top: var(--sp-2);
+    font-size: var(--text-xs);
+    color: var(--text-2);
+    max-width: 34ch;
+}
+
 /* ── Sparkline ─────────────────────────────────────────────────────────── */
 .spark {
     display: flex;

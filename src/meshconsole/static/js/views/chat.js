@@ -11,6 +11,7 @@
 const READ_KEY = 'mc.chat.read';          // { convKey: { ts, count } }
 const BYTE_LIMIT = { meshtastic: 228, meshcore: 200 };   // the server's per-backend caps (UTF-8 bytes)
 const RANGES = [[48, '48 hours'], [168, '7 days'], [720, '30 days']];
+const PEOPLE_DAYS = 7;                    // "recently active" on a channel
 const GROUP_GAP_MS = 5 * 60 * 1000;
 const NEAR_BOTTOM = 48;
 const encoder = new TextEncoder();
@@ -441,7 +442,13 @@ function highlight(container, query) {
 function metaBits(m) {
     const bits = [];
     const hops = m.hops ?? m.hop_count ?? m.path_len;
-    if (typeof hops === 'number' && hops >= 0) bits.push(ctx.html`<span data-tip="Hops from the sender">${hops}h</span>`);
+    const known = typeof hops === 'number' && hops >= 0;
+    if (m.packet_id) {
+        // The packet this message came in: its panel shows the way it took to get here.
+        const label = known ? (hops === 0 ? 'direct' : `${hops} hop${hops === 1 ? '' : 's'}`) : '';
+        bits.push(ctx.html`<button type="button" class="cm-hops" data-msg-packet="${m.packet_id}"
+            data-tip="How this message got here" aria-label="How this message got here${label ? `: ${label}` : ''}">${ctx.icon('route')}${label}</button>`);
+    } else if (known) bits.push(ctx.html`<span data-tip="Hops from the sender">${hops}h</span>`);
     if (typeof m.snr === 'number') bits.push(ctx.html`<span data-tip="Signal-to-noise ratio">${m.snr} dB</span>`);
     else if (typeof m.rssi === 'number') bits.push(ctx.html`<span data-tip="Received signal strength">${m.rssi} dBm</span>`);
     return bits;
@@ -631,6 +638,7 @@ async function loadThread({ fresh = false, quiet = false } = {}) {
         thread.loaded = true;
         thread.error = '';
         renderMessages(list, { fresh });
+        if (active.kind === 'channel') loadPeople();
     } catch (e) {
         if (ctx.api.isAbort(e) || thread !== mine) return;
         if (active.kind === 'dm' && (e.status === 401 || e.status === 403)) {
@@ -705,11 +713,81 @@ function renderThreadHead() {
         <div class="cm-head-actions">${search}
             ${active.kind === 'channel' ? html`<select class="select cm-range" data-range aria-label="History period">
                 ${RANGES.map(([h, label]) => html`<option value="${h}" ${thread && thread.hours === h ? ctx.raw('selected') : ''}>${label}</option>`)}</select>` : ''}
+            ${active.kind === 'channel' ? html`<button class="btn btn-ghost cm-people" type="button" data-people
+                aria-label="People active in the last ${PEOPLE_DAYS} days" data-tip="Active in the last ${PEOPLE_DAYS} days">${ctx.icon('users')}<span
+                class="num" data-people-count>${thread && thread.people ? thread.people.length : ''}</span></button>` : ''}
             ${searchBtn}
             ${active.kind === 'channel'
                 ? html`<button class="btn btn-ghost btn-icon" type="button" data-channel-info aria-label="Channel details" data-tip="Channel details" ${ch ? '' : ctx.raw('disabled')}>${ctx.icon('info')}</button>`
                 : ctx.isNodeId(active.id) ? html`<button class="btn btn-ghost btn-icon" type="button" data-node-id="${active.id}" data-node-name="${name}" aria-label="Node details" data-tip="Node details">${ctx.icon('info')}</button>` : ''}
         </div>`);
+}
+
+/* ── people on a channel ───────────────────────────────────────────────── */
+
+/** Who has spoken on the open channel lately. Kept on the thread; read again once a minute at most. */
+async function loadPeople({ force = false } = {}) {
+    if (!thread || !active || active.kind !== 'channel') return [];
+    const mine = thread;
+    if (!force && mine.people && Date.now() - mine.peopleAt < 60000) return mine.people;
+    try {
+        const d = await ctx.api.get(`/channel-people/${encodeURIComponent(active.name)}`, {
+            params: { backend: active.backend, days: PEOPLE_DAYS }, stream: 'chat-people',
+        });
+        mine.people = (d && d.people) || [];
+        mine.peopleAt = Date.now();
+        if (thread === mine && els.head) {
+            const count = els.head.querySelector('[data-people-count]');
+            if (count) count.textContent = String(mine.people.length);
+        }
+    } catch (e) {
+        if (!ctx.api.isAbort(e) && !mine.people) mine.people = null;
+    }
+    return mine.people || [];
+}
+
+function personRow(p) {
+    const state = ctx.nodeState(p.last);
+    const who = ctx.isNodeId(p.id) ? ctx.packets.nodeRef(p.id, p.name) : ctx.packets.senderRef(p.name || p.id);
+    return ctx.html`<li>
+        <span class="dot ${state === 'online' ? 'dot-ok' : state === 'stale' ? 'dot-warn' : ''}" aria-hidden="true"></span>
+        <span class="cm-person truncate">${who}${p.is_self ? ctx.html` <span class="faint">this station</span>` : ''}</span>
+        <span class="faint num">${p.messages.toLocaleString()} message${p.messages === 1 ? '' : 's'}</span>
+        <span class="faint num cm-person-last" data-tip="${ctx.time.fmtDateTime(p.last)}">${ctx.time.agoLong(p.last)}</span></li>`;
+}
+
+/** The people panel: everyone heard on this channel in the last few days, most recent first. */
+function openPeople() {
+    if (!active || active.kind !== 'channel') return;
+    ctx.ui.openDrawer({
+        key: `people:${activeKey}`,
+        title: `# ${chanLabel(active.name)}`,
+        subtitle: `Active in the last ${PEOPLE_DAYS} days`,
+        render(body) {
+            let alive = true;
+            const draw = (people) => {
+                if (!alive) return;
+                ctx.setHTML(body, people.length
+                    ? ctx.html`<section class="drawer-section"><ul class="cm-people-list">${people.map(personRow)}</ul></section>`
+                    : ctx.ui.emptyState({ icon: 'users', title: 'Nobody yet', text: `Nobody has been heard on this channel in the last ${PEOPLE_DAYS} days.` }));
+            };
+            if (thread && thread.people) draw(thread.people);
+            else ctx.setHTML(body, ctx.html`<div class="nd-loading" aria-busy="true"><span class="skeleton" style="width:60%"></span>
+                <span class="skeleton" style="width:80%"></span><span class="skeleton" style="width:50%"></span></div>`);
+            loadPeople({ force: true }).then(draw);
+            return () => { alive = false; };
+        },
+    }, { push: false });
+}
+
+/** Open the packet a message came in: its panel shows the path it took. */
+async function openMessagePacket(id) {
+    try {
+        const d = await ctx.api.get(`/api/packet/${encodeURIComponent(id)}`, { stream: 'chat-packet' });
+        if (d && d.packet) ctx.openPacket(d.packet);
+    } catch (e) {
+        if (!ctx.api.isAbort(e)) ctx.toast.warn(e.message, { title: 'Could not open this message' });
+    }
 }
 
 /* ── outbox (messages this browser is sending) ─────────────────────────── */
@@ -1119,6 +1197,8 @@ export default {
             ctx.on(el, 'click', '[data-toggle-spare]', () => { showUnconfigured = !showUnconfigured; renderList(); }),
             ctx.on(el, 'click', '[data-pill]', () => { scrollToBottom(); markRead(); }),
             ctx.on(el, 'click', '[data-channel-info]', openChannelInfo),
+            ctx.on(el, 'click', '[data-people]', openPeople),
+            ctx.on(el, 'click', '[data-msg-packet]', (e, b) => openMessagePacket(b.getAttribute('data-msg-packet'))),
             ctx.on(el, 'click', '[data-search-toggle]', () => {
                 if (!thread) return;
                 thread.searchOpen = !thread.searchOpen;
@@ -1263,7 +1343,7 @@ export default {
         cleanups = [];
         clearTimeout(bgTimer);
         bgTimer = 0;
-        ['chat-channels', 'chat-overheard', 'chat-convs', 'chat-thread', 'chat-auth'].forEach((s) => ctx.api.cancel(s));
+        ['chat-channels', 'chat-overheard', 'chat-convs', 'chat-thread', 'chat-auth', 'chat-people', 'chat-packet'].forEach((s) => ctx.api.cancel(s));
         root = null;
         els = {};
         active = null;

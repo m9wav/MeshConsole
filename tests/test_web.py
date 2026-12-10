@@ -753,6 +753,7 @@ class TestDmNonDisclosure:
         '/cinema/window',
         '/nodes', '/stats', '/status', '/channels', '/network-map-data',
         '/channel-messages/Public', '/stats/devices', '/api/health',
+        '/channel-people/Public', '/api/path?path=aabb',
     ]
 
     def test_anonymous_never_sees_dm_text_or_dm_packets(self, seeded):
@@ -1550,6 +1551,114 @@ class TestNewEndpoints:
 
 
 # ── Caching and errors ────────────────────────────────────────────
+
+class TestMessagePaths:
+    """How a channel message got here: its packet, and the repeaters on its path."""
+
+    A, B = 'aa11' + '0' * 60, 'bb22' + '0' * 60
+
+    def _mesh(self, db):
+        db.upsert_node(self.A, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        db.upsert_node(self.B, 'meshcore', 'Moor Top', 50.6, -3.8)
+        db.upsert_node('aa99' + '0' * 60, 'meshcore', 'Far Away', 57.0, -3.0)
+        now = _ts()
+        db.batch_upsert_path_links([(self.A[:12], self.B[:12], 3, now), ('@station', self.B[:12], 2, now)])
+
+    def test_a_path_is_named_by_known_links(self, tmp_db):
+        self._mesh(tmp_db)
+        _, _, client = make(tmp_db)
+        body = client.get('/api/path?path=aabb&size=1').get_json()
+        assert [(h['hash'], h['how'], h['name']) for h in body['hops']] == [
+            ('aa', 'linked', 'Tor Relay'), ('bb', 'linked', 'Moor Top')]
+        assert body['named'] == 2 and body['hops'][0]['lat'] == 50.5
+        assert body['station'] is None                       # the radio has not said where it is
+
+    def test_a_path_with_no_links_names_nobody(self, tmp_db):
+        tmp_db.upsert_node(self.A, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        _, _, client = make(tmp_db)
+        body = client.get('/api/path?path=aabb').get_json()
+        assert body['named'] == 0 and [h['how'] for h in body['hops']] == ['unknown', 'unknown']
+
+    def test_what_is_not_a_path_is_refused(self, tmp_db):
+        _, _, client = make(tmp_db)
+        for query in ('', '?path=', '?path=zz', '?path=aab', '?path=aabbcc&size=2', '?path=' + 'aa' * 65):
+            assert client.get('/api/path' + query).status_code == 400, query
+
+    def test_a_stored_message_points_at_its_packet(self, tmp_db):
+        ts = _ts(5)
+        tmp_db.log_packet({**_packet('M0ABC', 'channel:test', 'TEXT_MESSAGE', backend='meshcore', text='M0ABC: hello',
+                                     raw={'path': 'aabb', 'path_len': 2, 'path_hash_mode': 0}), 'timestamp': ts})
+        tmp_db.log_message(ts, 'M0ABC', 'channel:test', 'TEXT_MESSAGE', 'M0ABC: hello', backend='meshcore')
+        tmp_db.log_message(_ts(2), 'G4XYZ', 'channel:test', 'TEXT_MESSAGE', 'G4XYZ: no packet kept', backend='meshcore')
+        _, _, client = make(tmp_db)
+        first, second = client.get('/channel-messages/test?backend=meshcore').get_json()['messages']
+        assert first['hops'] == 2 and isinstance(first['packet_id'], int)
+        assert second['hops'] is None and second['packet_id'] is None
+        packet = client.get(f"/api/packet/{first['packet_id']}").get_json()['packet']
+        assert packet['message'] == 'M0ABC: hello' and packet['raw_packet']['path'] == 'aabb'
+
+    def test_a_message_read_off_the_air_does_too(self, tmp_db):
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: net at 8'), path='aabbcc'))
+        _, _, client = make(tmp_db)
+        (m,) = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()['messages']
+        assert m['hops'] == 3
+        packet = client.get(f"/api/packet/{m['packet_id']}").get_json()['packet']
+        assert packet['channel_text'] == 'G4XYZ: net at 8'
+
+    def test_a_two_byte_path_is_read_two_bytes_at_a_time(self, tmp_db):
+        # A delivered message gives a mode, not a size: read as one byte a hop
+        # this path came out twice as long and named the wrong repeaters.
+        tmp_db.log_packet(_packet('M0ABC', 'channel:test', 'TEXT_MESSAGE', backend='meshcore', text='M0ABC: hi',
+                                  raw={'path': 'aa11bb22', 'path_len': 2, 'path_hash_mode': 1}))
+        orch, _, client = make(tmp_db)
+        seen = []
+        orch.decode_route = lambda path, size=1: seen.append((path, size)) or []
+        client.get('/packets?backend=meshcore')
+        assert seen == [('aa11bb22', 2)]
+
+    def test_a_packet_that_does_not_exist(self, tmp_db):
+        _, _, client = make(tmp_db)
+        assert client.get('/api/packet/999').status_code == 404
+
+    def test_a_private_message_is_not_handed_out_by_id(self, seeded):
+        db, _ = seeded
+        _, _, anon = make(db)
+        for packet_id in range(1, 40):
+            body = anon.get(f'/api/packet/{packet_id}').get_data(as_text=True)
+            assert DM_SECRET not in body and MC_DM_SECRET not in body
+
+
+class TestChannelPeople:
+    """Who has been heard on a channel lately."""
+
+    def test_most_recent_first_with_how_much_they_said(self, tmp_db):
+        for mins, who in ((300, 'M0ABC'), (200, 'G4XYZ'), (100, 'M0ABC')):
+            tmp_db.log_message(_ts(mins), who, 'channel:test', 'TEXT_MESSAGE', f'{who}: hello {mins}', backend='meshcore')
+        tmp_db.log_message(_ts(50), 'channel', 'channel:test', 'TEXT_MESSAGE', 'no name on this', backend='meshcore')
+        tmp_db.log_message(_ts(60 * 24 * 9), 'OLD1', 'channel:test', 'TEXT_MESSAGE', 'OLD1: long ago', backend='meshcore')
+        _, _, client = make(tmp_db)
+        body = client.get('/channel-people/test?backend=meshcore').get_json()
+        assert body['days'] == 7
+        assert [(p['id'], p['messages']) for p in body['people']] == [('M0ABC', 2), ('G4XYZ', 1)]
+        assert all(p['is_self'] is False and p['name'] == p['id'] for p in body['people'])
+
+    def test_a_channel_read_off_the_air_lists_its_people_the_same_way(self, tmp_db):
+        pytest.importorskip('Crypto')
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'G4XYZ: net at 8'), minutes_ago=9))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'M0ABC: see you there'), minutes_ago=3))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'no name here'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        stored = client.get('/channel-people/test?backend=meshcore').get_json()
+        heard = client.get('/channel-people/%23Devon?backend=meshcore').get_json()
+        assert [(p['id'], p['messages']) for p in heard['people']] == [('M0ABC', 1), ('G4XYZ', 1)]
+        assert set(heard) == set(stored)
+
+    def test_the_station_itself_is_marked(self, tmp_db):
+        tmp_db.log_message(_ts(5), 'mc:aaaaaaaaaaaa', 'channel:test', 'TEXT_MESSAGE', 'from the console', backend='meshcore')
+        _, _, client = make(tmp_db)
+        (me,) = client.get('/channel-people/test').get_json()['people']
+        assert me['is_self'] is True
+
 
 class TestCachingAndErrors:
     def test_channel_messages_cache_key_includes_limit(self, tmp_db):
