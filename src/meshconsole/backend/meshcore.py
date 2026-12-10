@@ -100,6 +100,7 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_rssi: Optional[float] = None # RSSI from most recent RX_LOG_DATA
         self._last_rx_path: str = ""               # Path from most recent RX_LOG_DATA
         self._last_rx_path_hash_size: int = 1
+        self._last_rx_type: str = ""               # ...and what kind of packet it was
         self._last_rx_time: float = 0.0            # monotonic time of that RX_LOG_DATA
         self._connect_time: float = 0.0            # wall time the current connect began
         self._pending_traceroute: tuple[str, float] | None = None  # (pubkey prefix, monotonic)
@@ -846,7 +847,8 @@ class MeshCoreBackend(MeshBackend):
                 from_name = embedded_name
                 from_id = embedded_name
 
-        rx_snr, rx_rssi, _rx_path, _rx_hs = self._take_rx_context()
+        rx_type = self._last_rx_type
+        rx_snr, rx_rssi, rx_path, rx_hs = self._take_rx_context()
         snr = payload.get("snr") or rx_snr
         rssi = payload.get("rssi") or rx_rssi
         enriched = dict(payload)
@@ -854,6 +856,18 @@ class MeshCoreBackend(MeshBackend):
             enriched["snr"] = snr
         if rssi is not None:
             enriched["rssi"] = rssi
+        # Some radios deliver a channel message with the number of hops it
+        # took but not the path.  The receive-log frame just before it is the
+        # one that carried it: take its path, but only when the two agree on
+        # what it was -- a group text, the same number of hops, named by the
+        # same number of bytes.
+        if not enriched.get("path") and rx_path and rx_type == "GRP_TXT":
+            hops, mode = payload.get("path_len"), payload.get("path_hash_mode")
+            if (isinstance(hops, int) and not isinstance(hops, bool)
+                    and len(rx_path) == hops * rx_hs * 2
+                    and (not isinstance(mode, int) or mode + 1 == rx_hs)):
+                enriched["path"] = rx_path
+                enriched["path_hash_size"] = rx_hs
 
         packet = UnifiedPacket(
             timestamp=timestamp,
@@ -1094,6 +1108,7 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_rssi = rssi
         self._last_rx_path = payload.get("path", "") or ""
         self._last_rx_path_hash_size = payload.get("path_hash_size", 1) or 1
+        self._last_rx_type = payload_type
         self._last_rx_time = time.monotonic()
 
         # Always update contacts cache from adverts (RX_LOG_DATA carries

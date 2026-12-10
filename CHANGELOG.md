@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.9.1 (2026-12-10)
+
+### Fixed
+
+- Some MeshCore radios deliver a channel message with the number of hops it took but not the path, so those messages opened with a hop count and no route. MeshConsole now takes the path from the frame that carried the message, when that frame agrees with the message on what it was: a group text, the same number of hops, named by the same number of bytes. Messages received before this release keep their hop count only.
+
 ## 4.9.0 (2026-12-10)
 
 ### How a message got here

@@ -290,6 +290,43 @@ class TestChannelMessageConversion:
         assert pkt.from_id == "mc:cafe1234abcd"
         assert pkt.message == "Channel hello"
 
+    def _heard(self, backend, kind, path, size=1):
+        """The receive-log frame the radio reports just before it delivers a message."""
+        import time
+        backend._last_rx_path, backend._last_rx_path_hash_size = path, size
+        backend._last_rx_type, backend._last_rx_time = kind, time.monotonic()
+
+    def _deliver(self, backend, **payload):
+        received = []
+        backend.on_packet_received(lambda p: received.append(p))
+        backend._channels = [{"_resolved_name": "General"}]
+        asyncio.run(backend._on_channel_message(FakeEvent(FakeEventType.CHANNEL_MSG_RECV, {
+            "channel_idx": 0, "timestamp": 1710000000, "text": "M0ABC: hello", **payload})))
+        return received[0].raw_packet
+
+    def test_a_message_without_a_path_takes_the_one_it_was_heard_on(self, backend):
+        self._heard(backend, "GRP_TXT", "aabbcc")
+        raw = self._deliver(backend, path_len=3, path_hash_mode=0)
+        assert raw["path"] == "aabbcc" and raw["path_hash_size"] == 1
+
+    def test_two_byte_hops_are_matched_as_two_bytes(self, backend):
+        self._heard(backend, "GRP_TXT", "aa11bb22", size=2)
+        raw = self._deliver(backend, path_len=2, path_hash_mode=1)
+        assert raw["path"] == "aa11bb22" and raw["path_hash_size"] == 2
+
+    def test_a_frame_that_does_not_agree_with_the_message_is_not_its_path(self, backend):
+        for kind, path, size, hops, mode in (
+                ("GRP_TXT", "aabbcc", 1, 2, 0),         # a different number of hops
+                ("GRP_TXT", "aabbccdd", 1, 2, 1),       # hops named by a different number of bytes
+                ("ADVERT", "aabbcc", 1, 3, 0)):         # not a group text at all
+            self._heard(backend, kind, path, size)
+            assert "path" not in self._deliver(backend, path_len=hops, path_hash_mode=mode), (kind, path)
+
+    def test_a_path_the_radio_gives_is_kept(self, backend):
+        self._heard(backend, "GRP_TXT", "ddeeff")
+        raw = self._deliver(backend, path="aabbcc", path_len=3, path_hash_mode=0)
+        assert raw["path"] == "aabbcc" and "path_hash_size" not in raw
+
     def test_unknown_channel_index(self, backend):
         received = []
         backend.on_packet_received(lambda p: received.append(p))
