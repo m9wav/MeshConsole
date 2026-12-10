@@ -90,6 +90,7 @@ class FakeOrchestrator:
         self.latest_packets_lock = threading.Lock()
         self.max_packets_memory = 1000
         self.route_analyzer = _Analyzer()
+        self.packet_listeners = []
         self.server_start_time = datetime.now() - timedelta(minutes=5)
         self.connection_start_time = datetime.now() - timedelta(minutes=4)
         self.is_connected = True
@@ -2295,3 +2296,82 @@ class TestOverheardChannels:
         _, _, client = make(tmp_db, channels={'exclude': '#Devon'})
         body = client.get('/channel-messages/%23Devon?backend=meshcore').get_json()
         assert body['messages'] == []
+
+
+class TestChannelNamesAreKept:
+    """A channel name learned from chat is stored, so a restart does not forget it."""
+
+    def _forget_packets(self, db):
+        with db.lock:
+            db.cursor.execute('DELETE FROM packets')
+            db.conn.commit()
+
+    def test_names_come_back_longest_unmentioned_first(self, tmp_db):
+        tmp_db.remember_channel_names(['#first-net'])
+        tmp_db.remember_channel_names(['#second-net'])
+        tmp_db.remember_channel_names(['#first-net', '', None])          # mentioned again
+        assert tmp_db.load_channel_names() == ['#second-net', '#first-net']
+
+    def test_only_so_many_are_stored(self, tmp_db):
+        for i in range(6):
+            tmp_db.remember_channel_names([f'#net{i}'], keep=4)
+        assert tmp_db.load_channel_names() == ['#net2', '#net3', '#net4', '#net5']
+
+    def test_a_name_read_on_a_listened_channel_outlives_a_restart(self, tmp_db):
+        # '#devon' is built in; a message on it names '#our-village'.
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#devon', 'G4XYZ: net is on #our-village'), minutes_ago=3))
+        _, _, client = make(tmp_db)
+        client.get('/overheard-channels')
+        assert tmp_db.load_channel_names() == ['#our-village']
+        # Long after that message has gone, and after a restart, the channel is heard.
+        self._forget_packets(tmp_db)
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=1))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert [(c['name'], c['messages']) for c in body['recognised']] == [('#our-village', 1)]
+        thread = client.get('/channel-messages/%23our-village?backend=meshcore').get_json()
+        assert [m['message'] for m in thread['messages']] == ['M0ABC: evening']
+
+    def test_a_name_said_on_one_of_our_own_channels_is_stored_too(self, tmp_db):
+        tmp_db.log_message(_ts(30), 'mc:aa11', 'channel:Public', 'TEXT_MESSAGE_APP',
+                           "we've moved to #our-village", backend='meshcore')
+        _, _, client = make(tmp_db)
+        client.get('/overheard-channels')
+        assert tmp_db.load_channel_names() == ['#our-village']
+
+    def test_a_stored_name_still_shows_nothing_until_it_is_heard(self, tmp_db):
+        tmp_db.remember_channel_names(['#our-village'])
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        assert body['recognised'] == [] and body['unknown'] == []
+
+    def test_stored_names_stay_out_with_learning_off(self, tmp_db):
+        tmp_db.remember_channel_names(['#our-village'])
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=1))
+        orch, _, client = make(tmp_db, channels={'learn': 'false'})
+        assert client.get('/overheard-channels').get_json()['recognised'] == []
+        assert orch.packet_listeners == []
+
+    def test_an_excluded_name_stays_out_even_when_stored(self, tmp_db):
+        tmp_db.remember_channel_names(['#our-village'])
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#our-village', 'M0ABC: evening'), minutes_ago=1))
+        _, _, client = make(tmp_db, channels={'exclude': '#Our-Village'})
+        assert client.get('/overheard-channels').get_json()['recognised'] == []
+
+    def test_names_are_learned_as_chat_arrives(self, tmp_db):
+        # Nobody has to open Chat for a name to be picked up.
+        orch, _, _ = make(tmp_db)
+        (arrived,) = orch.packet_listeners
+        arrived(_overheard('GRP_TXT', _craft_group('#devon', 'G4XYZ: net is on #our-village')))
+        assert tmp_db.load_channel_names() == ['#our-village']
+        arrived(_packet('mc:aa11', 'channel:Public', 'TEXT_MESSAGE', backend='meshcore', text='also #other-net'))
+        assert tmp_db.load_channel_names() == ['#our-village', '#other-net']
+
+    def test_arriving_direct_messages_and_unread_chat_teach_nothing(self, tmp_db):
+        orch, _, _ = make(tmp_db)
+        (arrived,) = orch.packet_listeners
+        arrived(_packet('mc:aa11', 'mc:bb22', 'TEXT_MESSAGE', backend='meshcore', text='between us: #secret-net'))
+        arrived(_overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'G4XYZ: try #hidden-net')))
+        arrived(_overheard('GRP_TXT', 'not a payload'))
+        assert tmp_db.load_channel_names() == []
+

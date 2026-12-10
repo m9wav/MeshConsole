@@ -185,7 +185,7 @@ class ChannelBook:
     variants; membership (``in``) and lookup include the variants."""
 
     def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES,
-                 exclude: Iterable[str] = ()):
+                 exclude: Iterable[str] = (), remembered: Iterable[str] = ()):
         self._lock = threading.Lock()
         # Excluding a name drops it under every capitalisation.
         self._excluded: set[str] = {e.strip().lower() for e in exclude if (e or "").strip()}
@@ -194,8 +194,17 @@ class ChannelBook:
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
         self._names: set[str] = set()              # canonical names
         self._forms: set[str] = set()              # every indexed capitalisation
+        self._mentioned: dict[str, None] = {}      # learned names said since last stored
         for name in list(curated) + list(extra):
             self.add(name)
+        # Names learned from chat on an earlier run, the longest unmentioned
+        # first.  One that has since been built in, configured or excluded is
+        # no longer a learned name.
+        for name in list(remembered)[-MAX_LEARNED:]:
+            name = (name or "").strip()
+            if (mentioned_channels(name) == [name] and name not in self._forms
+                    and self._index(name, self._by_hash, self._names, self._forms)):
+                self._learned[name] = None
 
     def _index(self, name: str, by_hash: dict, names: set, forms: set) -> bool:
         if not name or name in names or name.lower() in self._excluded:
@@ -230,9 +239,11 @@ class ChannelBook:
             for name in mentioned:
                 if name in self._learned:
                     self._learned[name] = self._learned.pop(name)     # still being talked about
+                    self._mentioned[name] = None
                 elif name not in self._forms and self._index(
                         name, self._by_hash, self._names, self._forms):
                     self._learned[name] = None
+                    self._mentioned[name] = None
                     new += 1
             if len(self._learned) > MAX_LEARNED:
                 for old in list(self._learned)[:len(self._learned) - MAX_LEARNED * 3 // 4]:
@@ -251,6 +262,13 @@ class ChannelBook:
     def learned(self) -> list[str]:
         """The names picked up from chat, oldest first."""
         return list(self._learned)
+
+    def take_mentioned(self) -> list[str]:
+        """The learned names said since this was last asked: the ones to store."""
+        with self._lock:
+            names = [n for n in self._mentioned if n in self._learned]
+            self._mentioned = {}
+        return names
 
     def candidates(self, hash_hex: str) -> list[tuple[str, bytes]]:
         return self._by_hash.get((hash_hex or "").lower(), [])

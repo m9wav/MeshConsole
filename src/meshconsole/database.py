@@ -381,6 +381,15 @@ class DatabaseHandler:
                 'ON route_adjacency(node_hash, neighbor_hash)'
             )
 
+            # Channel names learned from channel chat (see ChannelBook.learn).
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS channel_names (
+                    name TEXT PRIMARY KEY,
+                    first_seen TEXT,
+                    last_seen TEXT
+                )
+            ''')
+
             # Links between repeaters, learned from paths that name their
             # hops in full (see path_solver).  ``b`` is '@station' for a
             # repeater this station hears directly.
@@ -1872,6 +1881,46 @@ class DatabaseHandler:
         except sqlite3.Error as e:
             logger.error(f"Failed to load route adjacency: {e}")
             return []
+
+    # ── Channel names learned from chat ──────────────────────
+
+    def load_channel_names(self, limit: int = 400) -> list[str]:
+        """The channel names learned from chat, the longest unmentioned first."""
+        try:
+            with self._reader() as cur:
+                cur.execute('''
+                    SELECT name FROM (
+                        SELECT name, last_seen FROM channel_names
+                        ORDER BY last_seen DESC, name LIMIT ?)
+                    ORDER BY last_seen ASC, name
+                ''', (max(0, int(limit)),))
+                return [row[0] for row in cur.fetchall()]
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load channel names: {e}")
+            return []
+
+    def remember_channel_names(self, names, keep: int = 400) -> None:
+        """Store channel names mentioned in chat just now.  Only the ``keep``
+        most recently mentioned stay."""
+        names = [n for n in dict.fromkeys(names) if n]
+        if not names:
+            return
+        now = datetime.now().isoformat()
+        with self.lock:
+            try:
+                self.cursor.executemany(
+                    '''INSERT INTO channel_names (name, first_seen, last_seen) VALUES (?, ?, ?)
+                       ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen''',
+                    [(n, now, now) for n in names],
+                )
+                self.cursor.execute(
+                    '''DELETE FROM channel_names WHERE name NOT IN (
+                           SELECT name FROM channel_names ORDER BY last_seen DESC, name LIMIT ?)''',
+                    (max(1, int(keep)),),
+                )
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to store channel names: {e}")
 
     # ── Links between repeaters ──────────────────────────────
 

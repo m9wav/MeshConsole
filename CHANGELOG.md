@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.10.0 (2026-12-10)
+
+### Channel names learned from chat are kept
+
+- Since 4.6 a channel named in channel chat ("we're on `#our-net`") has been recognised from then on. But a name read on a channel the radios only listen to was held in memory: once the message that named it was a couple of days old, the next restart forgot it, and the channel went back to being unnamed activity. Learned names are now stored, the 400 most recently mentioned, and come back on start.
+- Names are picked up as chat arrives, not only when somebody has Chat open.
+- Nothing else changes. A name alone shows nothing until the channel itself is heard, direct messages are never read for names, `[Channels] exclude` keeps a name out, and `[Channels] learn = false` turns all of it off, stored names included.
+
 ## 4.9.2 (2026-12-10)
 
 ### Fixed

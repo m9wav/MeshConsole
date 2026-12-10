@@ -197,6 +197,19 @@ class TestPacketWorker:
         assert total == 1 and packets[0]['device_id'] == 'fake:1'
         assert packets[0]['backend'] == 'meshtastic'
 
+    def test_listeners_see_each_packet_and_one_failing_stops_nothing(self, tool):
+        b = add_fake(tool)
+        seen = []
+
+        def broken(p):
+            raise RuntimeError("listener bug")
+
+        tool.packet_listeners += [broken, lambda p: seen.append((p['to_id'], p.get('id')))]
+        b._packet_cb(packet())
+        assert tool.drain_packets()
+        assert len(seen) == 1 and seen[0][0] == 'channel:Public' and seen[0][1]     # stored first
+        assert tool.snapshot_packets()[1] == 1                                      # and still in the feed
+
     def test_handler_error_does_not_kill_worker(self, tool):
         b = add_fake(tool)
         calls = []

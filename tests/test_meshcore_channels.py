@@ -303,6 +303,32 @@ class TestLearningFromChat:
         assert "#Our-Village" not in book
         assert mc.decode_group(craft("#Our-Village", "x"), book) is None
 
+    def test_names_remembered_from_an_earlier_run_are_read_at_once(self):
+        book = mc.ChannelBook(remembered=["#our-village"])
+        assert book.learned() == ["#our-village"]
+        assert mc.decode_group(craft("#our-village", "hi"), book)["text"] == "hi"
+        assert book.learn("is #our-village busy?") == 0          # known already
+
+    def test_a_remembered_name_now_excluded_or_built_in_is_not_a_learned_one(self):
+        book = mc.ChannelBook(remembered=["#our-village", "#devon", "not a channel", "", None],
+                              exclude=["#Our-Village"])
+        assert book.learned() == []
+        assert "#our-village" not in book and "#devon" in book
+
+    def test_only_so_many_remembered_names_come_back(self, monkeypatch):
+        monkeypatch.setattr(mc, "MAX_LEARNED", 3)
+        book = mc.ChannelBook(remembered=[f"#village{i}" for i in range(5)])      # oldest first
+        assert book.learned() == ["#village2", "#village3", "#village4"]
+
+    def test_the_names_to_store_are_handed_over_once(self):
+        book = mc.ChannelBook(remembered=["#old-net"])
+        assert book.take_mentioned() == []                       # nothing said yet
+        book.learn("we are on #our-village")
+        book.learn("is #old-net still going?")
+        book.learn("try #devon")                                 # built in: nothing to store
+        assert sorted(book.take_mentioned()) == ["#old-net", "#our-village"]
+        assert book.take_mentioned() == []
+
     def test_only_so_many_names_are_kept(self, monkeypatch):
         # Chatter cannot grow the list without limit: the names longest
         # unmentioned make way, and everything else stays readable.

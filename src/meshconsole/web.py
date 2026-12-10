@@ -51,7 +51,8 @@ from meshconsole.database import (
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
-    ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash, group_sender)
+    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash,
+    group_sender)
 from meshconsole.models import BackendType
 from meshconsole.path_solver import MAX_PATH_BYTES, PathSolver, path_hash_size, split_path
 
@@ -82,6 +83,7 @@ MAX_ID_LENGTH = 96
 OVERHEARD_WINDOW_HOURS = 48
 LEARN_FROM_DAYS = 30            # how far back channel chat is read for channel names
 LEARN_EVERY_SECONDS = 60        # ...and how often it is read again
+REMEMBER_EVERY_SECONDS = 600    # how often names that were only mentioned again are stored
 _VALID_BACKENDS = ('meshtastic', 'meshcore')
 _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 
@@ -687,16 +689,33 @@ def create_app(orchestrator):
     def _channel_book():
         """Names we try to recognise in overheard group traffic: the built-in
         public list plus any the operator lists in ``[Channels] recognise``,
-        less any under ``[Channels] exclude``."""
+        less any under ``[Channels] exclude``.  The names learned from chat on
+        earlier runs come back too, unless learning is turned off."""
         raw_names = cfg('Channels', 'recognise', '').replace('\n', ',')
         extra = [n.strip() for n in raw_names.split(',') if n.strip()]
         raw_excl = cfg('Channels', 'exclude', '').replace('\n', ',')
         exclude = [n.strip() for n in raw_excl.split(',') if n.strip()]
-        return ChannelBook(extra=extra, exclude=exclude)
+        remembered = db.load_channel_names(MAX_LEARNED) if learn_names else []
+        return ChannelBook(extra=extra, exclude=exclude, remembered=remembered)
 
-    channel_book = _channel_book()
     learn_names = cfg_bool('Channels', 'learn', True)
+    channel_book = _channel_book()
     learn_state = {'at': None}
+    remember_state = {'at': time.monotonic()}
+
+    def remember_channel_names(new=0):
+        """Store the names learned from chat, so a restart does not forget them.
+
+        A new name is stored at once.  Names only mentioned again are stored
+        now and then: that keeps the ones still being talked about ahead of
+        the ones that are not, for when the list is full."""
+        now = time.monotonic()
+        if not new and now - remember_state['at'] < REMEMBER_EVERY_SECONDS:
+            return
+        remember_state['at'] = now
+        names = channel_book.take_mentioned()
+        if names:
+            db.remember_channel_names(names, keep=MAX_LEARNED)
 
     def learn_channel_names():
         """Pick up the channel names people mention in channel chat.
@@ -713,10 +732,31 @@ def create_app(orchestrator):
             return
         learn_state['at'] = now
         try:
-            for text in db.fetch_channel_mentions(days=LEARN_FROM_DAYS):
-                channel_book.learn(text)
+            new = 0
+            # Oldest first, so the names said most recently are the last to go.
+            for text in reversed(db.fetch_channel_mentions(days=LEARN_FROM_DAYS)):
+                new += channel_book.learn(text)
+            remember_channel_names(new)
         except Exception as e:
             logger.debug(f"Could not read channel names from chat: {e}")
+
+    def learn_from_arrival(packet):
+        """Read channel chat for channel names as it comes in, so a name is
+        picked up whether or not anybody has Chat open.  Channel chat only:
+        a channel message of our own, or one read off the air."""
+        text = None
+        if packet.get('port_name') == 'GRP_TXT':
+            raw = packet.get('raw_packet')
+            if isinstance(raw, dict):
+                dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=True)
+                text = dec['text'] if dec else None
+        elif str(packet.get('to_id') or '').startswith('channel:'):
+            text = packet.get('message')
+        if text and '#' in text:
+            remember_channel_names(channel_book.learn(text))
+
+    if learn_names and isinstance(getattr(orchestrator, 'packet_listeners', None), list):
+        orchestrator.packet_listeners.append(learn_from_arrival)
 
     app.config.update(
         SESSION_COOKIE_NAME='meshconsole_session',
@@ -2430,6 +2470,7 @@ def create_app(orchestrator):
             learn_channel_names()
             # A message read on one channel may name another, which the same
             # packets can then be read against: go round again when it does.
+            fresh = 0
             for _ in range(3):
                 recognised, unknown, learnt = {}, {}, 0
                 seen = set()
@@ -2478,8 +2519,10 @@ def create_app(orchestrator):
                         agg['packets'] += 1
                         if ts > agg['last']:
                             agg['last'] = ts
+                fresh += learnt
                 if not learnt:
                     break
+            remember_channel_names(fresh)
             # A channel is listed by name once a message has been read on it.
             # Data packets alone are too thin to name a channel on, so those
             # stay as activity under the channel's hash.

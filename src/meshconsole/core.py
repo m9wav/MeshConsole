@@ -169,6 +169,8 @@ class MeshtasticTool:
             logger.warning(f"nodes_live backfill skipped: {e}")
         self._start_retention()
 
+        # Called with each packet as it arrives, after it is stored.
+        self.packet_listeners: list = []
         self.route_analyzer = RouteAnalyzer(self.db_handler)
         # Names the repeaters on a path from links seen on fully named paths.
         self.path_solver = PathSolver(self.db_handler)
@@ -520,10 +522,17 @@ class MeshtasticTool:
             except Exception as e:
                 logger.debug(f"nodes_live update failed: {e}")
 
-        # 4. Alerts
+        # 4. Anything else that reads packets as they arrive
+        for listener in list(self.packet_listeners):
+            try:
+                listener(packet_dict)
+            except Exception as e:
+                logger.debug(f"Packet listener failed: {e}")
+
+        # 5. Alerts
         self.alerts.on_packet(packet_dict)
 
-        # 5. Live feed + real-time push (optionally hiding DMs)
+        # 6. Live feed + real-time push (optionally hiding DMs)
         if self.hide_dm_from_feed and is_dm_packet(packet_dict):
             return
         self._store.append(
