@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_FILE = 'config.ini'
 ENV_CONFIG_FILE = 'MESHCONSOLE_CONFIG'
+# How often a station asks nearby MeshCore repeaters for their regions unless told otherwise.
+REGION_ASK_HOURS = 24.0
 
 
 def resolve_config_path(config_file=None) -> tuple[str, str | None]:
@@ -275,12 +277,16 @@ class MeshConsoleConfig:
     @property
     def region_ask_hours(self) -> float:
         """How often, in hours, the station asks nearby repeaters for their
-        regions on its own.  0 (the default): only when an operator asks."""
+        regions on its own: once a day unless set.  0: only when an operator
+        asks.  Never more often than hourly."""
+        value = self._parser.get('Regions', 'ask_every_hours', fallback='')
+        if not str(value).strip():
+            return REGION_ASK_HOURS
         try:
-            hours = float(self._parser.get('Regions', 'ask_every_hours', fallback='0') or 0)
+            hours = float(value)
         except ValueError:
-            logger.warning("[Regions] ask_every_hours is not a number; ignoring")
-            return 0.0
+            logger.warning(f"[Regions] ask_every_hours is not a number; asking every {REGION_ASK_HOURS:g} hours")
+            return REGION_ASK_HOURS
         return max(1.0, hours) if hours > 0 else 0.0
 
     # ── Alerts ────────────────────────────────────────────────────

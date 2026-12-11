@@ -1,11 +1,14 @@
 /* Tools → Regions.
  *
  * A MeshCore sender can keep a message inside a region; a repeater passes it on
- * only when that region is set on it.  This panel has a station radio ask the
- * repeaters it reaches directly which regions they pass on, and shows what they
- * said next to what was actually heard. */
+ * only when that region is set on it.  The station asks the repeaters it reaches
+ * directly which regions they pass on, and this panel shows what they said next
+ * to what was actually heard: the regions, busiest first, the channels heard in
+ * each, and the messages themselves. */
 
-const POLL_MS = 2000;
+const POLL_MS = 2000;          // while a round of asking is under way
+const REFRESH_MS = 60000;      // otherwise
+const SHOWN = 30;              // messages listed before "Show all"
 
 /** What one repeater said, in words: { chips, note }. */
 export function repeaterSays(r) {
@@ -20,23 +23,48 @@ export function repeaterSays(r) {
     return { chips: regions, note: notes.join('. ') };
 }
 
-/** The line under the regions: what was heard in the last day. */
+/** A number of hours in words: "24 hours", "7 days". */
+export function spanWords(hours) {
+    const h = +hours || 24;
+    return h >= 48 && h % 24 === 0 ? `${h / 24} days` : `${h} hour${h === 1 ? '' : 's'}`;
+}
+
+/** The line under the regions: how much was heard. */
 export function heardLine(heard) {
     const h = heard || {};
-    const hours = h.hours || 24;
+    const span = spanWords(h.hours);
     const n = +h.scoped || 0;
-    if (!n) return `Nothing sent to a region was heard in the last ${hours} hours.`;
+    if (!n) return `Nothing sent to a region was heard in the last ${span}.`;
     const unnamed = +h.unnamed || 0;
-    const lead = `${n} packet${n === 1 ? '' : 's'} sent to a region ${n === 1 ? 'was' : 'were'} heard in the last ${hours} hours`;
+    const lead = `${n} packet${n === 1 ? '' : 's'} sent to a region ${n === 1 ? 'was' : 'were'} heard in the last ${span}`;
     if (!unnamed) return `${lead}.`;
     return `${lead}, ${unnamed === n ? (n === 1 ? 'to' : 'all to') : `${unnamed} of them to`} a region this station does not know the name of.`;
+}
+
+/** What a message says, without the sender's name it begins with. */
+export function messageText(m) {
+    const text = String((m && m.message) ?? '');
+    const who = String((m && m.from_id) ?? '');
+    return who && text.startsWith(`${who}: `) ? text.slice(who.length + 2) : text;
+}
+
+/** How many of the messages were sent to each region, busiest first: [[name, count], …]
+ *  ('' stands for a region the station cannot name). */
+export function regionCounts(messages) {
+    const counts = new Map();
+    (messages || []).forEach((m) => { const k = m.region || ''; counts.set(k, (counts.get(k) || 0) + 1); });
+    return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
 export function createRegions(ctx) {
     const { html, icon, setHTML } = ctx;
     let host; let off = []; let devices = null; let data = null; let failed = ''; let starting = false; let refused = ''; let timer = 0;
+    let only = null;       // the region whose messages are listed; null for all
+    let more = false;      // whether every message is listed
+    let drawn = '';
 
     const running = () => starting || !!(data && data.job && data.job.running);
+    const chatHref = (channel) => `#/chat?channel=${encodeURIComponent(channel)}&backend=meshcore`;
 
     function progress() {
         if (!running()) return '';
@@ -62,12 +90,12 @@ export function createRegions(ctx) {
         const asked = asks.filter((a) => a.asked_at);
         let body;
         if (list.length) {
-            body = html`<ul class="tl-rows">${list.map((r) => {
+            body = html`<ul class="rg-rows">${list.map((r) => {
                 const says = repeaterSays(r);
-                return html`<li class="tl-row">
-                    <div class="tl-row-who">${ctx.packets.nodeRef(r.id, r.name || r.id)}${typeof r.snr === 'number'
+                return html`<li class="rg-row">
+                    <div class="rg-who">${ctx.packets.nodeRef(r.id, r.name || r.id)}${typeof r.snr === 'number'
                         ? html`<span class="faint num" data-tip="How well this station heard it">${r.snr} dB</span>` : ''}</div>
-                    <div>${says.chips.map((n) => html`<span class="tl-region">${n}</span>`)}${says.note ? html`<span class="tl-row-note">${says.note}</span>` : ''}</div>
+                    <div>${says.chips.map((n) => html`<span class="tl-region">${n}</span>`)}${says.note ? html`<span class="rg-note">${says.note}</span>` : ''}</div>
                     <time class="faint num" data-tip="${ctx.time.fmtSmart(r.asked_at)}">${ctx.time.agoLong(r.asked_at)}</time>
                 </li>`;
             })}</ul>`;
@@ -80,20 +108,72 @@ export function createRegions(ctx) {
             <div class="tl-form-head">${icon('radio-tower')}<h3 id="tl-rg-rp">Repeaters in direct reach</h3></div>${body}</section>`;
     }
 
+    /** The channels heard in a region, each a way into its chat. */
+    function channels(r) {
+        const list = Array.isArray(r.channels) ? r.channels : [];
+        const unread = +r.unread || 0;
+        if (!list.length && !unread) return '';
+        return html`<div class="rg-chans">${list.map((c) => html`<a class="rg-chan" href="${chatHref(c.name)}"
+                data-tip="${c.count} message${c.count === 1 ? '' : 's'} sent to this region on ${c.name}">${c.name}<span class="num">${c.count}</span></a>`)}${unread
+            ? html`<span class="rg-note" data-tip="Packets of another kind, or messages on channels this station cannot read">${list.length ? 'and ' : ''}<span class="num">${unread}</span> it could not read</span>` : ''}</div>`;
+    }
+
+    function heardCell(r, span) {
+        const n = +r.heard || 0;
+        return html`<div class="rg-heard"><span class="${n ? 'num' : 'faint num'}" data-tip="Packets sent to it, heard in the last ${span}">${n} heard</span>${r.last_heard
+            ? html`<time class="faint num" data-tip="${ctx.time.fmtSmart(r.last_heard)}">${ctx.time.agoLong(r.last_heard)}</time>` : ''}</div>`;
+    }
+
     function regionsCard() {
         const list = (data && Array.isArray(data.regions)) ? data.regions : [];
+        const span = spanWords(data && data.heard && data.heard.hours);
+        const unnamed = (data && data.unnamed && +data.unnamed.heard) ? data.unnamed : null;
         return html`<section class="card" aria-labelledby="tl-rg-names">
             <div class="tl-form-head">${icon('map-pin')}<h3 id="tl-rg-names">Regions</h3></div>
-            ${list.length ? html`<ul class="tl-rows">${list.map((r) => html`<li class="tl-row">
+            ${list.length || unnamed ? html`<ul class="rg-rows">${list.map((r) => html`<li class="rg-row">
                 <div><span class="tl-region">${r.name}</span></div>
                 <div>${r.repeaters ? html`<span class="num">${r.repeaters}</span> repeater${r.repeaters === 1 ? '' : 's'} in reach pass${r.repeaters === 1 ? 'es' : ''} it on`
                     : html`<span class="faint">No repeater in reach passes it on</span>`}${r.private
-                    ? html`<span class="tl-row-note">A private region: its messages cannot be told apart by name</span>` : ''}</div>
-                <span class="${r.heard ? 'num' : 'faint num'}" data-tip="Packets sent to it, heard in the last 24 hours">${r.heard || 0} heard</span>
-            </li>`)}</ul>` : ''}
+                    ? html`<span class="rg-note">A private region: its messages cannot be told apart by name</span>` : ''}${channels(r)}</div>
+                ${heardCell(r, span)}
+            </li>`)}${unnamed ? html`<li class="rg-row">
+                <div><span class="tl-region rg-unnamed">not named</span></div>
+                <div><span class="faint">Sent to a region this station does not know the name of</span>${channels(unnamed)}</div>
+                ${heardCell(unnamed, span)}
+            </li>` : ''}</ul>` : ''}
             <p class="tl-foot">${heardLine(data && data.heard)}</p>
-            ${ctx.isAuthed() ? html`<p class="tl-foot field-hint">To have the station ask on its own, set <span class="tl-code">ask_every_hours</span> under <span class="tl-code">[Regions]</span>
-                in <span class="tl-code">config.ini</span>; region names listed there under <span class="tl-code">names</span> are recognised as well.</p>` : ''}
+            ${ctx.isAuthed() ? html`<p class="tl-foot field-hint">The station asks by itself once a day. <span class="tl-code">ask_every_hours</span> under <span class="tl-code">[Regions]</span>
+                in <span class="tl-code">config.ini</span> changes how often, and <span class="tl-code">0</span> stops it; region names listed there under <span class="tl-code">names</span> are recognised as well.</p>` : ''}
+        </section>`;
+    }
+
+    function messagesCard() {
+        const all = (data && Array.isArray(data.messages)) ? data.messages : [];
+        if (!all.length) return '';
+        const counts = regionCounts(all);
+        if (only !== null && !counts.some(([name]) => name === only)) only = null;
+        const list = only === null ? all : all.filter((m) => (m.region || '') === only);
+        const shown = more ? list : list.slice(0, SHOWN);
+        return html`<section class="card" aria-labelledby="tl-rg-msgs">
+            <div class="tl-form-head">${icon('messages-square')}<h3 id="tl-rg-msgs">Sent to a region</h3></div>
+            ${counts.length > 1 ? html`<div class="rg-filter" role="group" aria-label="Show messages sent to">
+                <button type="button" class="rg-pick" data-region-pick="*" aria-pressed="${only === null ? 'true' : 'false'}">All<span class="num">${all.length}</span></button>
+                ${counts.map(([name, n]) => html`<button type="button" class="rg-pick" data-region-pick="${name}"
+                    aria-pressed="${only === name ? 'true' : 'false'}">${name || 'not named'}<span class="num">${n}</span></button>`)}
+            </div>` : ''}
+            <ul class="rg-msgs">${shown.map((m) => {
+                const hops = typeof m.hops === 'number' ? (m.hops === 0 ? 'direct' : `${m.hops} hop${m.hops === 1 ? '' : 's'}`) : '';
+                return html`<li class="rg-msg">
+                    <div class="rg-msg-head">${ctx.packets.senderRef(m.from_id, { cls: 'rg-msg-who' })}
+                        <span class="${m.region ? 'tl-region' : 'tl-region rg-unnamed'}">${m.region || 'not named'}</span>
+                        <a class="rg-chan" href="${chatHref(m.channel)}">${m.channel}</a>
+                        ${m.packet_id ? html`<button type="button" class="rg-msg-how faint num" data-msg-packet="${m.packet_id}"
+                            data-tip="How this message got here">${icon('route')}${hops}</button>` : ''}
+                        <time class="faint num" data-tip="${ctx.time.fmtSmart(m.timestamp)}">${ctx.time.fmtList(m.timestamp)}</time></div>
+                    <div class="rg-msg-text">${messageText(m)}</div>
+                </li>`;
+            })}</ul>
+            ${list.length > shown.length ? html`<p class="tl-foot"><button type="button" class="btn btn-ghost btn-sm" data-region-more>Show all ${list.length}</button></p>` : ''}
         </section>`;
     }
 
@@ -104,8 +184,11 @@ export function createRegions(ctx) {
         const keep = host.querySelector('#rg-device');
         const chosen = keep ? keep.value : '';
         setHTML(host, html`<div class="tl-regions">
+            ${regionsCard()}
+            ${messagesCard()}
+            ${repeatersCard()}
             <form class="card tl-form" data-regions-form>
-                <div class="tl-form-head">${icon('map-pin')}<h3>Regions</h3>${ctx.packets.backendBadge('meshcore')}</div>
+                <div class="tl-form-head">${icon('radio-tower')}<h3>Ask now</h3>${ctx.packets.backendBadge('meshcore')}</div>
                 <div class="tl-form-body">
                     <p class="muted">A MeshCore sender can keep a message inside a region. A repeater passes such a message on only when that region is set on it,
                         so a station hears it only through repeaters that have it. Asking makes one short call that no repeater passes on,
@@ -119,8 +202,6 @@ export function createRegions(ctx) {
                     ${progress()}${outcome()}
                 </div>
             </form>
-            ${repeatersCard()}
-            ${regionsCard()}
         </div>`);
         const sel = host.querySelector('#rg-device');
         if (sel && chosen) sel.value = chosen;
@@ -128,7 +209,7 @@ export function createRegions(ctx) {
 
     function follow() {
         clearTimeout(timer);
-        if (host && running()) timer = setTimeout(() => load(true), POLL_MS);
+        if (host) timer = setTimeout(() => load(true), running() ? POLL_MS : REFRESH_MS);
     }
 
     async function load(quiet) {
@@ -149,7 +230,9 @@ export function createRegions(ctx) {
             failed = e.message;
             starting = false;
         }
-        render();
+        // Drawn again only when something changed, so a quiet page stays still.
+        const now = JSON.stringify([data, devices, failed, refused]);
+        if (now !== drawn) { drawn = now; render(); }
         follow();
     }
 
@@ -168,7 +251,18 @@ export function createRegions(ctx) {
             refused = e.status === 429 ? 'transmissions are rate limited. Wait a moment and try again.'
                 : e.status === 409 ? 'nearby repeaters are already being asked.' : e.message;
         }
+        drawn = '';
         load(true);
+    }
+
+    /** Open the packet a message came in: its panel shows the way it took. */
+    async function openMessage(id) {
+        try {
+            const d = await ctx.api.get(`/api/packet/${encodeURIComponent(id)}`, { stream: 'regions-packet' });
+            if (d && d.packet) ctx.openPacket(d.packet);
+        } catch (e) {
+            if (!ctx.api.isAbort(e)) ctx.toast.warn(e.message, { title: 'Could not open this message' });
+        }
     }
 
     return {
@@ -176,15 +270,23 @@ export function createRegions(ctx) {
             host = el;
             off = [
                 ctx.on(el, 'submit', '[data-regions-form]', (e) => { e.preventDefault(); ask(); }),
-                ctx.on(el, 'click', '[data-retry]', () => { data = null; devices = null; failed = ''; render(); load(); }),
+                ctx.on(el, 'click', '[data-retry]', () => { data = null; devices = null; failed = ''; drawn = ''; render(); load(); }),
+                ctx.on(el, 'click', '[data-region-pick]', (e, btn) => {
+                    const pick = btn.getAttribute('data-region-pick');
+                    only = pick === '*' ? null : pick;
+                    more = false;
+                    render();
+                }),
+                ctx.on(el, 'click', '[data-region-more]', () => { more = true; render(); }),
+                ctx.on(el, 'click', '[data-msg-packet]', (e, btn) => openMessage(btn.getAttribute('data-msg-packet'))),
                 ctx.store.subscribe('auth', () => render()),
             ];
             render(); load();
         },
         onRoute() {},
         unmount() {
-            off.forEach((f) => f()); off = []; clearTimeout(timer); host = null;
-            ctx.api.cancel('regions'); ctx.api.cancel('regions-devices'); ctx.api.cancel('regions-ask');
+            off.forEach((f) => f()); off = []; clearTimeout(timer); host = null; drawn = '';
+            ctx.api.cancel('regions'); ctx.api.cancel('regions-devices'); ctx.api.cancel('regions-ask'); ctx.api.cancel('regions-packet');
         },
     };
 }

@@ -494,6 +494,83 @@ class TestKept:
         assert tmp_db.load_region_carriers() == []
 
 
+class TestNotedAsTheyArrive:
+    """Packets sent to a region are noted as they are stored, so a week of
+    them can be read back without reading everything else."""
+
+    @pytest.fixture(autouse=True)
+    def _need_crypto(self):
+        pytest.importorskip('Crypto')
+
+    def _row(self, payload, region, minutes_ago=2):
+        from tests import test_web as tw
+        return tw._packet('mc:mesh', 'broadcast', 'GRP_TXT', minutes_ago, backend='meshcore', raw=heard_frame(payload, region))
+
+    def _since(self, days=7):
+        return (datetime.now() - timedelta(days=days)).isoformat()
+
+    def test_only_packets_sent_to_a_region_are_noted(self, tmp_db):
+        from tests import test_web as tw
+        scoped = self._row(craft('#exeter', 'Ann: only here'), 'ex', 3)
+        first = tmp_db.log_packet(scoped)
+        tmp_db.log_packet(self._row(craft('#exeter', 'Bob: everywhere'), None, 2))
+        tmp_db.log_packet(tw._packet('!aaaa0001', 'broadcast', 'TEXT_MESSAGE_APP', 1, text='a Meshtastic packet'))
+        (row,) = tmp_db.iter_scoped_packets(self._since())
+        assert row['id'] == first and row['timestamp'] == scoped['timestamp'] and row['port_name'] == 'GRP_TXT'
+        assert scope_of(row['raw'])['code'] == firmware_code('ex', GRP_TXT, craft('#exeter', 'Ann: only here'))
+        assert tmp_db.scoped_generation == 1
+        assert list(tmp_db.iter_scoped_packets((datetime.now() + timedelta(minutes=1)).isoformat())) == []
+
+    def test_packets_stored_before_are_gone_through_once(self, tmp_db):
+        old = [self._row(craft('#exeter', f'Ann: {n}'), 'ex' if n % 2 else None, 10 + n) for n in range(6)]
+        long_ago = self._row(craft('#exeter', 'Ann: last month'), 'ex', 30 * 24 * 60)
+        for row in old + [long_ago]:
+            tmp_db.log_packet(row)
+        with tmp_db.lock:                                             # as a database from before this was kept
+            tmp_db.cursor.execute('DELETE FROM scoped_packets')
+            tmp_db.conn.commit()
+        assert list(tmp_db.iter_scoped_packets(self._since())) == []
+        assert tmp_db.backfill_scoped_packets() == 3
+        assert len(list(tmp_db.iter_scoped_packets(self._since(60)))) == 3      # the last week's, not last month's
+        assert tmp_db.backfill_scoped_packets() == 0                  # done: not gone through again
+        with tmp_db.lock:
+            tmp_db.cursor.execute('DELETE FROM scoped_packets WHERE packet_id > 0')
+            tmp_db.conn.commit()
+        assert tmp_db.backfill_scoped_packets() == 0
+
+    def test_going_through_them_can_be_stopped_and_taken_up_again(self, tmp_db):
+        import threading
+        for n in range(4):
+            tmp_db.log_packet(self._row(craft('#exeter', f'Ann: {n}'), 'ex', 10 + n))
+        with tmp_db.lock:
+            tmp_db.cursor.execute('DELETE FROM scoped_packets')
+            tmp_db.conn.commit()
+        stop = threading.Event()
+        stop.set()
+        assert tmp_db.backfill_scoped_packets(stop=stop) == 0
+        assert tmp_db.backfill_scoped_packets() == 4
+
+    def test_a_note_does_not_outlive_its_packet(self, tmp_db):
+        tmp_db.log_packet(self._row(craft('#exeter', 'Ann: last month'), 'ex', 40 * 24 * 60))
+        kept = tmp_db.log_packet(self._row(craft('#exeter', 'Ann: today'), 'ex', 5))
+        tmp_db.prune_packets(max_age_days=30, pause_s=0)
+        with tmp_db._reader() as cur:
+            cur.execute('SELECT packet_id FROM scoped_packets WHERE packet_id > 0')
+            assert [r[0] for r in cur.fetchall()] == [kept]
+
+    def test_rewriting_the_database_keeps_the_notes_true(self, tmp_path):
+        from meshconsole.database import DatabaseHandler
+        db = DatabaseHandler(db_file=str(tmp_path / 'mesh.db'))
+        try:
+            for n in range(5):
+                db.log_packet(self._row(craft('#exeter', f'Ann: {n}'), 'ex' if n in (1, 3) else None, 10 + n))
+            db.compact()
+            rows = list(db.iter_scoped_packets(self._since()))
+            assert len(rows) == 2 and all(scope_of(r['raw']) for r in rows)
+        finally:
+            db.close()
+
+
 # ── The asking round ──────────────────────────────────────────────
 
 def _tool(tmp_path, extra=''):
@@ -607,8 +684,18 @@ class TestRound:
             t._region_job = {'running': True}
         assert t.start_region_discovery()['busy'] is True and b.rounds == 0
 
-    def test_nothing_is_asked_unasked_by_default(self, tool):
+    def test_a_station_asks_once_a_day_unless_told_otherwise(self, tool):
         t = tool()
+        b = _radio(t)
+        assert t._region_ask_hours == 24
+        for _ in range(3):
+            t._region_next_check = 0
+            t._ask_regions_when_due()
+            _finish(t)
+        assert b.rounds == 1
+
+    def test_asking_unasked_can_be_switched_off(self, tool):
+        t = tool('[Regions]\nask_every_hours = 0\n')
         b = _radio(t)
         for _ in range(3):
             t._region_next_check = 0
@@ -665,7 +752,9 @@ class TestRound:
 
     def test_the_schedule_setting(self, tool):
         assert tool('[Regions]\nask_every_hours = 0.2\n')._region_ask_hours == 1.0     # never more often than hourly
-        assert tool('[Regions]\nask_every_hours = soon\n')._region_ask_hours == 0.0
+        assert tool('[Regions]\nask_every_hours = 6\n')._region_ask_hours == 6.0
+        assert tool('[Regions]\nask_every_hours = soon\n')._region_ask_hours == 24.0   # unreadable: as if not set
+        assert tool('[Regions]\nask_every_hours =\n')._region_ask_hours == 24.0
         assert tool('[Regions]\nask_every_hours = -3\n')._region_ask_hours == 0.0
 
 
@@ -743,12 +832,20 @@ class TestShown:
                 self._overheard(tw, craft('#exeter', 'Bob: everywhere', int(time.time()) - 60), None, 1)]
         orch, client, tw = self._site(tmp_db, names=('ex', 'sw', 'uk', '$family'), stored=rows)
         body = client.get('/api/regions').get_json()
-        assert body['heard'] == {'hours': 24, 'scoped': 2, 'unnamed': 1}
+        assert body['heard'] == {'hours': 168, 'scoped': 2, 'unnamed': 1}
+        quiet = {'heard': 0, 'last_heard': None, 'unread': 0, 'channels': []}
+        # The busiest first, then the ones more repeaters pass on.
         assert body['regions'] == [
-            {'name': '$family', 'repeaters': 0, 'heard': 0, 'private': True},
-            {'name': 'ex', 'repeaters': 1, 'heard': 1, 'private': False},
-            {'name': 'sw', 'repeaters': 1, 'heard': 0, 'private': False},
-            {'name': 'uk', 'repeaters': 0, 'heard': 0, 'private': False}]
+            {'name': 'ex', 'repeaters': 1, 'private': False, 'heard': 1, 'last_heard': rows[0]['timestamp'], 'unread': 0,
+             'channels': [{'name': '#exeter', 'count': 1, 'last_heard': rows[0]['timestamp']}]},
+            {'name': 'sw', 'repeaters': 1, 'private': False, **quiet},
+            {'name': '$family', 'repeaters': 0, 'private': True, **quiet},
+            {'name': 'uk', 'repeaters': 0, 'private': False, **quiet}]
+        assert body['unnamed'] == {'heard': 1, 'last_heard': rows[2]['timestamp'], 'unread': 0,
+                                   'channels': [{'name': '#exeter', 'count': 1, 'last_heard': rows[2]['timestamp']}]}
+        assert [(m['region'], m['channel'], m['from_id'], m['message'], m['hops']) for m in body['messages']] == [
+            ('', '#exeter', 'Cat', 'Cat: elsewhere', 2), ('ex', '#exeter', 'Ann', 'Ann: only here', 2)]     # the newest first
+        assert all(isinstance(m['packet_id'], int) and m['timestamp'] for m in body['messages'])
         assert [r['id'] for r in body['repeaters']] == [f'mc:{KEY_A[:12]}', f'mc:{KEY_B[:12]}']
         by_id = {r['id']: r for r in body['repeaters']}
         a, b = by_id[f'mc:{KEY_A[:12]}'], by_id[f'mc:{KEY_B[:12]}']
@@ -760,8 +857,54 @@ class TestShown:
     def test_nothing_known_is_an_empty_page(self, tmp_db):
         orch, client, tw = self._site(tmp_db, names=())
         body = client.get('/api/regions').get_json()
-        assert body['regions'] == [] and body['repeaters'] == [] and body['asks'] == []
-        assert body['heard'] == {'hours': 24, 'scoped': 0, 'unnamed': 0}
+        assert body['regions'] == [] and body['repeaters'] == [] and body['asks'] == [] and body['messages'] == []
+        assert body['heard'] == {'hours': 168, 'scoped': 0, 'unnamed': 0}
+        assert body['unnamed'] == {'heard': 0, 'last_heard': None, 'unread': 0, 'channels': []}
+
+    def test_every_channel_heard_in_a_region_is_listed_with_its_messages(self, tmp_db):
+        from tests import test_web as tw
+        now = int(time.time())
+        own = craft('Public', 'Eve: on our own channel', now - 240)
+        own_row = tw._packet('Eve', 'channel:Public', 'TEXT_MESSAGE', 4, backend='meshcore', text='Eve: on our own channel',
+                             raw={'path': '56', 'path_len': 1,
+                                  'scope': {'code': firmware_code('ex', GRP_TXT, own), 'type': GRP_TXT, 'payload': own.hex()}})
+        secret = bytes([0x99]) + os.urandom(34)                       # a channel this station holds no key for
+        rows = [self._overheard(tw, craft('#exeter', 'Ann: one', now - 600), 'ex', 10),
+                self._overheard(tw, craft('#exeter', 'Bob: two', now - 540), 'ex', 9),
+                self._overheard(tw, craft('#devon', 'Cat: three', now - 480), 'ex', 8),
+                self._overheard(tw, craft('#devon', 'Dan: four', now - 420), 'sw', 7),
+                self._overheard(tw, craft('#devon', 'Old: not sent to a region', now - 400), None, 6),
+                self._overheard(tw, secret, 'ex', 5),
+                own_row]
+        orch, client, tw = self._site(tmp_db, names=('ex', 'sw'), stored=rows)
+        body = client.get('/api/regions').get_json()
+        ex, sw = body['regions']
+        assert (ex['name'], ex['heard'], ex['unread']) == ('ex', 5, 1) and ex['last_heard'] == own_row['timestamp']
+        assert [(c['name'], c['count']) for c in ex['channels']] == [('#exeter', 2), ('#devon', 1), ('Public', 1)]
+        assert (sw['name'], sw['heard'], sw['unread']) == ('sw', 1, 0)
+        assert [(c['name'], c['count']) for c in sw['channels']] == [('#devon', 1)]
+        assert [(m['region'], m['channel'], m['from_id']) for m in body['messages']] == [
+            ('ex', 'Public', 'Eve'), ('sw', '#devon', 'Dan'), ('ex', '#devon', 'Cat'), ('ex', '#exeter', 'Bob'), ('ex', '#exeter', 'Ann')]
+        assert body['heard'] == {'hours': 168, 'scoped': 6, 'unnamed': 0}
+
+    def test_a_region_named_later_names_what_was_already_heard(self, tmp_db):
+        from tests import test_web as tw
+        rows = [self._overheard(tw, craft('#exeter', 'Ann: only here', int(time.time()) - 120), 'ex')]
+        orch, client, tw = self._site(tmp_db, names=(), stored=rows)
+        body = client.get('/api/regions').get_json()
+        assert body['regions'] == [] and body['unnamed']['heard'] == 1 and body['messages'][0]['region'] == ''
+        orch.regions.replace(['ex'])
+        orch.region_generation += 1
+        body = client.get('/api/regions').get_json()
+        assert body['regions'][0]['heard'] == 1 and body['unnamed']['heard'] == 0 and body['messages'][0]['region'] == 'ex'
+
+    def test_what_is_older_than_a_week_is_not_counted(self, tmp_db):
+        from tests import test_web as tw
+        rows = [self._overheard(tw, craft('#exeter', 'Ann: long ago', int(time.time()) - 8 * 86400), 'ex', 8 * 24 * 60),
+                self._overheard(tw, craft('#exeter', 'Ann: today', int(time.time()) - 60), 'ex', 1)]
+        orch, client, tw = self._site(tmp_db, stored=rows)
+        body = client.get('/api/regions').get_json()
+        assert body['regions'][0]['heard'] == 1 and [m['message'] for m in body['messages']] == ['Ann: today']
 
     def test_asking_is_for_the_signed_in_operator(self, tmp_db):
         orch, client, tw = self._site(tmp_db)
@@ -810,6 +953,21 @@ assert.equal(m.heardLine({ hours: 24, scoped: 14, unnamed: 0 }), '14 packets sen
 assert.equal(m.heardLine({ hours: 24, scoped: 14, unnamed: 3 }), '14 packets sent to a region were heard in the last 24 hours, 3 of them to a region this station does not know the name of.');
 assert.equal(m.heardLine({ hours: 24, scoped: 2, unnamed: 2 }), '2 packets sent to a region were heard in the last 24 hours, all to a region this station does not know the name of.');
 assert.equal(m.heardLine({ hours: 24, scoped: 1, unnamed: 1 }), '1 packet sent to a region was heard in the last 24 hours, to a region this station does not know the name of.');
+assert.equal(m.heardLine({ hours: 168, scoped: 0, unnamed: 0 }), 'Nothing sent to a region was heard in the last 7 days.');
+assert.equal(m.heardLine({ hours: 168, scoped: 3, unnamed: 0 }), '3 packets sent to a region were heard in the last 7 days.');
+assert.equal(m.spanWords(1), '1 hour');
+assert.equal(m.spanWords(36), '36 hours');
+assert.equal(m.spanWords(48), '2 days');
+
+// A message is shown without the name it begins with
+assert.equal(m.messageText({ from_id: 'Ann', message: 'Ann: hello: there' }), 'hello: there');
+assert.equal(m.messageText({ from_id: 'channel', message: 'no name in this one' }), 'no name in this one');
+assert.equal(m.messageText({ from_id: 'Ann', message: 'Annabel: hello' }), 'Annabel: hello');
+assert.equal(m.messageText({}), '');
+
+// The regions the listed messages were sent to, busiest first
+assert.deepEqual(m.regionCounts([{ region: 'sw' }, { region: 'ex' }, { region: '' }, { region: 'ex' }, {}]), [['', 2], ['ex', 2], ['sw', 1]]);
+assert.deepEqual(m.regionCounts([]), []);
 console.log('ok');
 """
 
@@ -837,6 +995,18 @@ class TestPanelSource:
         assert "ctx.requireAuth('Sign in to ask nearby repeaters.')" in panel
         hint = panel.index('ask_every_hours')
         assert 'ctx.isAuthed()' in panel[panel.rindex('<p class="tl-foot">', 0, hint):hint]
+
+    def test_the_pages_rows_do_not_restyle_another_tools(self):
+        # Traceroute's form lays itself out with .tl-row; the regions page has its own names.
+        with open(os.path.join(JS, '..', 'css', 'views', 'tools.css'), encoding='utf-8') as f:
+            css = f.read()
+        assert css.count('.tl-row {') == 1 and 'display: flex' in css[css.index('.tl-row {'):css.index('.tl-row {') + 60]
+        assert 'tl-row' not in self._read('views', 'tools', 'regions.js')
+
+    def test_the_messages_sent_to_a_region_are_listed_with_ways_into_their_chat(self):
+        panel = self._read('views', 'tools', 'regions.js')
+        assert 'messagesCard()' in panel and "#/chat?channel=${encodeURIComponent(channel)}&backend=meshcore" in panel
+        assert 'ctx.packets.senderRef(m.from_id' in panel and 'data-msg-packet' in panel
 
     def test_chat_and_the_packet_panel_say_the_region(self):
         chat = self._read('views', 'chat.js')

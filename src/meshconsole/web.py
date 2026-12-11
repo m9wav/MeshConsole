@@ -2519,21 +2519,38 @@ def create_app(orchestrator):
 
     # ── Regions ───────────────────────────────────────────────
 
-    REGION_HEARD_HOURS = 24
+    REGION_HEARD_HOURS = 24 * 7
+    REGION_MESSAGES = 200
 
-    def _scoped_heard():
-        """Packets sent to one region that were heard in the last day, each
-        counted once: how many, how many to a region this station cannot
-        name, and how many to each one it can."""
-        key = f'regions-heard:{region_generation()}'
+    def _scoped_message(row):
+        """The channel message a packet sent to a region carried, where this
+        station can read it: ``(channel, text, sender)``, else ``None``."""
+        raw = row['raw']
+        to_id = str(row.get('to_id') or '')
+        if row.get('port_name') == 'TEXT_MESSAGE' and to_id.startswith('channel:'):
+            text = row.get('text') or str(raw.get('text') or '')
+            return (to_id[len('channel:'):], text, row.get('from_id') or '') if text else None
+        if row.get('port_name') == 'GRP_TXT':
+            dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=True)
+            if dec and dec.get('text'):
+                return dec['channel_name'], dec['text'], group_sender(dec['text']) or 'channel'
+        return None
+
+    def _region_activity():
+        """What was heard in the last week of the packets sent to one region,
+        each counted once: how many in all; for each region (``''`` for those
+        this station cannot name) how many, when last, on which channels and
+        how many it could not read; and the newest channel messages among them."""
+        key = f"regions-heard:{region_generation()}:{getattr(db, 'scoped_generation', 0)}"
         heard = cache.get(key, ttl=60)
         if heard is not None:
             return heard
+        learn_channel_names()
         since = (datetime.now() - timedelta(hours=REGION_HEARD_HOURS)).isoformat()
-        seen, by_region, total, unnamed = set(), {}, 0, 0
-        read = getattr(db, 'iter_meshcore_raw_since', None)
-        for _stamp, raw in (read(since) if read else ()):
-            scope = scope_of(raw)
+        seen, areas, messages, total = set(), {}, [], 0
+        read = getattr(db, 'iter_scoped_packets', None)
+        for row in (read(since) if read else ()):
+            scope = scope_of(row['raw'])
             if scope is None:
                 continue
             body = scope['payload']
@@ -2543,33 +2560,57 @@ def create_app(orchestrator):
             seen.add((scope['code'], body))
             total += 1
             name = region_book.name_for(scope)
-            if name:
-                by_region[name] = by_region.get(name, 0) + 1
-            else:
-                unnamed += 1
-        heard = {'hours': REGION_HEARD_HOURS, 'scoped': total, 'unnamed': unnamed, 'by_region': by_region}
+            stamp = row['timestamp'] or ''
+            area = areas.setdefault(name, {'heard': 0, 'last_heard': '', 'unread': 0, 'channels': {}})
+            area['heard'] += 1
+            area['last_heard'] = max(area['last_heard'], stamp)
+            said = _scoped_message(row)
+            if said is None:
+                area['unread'] += 1
+                continue
+            channel, text, sender = said
+            on = area['channels'].setdefault(channel, {'name': channel, 'count': 0, 'last_heard': ''})
+            on['count'] += 1
+            on['last_heard'] = max(on['last_heard'], stamp)
+            messages.append({'timestamp': stamp, 'region': name, 'channel': channel, 'from_id': sender,
+                             'message': text, 'packet_id': row['id'], 'hops': _hop_count(row['raw'], 'meshcore'),
+                             'backend': 'meshcore'})
+        for area in areas.values():
+            area['channels'] = sorted(area['channels'].values(), key=lambda c: (-c['count'], c['name'].lower()))
+        messages.sort(key=lambda m: (m['timestamp'], m['packet_id']))
+        heard = {'hours': REGION_HEARD_HOURS, 'scoped': total, 'unnamed': areas.get('', {}).get('heard', 0),
+                 'areas': areas, 'messages': messages[-REGION_MESSAGES:][::-1]}
         cache.set(key, heard)
         return heard
 
     @app.route('/api/regions')
     def api_regions():
-        """The regions this station knows, the repeaters that said they pass
-        them on, and how much traffic sent to a region was heard."""
+        """The regions this station knows, busiest first, with the channels
+        heard in each; the newest channel messages sent to a region; and the
+        repeaters that said which regions they pass on."""
         try:
             carriers = db.load_region_carriers()
             ids = sorted({f"mc:{c['key'][:12]}" for c in carriers})
             names = orchestrator.resolve_node_names_bulk(ids) if ids else {}
             radios = {d['device_id']: d.get('device_name') or d['device_id']
                       for d in orchestrator.get_meshcore_devices()}
-            heard = _scoped_heard()
+            heard = _region_activity()
+            areas = heard['areas']
             passed_by = {}
             for c in carriers:
                 for name in c['regions']:
                     passed_by.setdefault(name, set()).add(c['key'])
             listed = set(region_book.names()) | set(region_book.private()) | set(passed_by)
-            regions = [{'name': name, 'repeaters': len(passed_by.get(name, ())),
-                        'heard': heard['by_region'].get(name, 0), 'private': name.startswith('$')}
-                       for name in sorted(listed)]
+
+            def told(name):
+                area = areas.get(name) or {}
+                return {'heard': area.get('heard', 0), 'last_heard': area.get('last_heard') or None,
+                        'unread': area.get('unread', 0), 'channels': area.get('channels', [])}
+
+            # The busiest first.
+            regions = sorted(({'name': name, 'repeaters': len(passed_by.get(name, ())),
+                               'private': name.startswith('$'), **told(name)} for name in listed),
+                             key=lambda r: (-r['heard'], -r['repeaters'], r['name']))
             repeaters = []
             for c in carriers:
                 node_id = f"mc:{c['key'][:12]}"
@@ -2587,7 +2628,8 @@ def create_app(orchestrator):
             repeaters.sort(key=lambda r: r['asked_at'] or '', reverse=True)
             asks = [{'device_id': device_id, 'device_name': radios.get(device_id, ''), **ask}
                     for device_id, ask in sorted(db.load_region_asks().items())]
-            body = {'regions': regions, 'repeaters': repeaters, 'asks': asks,
+            body = {'regions': regions, 'unnamed': told(''), 'messages': heard['messages'],
+                    'repeaters': repeaters, 'asks': asks,
                     'heard': {k: heard[k] for k in ('hours', 'scoped', 'unnamed')},
                     'job': orchestrator.region_job()}
             return json_response(dumps(body))

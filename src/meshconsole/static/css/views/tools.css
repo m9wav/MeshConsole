@@ -99,13 +99,37 @@
 .tl-regions { display: grid; gap: var(--sp-5); max-width: 760px; }
 .tl-outcome-info { background: var(--info-soft); color: var(--text); }
 .tl-outcome-info .icon { color: var(--info); }
-.tl-rows { list-style: none; margin: 0; padding: 0; }
-.tl-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: var(--sp-1) var(--sp-4); align-items: baseline; padding: var(--sp-3) var(--sp-4); font-size: var(--text-sm); min-width: 0; }
-.tl-row + .tl-row { border-top: 1px solid var(--border-faint); }
-.tl-row > * { min-width: 0; overflow-wrap: anywhere; }
-.tl-row-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); }
+.rg-rows, .rg-msgs { list-style: none; margin: 0; padding: 0; }
+.rg-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto; gap: var(--sp-1) var(--sp-4); align-items: baseline; padding: var(--sp-3) var(--sp-4); font-size: var(--text-sm); min-width: 0; }
+.rg-row + .rg-row, .rg-msg + .rg-msg { border-top: 1px solid var(--border-faint); }
+.rg-row > * { min-width: 0; overflow-wrap: anywhere; }
+.rg-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); }
+.rg-heard { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; white-space: nowrap; }
+.rg-heard time { font-size: var(--text-xs); }
+.rg-unnamed { color: var(--text-3); border-style: dashed; }
+.rg-chans { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px var(--sp-2); margin-top: var(--sp-1); }
+.rg-chans .rg-note { display: inline; }
+.rg-chan { color: var(--accent); text-decoration: none; white-space: nowrap; }
+.rg-chan:hover { text-decoration: underline; }
+.rg-chan .num { margin-left: 4px; color: var(--text-3); font-size: var(--text-xs); }
+/* the messages sent to a region */
+.rg-filter { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border-faint); }
+.rg-pick { font: inherit; font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.7; padding: 0 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-inset); color: var(--text-2); cursor: pointer; }
+.rg-pick .num { margin-left: 6px; color: var(--text-3); }
+.rg-pick:hover { color: var(--text); border-color: var(--border-strong, var(--border)); }
+.rg-pick[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+.rg-pick:focus-visible, .rg-msg-how:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rg-msg { padding: var(--sp-3) var(--sp-4); font-size: var(--text-sm); min-width: 0; }
+.rg-msg-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); }
+.rg-msg-head .tl-region { margin: 0; }
+.rg-msg-head time { margin-left: auto; font-size: var(--text-xs); }
+.rg-msg-who { font-weight: 600; }
+.rg-msg-how { display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: var(--text-xs); padding: 0; border: 0; background: none; cursor: pointer; }
+.rg-msg-how:hover { color: var(--accent); }
+.rg-msg-how .icon { font-size: 12px; }
+.rg-msg-text { margin-top: 2px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .tl-region { display: inline-block; font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.5; padding: 0 7px; margin: 0 4px 2px 0; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-inset); }
-.tl-row-note { display: block; color: var(--text-3); font-size: var(--text-xs); }
+.rg-note { display: block; color: var(--text-3); font-size: var(--text-xs); }
 .tl-foot { margin: 0; padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border-faint); font-size: var(--text-sm); color: var(--text-2); }
 .tl-foot + .tl-foot { border-top: 0; padding-top: 0; }
 .tl-form-head + .tl-foot { border-top: 0; }
@@ -136,8 +160,8 @@
 
 @media (max-width: 900px) {
     .tl-cols, .tl-alerts { grid-template-columns: 1fr; }
-    .tl-row { grid-template-columns: minmax(0, 1fr) auto; }
-    .tl-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+    .rg-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .rg-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
     .tr-paths { grid-template-columns: 1fr; gap: var(--sp-5); }
 }
 @media (max-width: 600px) {

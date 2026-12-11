@@ -191,7 +191,7 @@ class MeshtasticTool:
         self.backbone = Backbone(self.path_solver)
         # Set when shutting down: whatever is reading stored history stops.
         self._closing = threading.Event()
-        self._history = threading.Thread(target=self._read_path_history, args=(self.db_handler.last_packet_rowid(),),
+        self._history = threading.Thread(target=self._read_history, args=(self.db_handler.last_packet_rowid(),),
                                          name='path-history', daemon=True)
         self._history.start()
         self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup)
@@ -1558,6 +1558,19 @@ class MeshtasticTool:
 
     def _get_nodeinfo_evidence(self) -> dict[str, dict]:
         return self._decoder.get_nodeinfo_evidence()
+
+    def _read_history(self, upto: int) -> None:
+        """What is read from stored traffic in the background at start-up."""
+        try:
+            self._read_path_history(upto)
+        finally:
+            if not self._closing.is_set():
+                try:
+                    found = self.db_handler.backfill_scoped_packets(stop=self._closing)
+                    if found:
+                        logger.info(f"Regions: {found} stored packet(s) were sent to a region")
+                except Exception as e:
+                    logger.warning(f"Could not go through stored packets for regions: {e}")
 
     def _read_path_history(self, upto: int) -> None:
         """What stored traffic can tell, read in the background at start-up:

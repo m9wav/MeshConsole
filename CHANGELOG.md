@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.14.0 (2026-12-11)
+
+### Regions: found without being asked, and shown with what was heard in them
+
+- **A station now asks nearby repeaters for their regions by itself, once a day.** In 4.13.0 this happened only when the signed-in operator pressed the button. This is a change to what a station transmits: two minutes after a MeshCore radio connects, and then every 24 hours, it makes one short call that no repeater passes on and sends one request to each of up to eight repeaters that answer. Nothing on the radio is set or changed, and it goes on receiving while it asks. `ask_every_hours` under `[Regions]` changes how often; `0` leaves asking to the operator.
+- **The Regions page lists the regions busiest first**, by the packets sent to each that were heard in the last seven days (it was a day), with when each was last heard.
+- **Each region lists the channels heard in it**, with how many messages, each a way into that channel's chat. Packets the station cannot read (another kind of packet, or a channel it has no key for) are counted beside them.
+- **Sent to a region** lists the messages themselves, newest first, up to 200: who said it (a node you can click), the region, the channel, and the hops, which open the way the message took. Where more than one region was heard, the list can be narrowed to one.
+- **Traffic sent to a region the station cannot name is listed too**, as "not named", with its channels and messages. It takes the region's name as soon as the name is learned.
+- In Chat, the region beside a message's hop count leads to the page.
+
+### Fixed
+
+- **Traceroute's form.** In 4.13.0 the Regions page's styles also applied to the row holding the Traceroute form's destination and hop fields, changing its layout. The Regions page now has style names of its own.
+
+### Under the bonnet
+
+- Packets sent to a region are noted as they are stored (table `scoped_packets`), so a week of them is read back without going through all other traffic. Packets already stored are gone through once, in the background at start-up, for the last seven days.
+- `GET /api/regions`: each region gains `last_heard`, `unread` and `channels`; `unnamed` holds the same for regions without a known name; `messages` is the newest channel messages sent to a region; `heard.hours` is now 168; regions come busiest first.
+
 ## 4.13.0 (2026-12-11)
 
 ### MeshCore regions

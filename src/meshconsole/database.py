@@ -32,6 +32,8 @@ from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import quote as _url_quote
 
+from meshconsole.regions import scope_of
+
 logger = logging.getLogger(__name__)
 
 
@@ -300,6 +302,7 @@ class DatabaseHandler:
         # chat answers the moment there is something new to show.
         self.messages_generation = 0
         self.group_generation = 0        # goes up with every group chat packet stored
+        self.scoped_generation = 0       # ...and with every packet sent to one region
 
         # Read-connection pool
         self._read_pool: 'queue.LifoQueue[sqlite3.Connection]' = queue.LifoQueue()
@@ -431,6 +434,18 @@ class DatabaseHandler:
                     note TEXT
                 )
             ''')
+
+            # Which stored packets were sent to one region: the packet's row
+            # and when it was heard, noted as each arrives so they can be read
+            # back without going through everything else.  Row 0 says that the
+            # packets stored before this table existed have been gone through.
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS scoped_packets (
+                    packet_id INTEGER PRIMARY KEY,
+                    timestamp TEXT NOT NULL
+                )
+            ''')
+            self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_scoped_packets_time ON scoped_packets(timestamp)')
 
             # Message indexes for conversation queries (v3.8.0)
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(from_id, to_id, timestamp DESC)')
@@ -954,6 +969,10 @@ class DatabaseHandler:
             if stats['deleted']:
                 with self._agg_cache_lock:
                     self._agg_cache.clear()
+                with self.lock:
+                    self.cursor.execute('DELETE FROM scoped_packets WHERE packet_id > 0 AND NOT EXISTS '
+                                        '(SELECT 1 FROM packets p WHERE p.rowid = scoped_packets.packet_id)')
+                    self.conn.commit()
                 self._post_prune_maintenance(stop)
         except sqlite3.Error as e:
             logger.error(f"prune_packets failed: {e}")
@@ -1062,6 +1081,11 @@ class DatabaseHandler:
             self.conn.execute('VACUUM')
             self.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
             self.conn.execute('PRAGMA optimize')
+            # A rewrite may renumber the packets' rows: note afresh which of
+            # them were sent to a region.
+            self.conn.execute('DELETE FROM scoped_packets')
+            self.conn.commit()
+        self.backfill_scoped_packets()
         with self._agg_cache_lock:
             self._agg_cache.clear()
         after = os.path.getsize(self.db_file)
@@ -1230,6 +1254,7 @@ class DatabaseHandler:
             backend = d.get('backend', 'meshtastic')
             if hasattr(backend, 'value'):
                 backend = backend.value
+            scoped = backend == 'meshcore' and scope_of(d.get('raw_packet')) is not None
             # Serialise + compress before taking the lock.
             row = (
                 d['timestamp'],
@@ -1251,6 +1276,10 @@ class DatabaseHandler:
                     row,
                 )
                 rowid = self.cursor.lastrowid
+                if scoped:
+                    self.cursor.execute('INSERT OR IGNORE INTO scoped_packets (packet_id, timestamp) VALUES (?, ?)',
+                                        (rowid, row[0]))
+                    self.scoped_generation += 1
                 self.conn.commit()
                 if row[3] == 'GRP_TXT':
                     self.group_generation += 1
@@ -2465,6 +2494,87 @@ class DatabaseHandler:
                 self.conn.commit()
             except sqlite3.Error as e:
                 logger.error(f"Failed to note a region ask: {e}")
+
+    # ── Packets sent to one region ────────────────────────────────
+
+    def iter_scoped_packets(self, since: str):
+        """The stored packets that were sent to one region and heard at or
+        after ``since``, oldest first: dicts with ``id``, ``timestamp``,
+        ``from_id``, ``to_id``, ``port_name``, ``text``, ``device_id`` and the
+        decoded ``raw`` packet."""
+        try:
+            with self._reader() as cur:
+                cur.execute("SELECT p.rowid, p.timestamp, p.from_id, p.to_id, p.port_name, p.payload, p.device_id, "
+                            "p.raw_packet FROM scoped_packets s JOIN packets p ON p.rowid = s.packet_id "
+                            "WHERE s.timestamp >= ? AND s.packet_id > 0 AND p.timestamp = s.timestamp "
+                            "ORDER BY p.rowid", (since,))
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"iter_scoped_packets failed: {e}")
+            return
+        for rowid, stamp, from_id, to_id, port_name, text, device_id, stored in rows:
+            try:
+                raw = decode_raw_packet(stored)
+            except Exception:
+                continue
+            if isinstance(raw, dict):
+                yield {'id': rowid, 'timestamp': stamp, 'from_id': from_id, 'to_id': to_id, 'port_name': port_name,
+                       'text': text or '', 'device_id': device_id or '', 'raw': raw}
+
+    def backfill_scoped_packets(self, days: float = 7, stop: 'threading.Event | None' = None, chunk: int = 2000) -> int:
+        """Once for a database: go through the MeshCore packets of the last
+        ``days`` that were stored before packets sent to a region were noted
+        as they arrive, and note those.  Returns how many it found; 0 at once
+        when it has been done before."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT 1 FROM scoped_packets WHERE packet_id = 0')
+                if cur.fetchone():
+                    return 0
+                since = (datetime.now() - timedelta(days=days)).isoformat()
+                cur.execute('SELECT MIN(rowid), MAX(rowid) FROM packets WHERE timestamp >= ?', (since,))
+                low, top = cur.fetchone()
+        except sqlite3.Error as e:
+            logger.error(f"backfill_scoped_packets failed: {e}")
+            return 0
+        found = 0
+        low = (low or 1) - 1
+        top = top or 0
+        while low < top:
+            if stop is not None and stop.is_set():
+                return found                              # not finished: looked at again next time
+            high = min(top, low + chunk)
+            try:
+                with self._reader() as cur:
+                    cur.execute("SELECT rowid, timestamp, raw_packet FROM packets WHERE rowid > ? AND rowid <= ? "
+                                "AND backend = 'meshcore' ORDER BY rowid", (low, high))
+                    rows = cur.fetchall()
+            except sqlite3.Error as e:
+                logger.error(f"backfill_scoped_packets failed: {e}")
+                return found
+            marks = []
+            for rowid, stamp, stored in rows:
+                try:
+                    raw = decode_raw_packet(stored)
+                except Exception:
+                    continue
+                if scope_of(raw) is not None:
+                    marks.append((rowid, stamp))
+            if marks:
+                with self.lock:
+                    self.cursor.executemany('INSERT OR IGNORE INTO scoped_packets (packet_id, timestamp) VALUES (?, ?)', marks)
+                    self.conn.commit()
+                found += len(marks)
+            low = high
+        with self.lock:
+            try:
+                self.cursor.execute('INSERT OR IGNORE INTO scoped_packets (packet_id, timestamp) VALUES (0, ?)',
+                                    (datetime.now().isoformat(),))
+                self.scoped_generation += 1
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"backfill_scoped_packets failed: {e}")
+        return found
 
     # ── Shutdown ──────────────────────────────────────────────────
 
