@@ -620,10 +620,23 @@ class TestBackboneMap:
 
     def test_nothing_moves_for_someone_who_asked_for_no_motion(self):
         mode = _read(self.MODE)
-        assert 'if (!document.hidden && !still) pulse(' in mode and 'if (!still) {' in mode
+        assert 'if (!document.hidden && !still) pulse(' in mode and 'if (!still && !t.long) {' in mode
         css = _read(os.path.join(CSS, 'views', 'topology.css'))
         reduced = css[css.rindex('@media (prefers-reduced-motion: reduce)'):]
         assert '.bb-flow' in reduced and 'animation: none' in reduced
+
+    def test_a_trunk_too_long_for_radio_is_drawn_as_doubtful_and_says_why(self):
+        mode = _read(self.MODE)
+        assert 't.long = t.km > LONG_KM;' in mode and "dashArray: t.long ? '2 9' : null" in mode
+        assert "if (t.long) box.append(el('p', 'bb-pop-note', longNote(t)));" in mode
+        assert 'a link carried over the internet' in mode and 'whose keys begin alike' in mode
+
+    def test_the_view_opens_on_the_busy_part_and_names_do_not_overlap(self):
+        mode = _read(self.MODE)
+        fit = mode[mode.index('function fitAll('):mode.index('/* ── the panel')]
+        assert 'trunks.filter((t) => !t.long)' in fit
+        labels = mode[mode.index('function layoutLabels('):mode.index('function fitPadding(')]
+        assert 'taken.some(' in labels and "map.on('zoomend', layoutLabels);" in mode
 
     def test_how_the_station_is_set_up_is_told_to_the_operator_only(self):
         mode = _read(self.MODE)

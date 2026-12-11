@@ -17,8 +17,8 @@ const PULSE_MS = 900;           // one pulse crossing one trunk
 const STAGGER_MS = 260;         // between the trunks of one packet, in travel order
 const RING_MS = 650;            // the ring where a pulse lands
 const MAX_FX = 90;
-const LABELS = 12;              // repeaters named on the map without hovering
-const LABEL_ZOOM = 8;
+const LABEL_ZOOM = 6.5;         // further out than this the map names nobody
+const LONG_KM = 150;            // past this a trunk is drawn as doubtful: see longNote()
 const BINS = 30;                // the live strip: 30 bars of 10 seconds
 const BIN_MS = 10000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -118,10 +118,15 @@ function trunkTitle(t) {
     return `${t.from.name} ${bothWays(t) ? '⇄' : '→'} ${t.to.name}`;
 }
 
+/** Radio links this long are rare: say what else such a trunk may be. */
+function longNote(t) {
+    return `${Math.round(t.km)} km is long for a radio link. This may be a link carried over the internet, a repeater that gives the wrong position, or two repeaters whose keys begin alike.`;
+}
+
 function trunkTip(t) {
     const box = el('div', 'tp-tip');
     box.append(el('strong', '', trunkTitle(t)));
-    box.append(el('span', 'tp-tip-sub', `${whole(t.packets)} packets in ${windowText()} · ${Math.round(t.km)} km`));
+    box.append(el('span', 'tp-tip-sub', `${whole(t.packets)} packets in ${windowText()} · ${Math.round(t.km)} km${t.long ? ' (long for a radio link)' : ''}`));
     return box;
 }
 
@@ -144,6 +149,7 @@ function trunkCard(t) {
     fact('Distance', `${t.km >= 10 ? Math.round(t.km) : Number(t.km).toFixed(1)} km`);
     if (t.last) fact('Last packet', ctx.time.agoLong(t.last));
     box.append(facts, spark(t.series, 'bb-pop-spark'));
+    if (t.long) box.append(el('p', 'bb-pop-note', longNote(t)));
     const actions = el('div', 'tp-pop-actions');
     for (const end of [t.from, t.to]) {
         if (!end.id) continue;
@@ -160,11 +166,12 @@ function trunkCard(t) {
 
 function trunkStyle(t) {
     const dim = hot && hot !== t;
-    const weight = 2 + 8 * t.norm;
+    const weight = t.long ? Math.min(3, 2 + 8 * t.norm) : 2 + 8 * t.norm;
     return {
         color: colors.trunk,
         weight: hot === t ? weight + 2 : weight,
-        opacity: dim ? 0.12 : hot === t ? 1 : 0.34 + 0.5 * t.norm,
+        opacity: dim ? 0.12 : hot === t ? 1 : t.long ? 0.45 : 0.34 + 0.5 * t.norm,
+        dashArray: t.long ? '2 9' : null,
     };
 }
 
@@ -210,7 +217,7 @@ function draw() {
         t.line.on('mouseout', () => setHot(null));
         trunkLayer.addLayer(t.line);
         t.flow = null;
-        if (!still) {
+        if (!still && !t.long) {
             // Dots that drift the way the traffic goes, faster on a busier trunk.
             const speed = t.norm > 0.66 ? 3 : t.norm > 0.33 ? 2 : 1;
             t.flow = L.polyline(line, {
@@ -221,9 +228,9 @@ function draw() {
         }
     }
 
-    const ranked = [...nodes.values()].sort((a, b) => b.packets - a.packets);
-    ranked.forEach((n, i) => {
+    for (const n of nodes.values()) {
         const radius = 5 + 6 * n.norm;
+        n.radius = radius;
         n.marker = L.circleMarker([n.lat, n.lon], {
             renderer, bubblingMouseEvents: false, radius, className: 'bb-node',
             fillColor: colors.node, fillOpacity: 0.95, color: colors.ring, weight: 2,
@@ -231,11 +238,7 @@ function draw() {
         n.marker.bindTooltip(() => nodeTip(n), { direction: 'top', offset: [0, -radius], className: 'tp-tooltip', opacity: 1 });
         n.marker.on('click', () => ctx.openNode(n.id, n.name));
         nodeLayer.addLayer(n.marker);
-        if (i < LABELS) {
-            labelLayer.addLayer(L.tooltip({ permanent: true, direction: 'right', offset: [radius + 2, 0], className: 'bb-label', interactive: false, opacity: 1 })
-                .setLatLng([n.lat, n.lon]).setContent(el('span', '', n.name)));
-        }
-    });
+    }
 
     if (station) {
         const pin = L.marker([station.lat, station.lon], {
@@ -245,15 +248,33 @@ function draw() {
         pin.bindTooltip(() => nodeTip(station), { direction: 'top', offset: [0, -12], className: 'tp-tooltip', opacity: 1 });
         if (station.id) pin.on('click', () => ctx.openNode(station.id, station.name));
         nodeLayer.addLayer(pin);
-        labelLayer.addLayer(L.tooltip({ permanent: true, direction: 'right', offset: [14, 0], className: 'bb-label bb-label-station', interactive: false, opacity: 1 })
-            .setLatLng([station.lat, station.lon]).setContent(el('span', '', station.name)));
     }
-    syncLabels();
+    layoutLabels();
     if (root) root.dataset.ready = String(Date.now());
 }
 
-function syncLabels() {
-    if (map && els.map) els.map.dataset.labels = map.getZoom() >= LABEL_ZOOM ? 'on' : 'off';
+/** Name the busiest repeaters on the map, as many as fit without lying on top of each other. */
+function layoutLabels() {
+    if (!map || !labelLayer) return;
+    labelLayer.clearLayers();
+    const zoom = map.getZoom();
+    if (zoom < LABEL_ZOOM) return;
+    const most = zoom >= 10 ? 40 : zoom >= 8.5 ? 22 : 12;
+    const ranked = [...nodes.values()].sort((a, b) => b.packets - a.packets);
+    if (station) ranked.unshift(station);
+    const taken = [];
+    for (const n of ranked) {
+        if (taken.length >= most) break;
+        const at = map.latLngToContainerPoint([n.lat, n.lon]);
+        const gap = (n.isStation ? 14 : n.radius) + 2;
+        const box = { x1: at.x + gap, x2: at.x + gap + Math.min(180, 16 + 6.4 * n.name.length), y1: at.y - 11, y2: at.y + 11 };
+        if (taken.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1)) continue;
+        taken.push(box);
+        labelLayer.addLayer(L.tooltip({
+            permanent: true, direction: 'right', offset: [gap, 0], interactive: false, opacity: 1,
+            className: n.isStation ? 'bb-label bb-label-station' : 'bb-label',
+        }).setLatLng([n.lat, n.lon]).setContent(el('span', '', n.name)));
+    }
 }
 
 function fitPadding() {
@@ -268,7 +289,10 @@ function fitPadding() {
 
 function fitAll({ animate = true } = {}) {
     if (!map) return;
-    const points = [...nodes.values()].map((n) => [n.lat, n.lon]);
+    // Frame the busier part: one far-off trunk should not shrink everything else to a dot.
+    const core = trunks.filter((t) => !t.long).slice(0, Math.max(12, Math.ceil(trunks.length * 0.6)));
+    const ends = new Set((core.length ? core : trunks).flatMap((t) => [t.from, t.to]));
+    const points = [...ends].map((n) => [n.lat, n.lon]);
     if (station) points.push([station.lat, station.lon]);
     if (!points.length) return;
     map.invalidateSize({ pan: false });         // the toolbar may have changed the map's height since it was made
@@ -289,7 +313,7 @@ function renderPanel() {
     els.list.replaceChildren();
     const max = trunks.length ? Math.max(...trunks.map((t) => t.packets)) : 1;
     trunks.forEach((t, i) => {
-        const row = el('button', 'bb-row');
+        const row = el('button', t.long ? 'bb-row is-long' : 'bb-row');
         row.type = 'button';
         row.dataset.trunk = String(i);
         const names = el('span', 'bb-row-names');
@@ -448,6 +472,7 @@ function ingest(d) {
             ab: Number(raw.ab) || 0, ba: Number(raw.ba) || 0, packets: Number(raw.packets) || 0,
             km: Number(raw.km) || 0, last: raw.last || null, series: Array.isArray(raw.series) ? raw.series : [], norm: 0,
         };
+        t.long = t.km > LONG_KM;
         trunks.push(t);
         byPair.set(pairKey(t.a, t.b), t);
     }
@@ -631,7 +656,7 @@ async function start() {
     nodeLayer = L.layerGroup().addTo(map);
     labelLayer = L.layerGroup().addTo(map);
     fxLayer = L.layerGroup().addTo(map);
-    map.on('zoomend', syncLabels);
+    map.on('zoomend', layoutLabels);
     map.on('popupclose', () => { popup = null; });
 
     if (typeof ResizeObserver === 'function') {

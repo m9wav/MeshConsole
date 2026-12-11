@@ -742,10 +742,6 @@
     color: var(--text);
 }
 
-.bb-map[data-labels="off"] .bb-label:not(.bb-label-station) {
-    display: none;
-}
-
 .bb-panel {
     position: absolute;
     top: var(--sp-3);
@@ -1069,6 +1065,18 @@
 
 .bb-pop .tp-pop-actions {
     flex-wrap: wrap;
+}
+
+.bb-pop-note {
+    margin: 0 0 var(--sp-2);
+    color: var(--text-3);
+    font-size: var(--text-2xs);
+    line-height: var(--leading);
+}
+
+/* A trunk too long to be an ordinary radio link: its bar is dotted, as its line is. */
+.bb-row.is-long .bb-row-bar span {
+    background: repeating-linear-gradient(90deg, var(--accent) 0 3px, transparent 3px 7px);
 }
 
 @media (max-width: 860px) {

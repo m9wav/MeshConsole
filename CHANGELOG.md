@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.11.1 (2026-12-11)
+
+### Backbone map
+
+- The map opens on the busy part of the backbone. One far-off trunk used to set the view so wide that no repeater was named.
+- Repeater names are placed so that they do not cover each other, and more of them appear as you zoom in.
+- A trunk longer than 150 km is drawn dotted, without the drifting dots, and its panel says what else it may be: a link carried over the internet, a repeater that gives the wrong position, or two repeaters whose keys begin alike. Its count is still what was heard.
+
 ## 4.11.0 (2026-12-11)
 
 ### The backbone
