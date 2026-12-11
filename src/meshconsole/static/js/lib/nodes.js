@@ -2,7 +2,7 @@
  * lookups by id and by name. Everything that shows a node name goes through here. */
 import { api } from './api.js';
 import { store } from './state.js';
-import { ageSeconds } from './time.js';
+import { ageSeconds, parseTs } from './time.js';
 
 let list = [];
 const byId = new Map();
@@ -56,6 +56,27 @@ export function nodeState(lastSeen) {
     if (age < 30 * 60) return 'online';
     if (age < 24 * 3600) return 'stale';
     return 'offline';
+}
+
+/** What a node's panel counts as the node being heard, from /api/node's answer.
+ *
+ * A MeshCore channel message names its sender but carries no key.  Where one
+ * node alone goes by the name (namesakes: how many known nodes do), a message
+ * under it is the node being heard: most people's radios announce themselves
+ * rarely, and would read as offline while they chat.  Where several nodes
+ * share the name nothing says which of them spoke, and nothing is added.
+ * The nodes list is given the same treatment by the server. */
+export function heardAs(d, namesakes) {
+    const count = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const alone = isNodeId(d.id) && !d.name_only && namesakes <= 1;
+    const key = parseTs(d.last_seen);
+    const said = alone ? parseTs(d.said_last) : null;
+    const bySaid = !!said && !(key && key >= said);
+    return {
+        lastHeard: bySaid ? d.said_last : (d.last_seen || null),
+        bySaid,
+        packets24h: count(d.packets_24h) === null ? null : d.packets_24h + (alone ? (count(d.said_24h) || 0) : 0),
+    };
 }
 
 export const nodes = {

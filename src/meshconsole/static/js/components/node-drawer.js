@@ -8,7 +8,7 @@
 import { html, icon, setHTML, node, copyText, on } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import { openDrawer, closeDrawer, toast, errorState } from '../lib/ui.js';
-import { nodes, nodeState, isNodeId } from '../lib/nodes.js';
+import { nodes, nodeState, isNodeId, heardAs } from '../lib/nodes.js';
 import { parseTs, fmtDateTime, fmtSmart, agoLong, fmtDuration } from '../lib/time.js';
 import { packetType, packetTypeOf, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf, isSenderName } from '../lib/packets.js';
 import { mountMiniMap } from './minimap.js';
@@ -111,7 +111,6 @@ function heardOn(p) {
 }
 
 function renderDetail(body, d, ctx, drawer) {
-    const state = nodeState(d.last_seen);
     const t = d.telemetry || {};
     const authed = store_auth().authenticated || !store_auth().required;
     // Known by the name on its channel messages only: no key, so nothing to message or trace.
@@ -120,9 +119,13 @@ function renderDetail(body, d, ctx, drawer) {
     const alike = byName ? nodes.similar(d.id) : [];
     drawer.setTitle(d.name || d.id, byName ? 'Known by name only' : d.short_name ? `${d.short_name} · ${d.id}` : d.id);
 
+    const namesakes = byName ? 0 : nodes.named(d.name).length;
+    const heard = heardAs(d, namesakes);
+    const state = nodeState(heard.lastHeard);
+
     const tiles = [];
-    tiles.push(tile('Last heard', d.last_seen ? agoLong(d.last_seen) : '—', '', d.last_seen ? fmtDateTime(d.last_seen, false) : ''));
-    if (num(d.packets_24h) !== null) tiles.push(tile(byName ? 'Messages 24 h' : 'Packets 24 h', d.packets_24h.toLocaleString()));
+    tiles.push(tile('Last heard', heard.lastHeard ? agoLong(heard.lastHeard) : '—', '', heard.lastHeard ? fmtDateTime(heard.lastHeard, false) : ''));
+    if (heard.packets24h !== null) tiles.push(tile(byName ? 'Messages 24 h' : 'Packets 24 h', heard.packets24h.toLocaleString()));
     if (num(t.battery) !== null) tiles.push(tile('Battery', t.battery > 100 ? 'USB' : t.battery, t.battery > 100 ? '' : '%', num(t.voltage) !== null ? `${t.voltage.toFixed(2)} V` : ''));
     else if (num(t.voltage) !== null) tiles.push(tile('Voltage', t.voltage.toFixed(2), 'V'));
     if (num(t.snr) !== null) tiles.push(tile('SNR', t.snr, 'dB', num(t.rssi) !== null ? `${t.rssi} dBm` : ''));
@@ -134,7 +137,6 @@ function renderDetail(body, d, ctx, drawer) {
     const neighbors = Array.isArray(d.neighbors) ? d.neighbors.slice(0, 12) : [];
     // What was said on channels under this node's name: found by the name, which is all a channel message gives.
     const said = !byName && Array.isArray(d.channel_messages) ? d.channel_messages.slice(0, 20) : [];
-    const namesakes = said.length ? nodes.named(d.name).length : 0;
 
     setHTML(body, html`
         <section class="drawer-section">
@@ -161,7 +163,8 @@ function renderDetail(body, d, ctx, drawer) {
         </section>` : ''}
 
         <section class="drawer-section"><div class="pd-tiles">${tiles}</div>
-            ${d.first_seen ? html`<p class="faint nd-first">First heard ${fmtDateTime(d.first_seen, false)}</p>` : ''}</section>
+            ${d.first_seen ? html`<p class="faint nd-first">First heard ${fmtDateTime(d.first_seen, false)}</p>` : ''}
+            ${heard.bySaid ? html`<p class="faint nd-first">Last heard by a channel message under this name.${d.last_seen ? ` Its own key was last heard ${fmtDateTime(d.last_seen, false)}.` : ''}</p>` : ''}</section>
 
         ${d.position ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('map-pin')} Position

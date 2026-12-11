@@ -1491,7 +1491,8 @@ class TestNewEndpoints:
         node = client.get('/api/node/!11112222').get_json()
         assert set(node) == {'id', 'name', 'short_name', 'backend', 'hw_model', 'role', 'first_seen',
                              'last_seen', 'position', 'telemetry', 'packets_24h', 'port_counts',
-                             'neighbors', 'recent_packets', 'channel_messages', 'name_only'}
+                             'neighbors', 'recent_packets', 'channel_messages', 'said_last', 'said_24h',
+                             'name_only'}
         assert node['name_only'] is False
         assert node['name'] == 'Hilltop' and node['short_name'] == 'HILL'
         assert node['hw_model'] == 'TBEAM' and node['role'] == 'ROUTER' and node['backend'] == 'meshtastic'
@@ -1750,6 +1751,112 @@ class TestNodeChannelMessages:
         _, _, client = make(tmp_db)
         body = client.get('/api/node/Hill%20Top').get_json()
         assert body['name_only'] is True and body['channel_messages'] == [] and len(body['recent_packets']) == 1
+
+
+class TestHeardByItsMessages:
+    """A MeshCore channel message names its sender and carries no key.  Where
+    one node alone goes by that name, the message is the node being heard."""
+
+    KEY = 'mc:1111aaaa2222'
+    TWIN = 'mc:3333bbbb4444'
+    DAYS = 24 * 60
+
+    def _node(self, db, key=None, name='Hill Top', minutes_ago=90 * 24 * 60):
+        key = key or self.KEY
+        db.log_packet(_packet(key, 'broadcast', 'NODEINFO', minutes_ago, backend='meshcore',
+                              raw={'adv_name': name, 'adv_key': key[3:] * 5}))
+
+    def _said(self, db, minutes_ago, name='Hill Top', channel='Public'):
+        packet = _packet(name, f'channel:{channel}', 'TEXT_MESSAGE', minutes_ago, backend='meshcore', text=f'{name}: hello')
+        db.log_packet(packet)
+        return packet['timestamp']
+
+    @staticmethod
+    def _last_seen(client, query=''):
+        return {n['id']: n['lastSeen'] for n in client.get('/nodes' + query).get_json()['nodes']}
+
+    def test_the_nodes_list_says_when_it_last_spoke(self, tmp_db):
+        self._node(tmp_db)                                  # announced itself three months ago
+        self._said(tmp_db, 3 * self.DAYS)
+        newest = self._said(tmp_db, 12)
+        _, _, client = make(tmp_db)
+        assert self._last_seen(client)[self.KEY] == newest
+
+    def test_a_message_on_a_listened_channel_counts_too(self, tmp_db):
+        pytest.importorskip('Crypto')
+        self._node(tmp_db)
+        heard = _overheard('GRP_TXT', _craft_group('#Devon', 'Hill Top: on devon'), minutes_ago=7)
+        tmp_db.log_packet(heard)
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'Somebody Else: not this one'), minutes_ago=3))
+        _, _, client = make(tmp_db)
+        assert self._last_seen(client)[self.KEY] == heard['timestamp']
+
+    def test_a_newer_packet_of_its_own_stands(self, tmp_db):
+        self._node(tmp_db, minutes_ago=5)
+        self._said(tmp_db, 40)
+        _, _, client = make(tmp_db)
+        assert self._last_seen(client)[self.KEY] == tmp_db.fetch_node_summary(self.KEY)['last_seen']
+
+    def test_a_name_two_nodes_go_by_marks_neither(self, tmp_db):
+        self._node(tmp_db)
+        self._node(tmp_db, key=self.TWIN, name='hill top', minutes_ago=60 * self.DAYS)      # same name but for its case
+        self._said(tmp_db, 12)
+        self._said(tmp_db, 9, name='hill top')
+        _, _, client = make(tmp_db)
+        seen = self._last_seen(client)
+        assert seen[self.KEY] == tmp_db.fetch_node_summary(self.KEY)['last_seen']
+        assert seen[self.TWIN] == tmp_db.fetch_node_summary(self.TWIN)['last_seen']
+
+    def test_only_a_meshcore_node_and_only_its_exact_name(self, tmp_db):
+        self._node(tmp_db)
+        tmp_db.log_packet(_packet('!0a0b0c0d', 'broadcast', 'NODEINFO_APP', 3 * self.DAYS,
+                                  raw={'decoded': {'user': {'longName': 'Hill Top', 'shortName': 'HT'}}}))
+        self._said(tmp_db, 12, name='Hill Top 2')
+        self._said(tmp_db, 9, name='Hill')
+        newest = self._said(tmp_db, 30)
+        _, _, client = make(tmp_db)
+        seen = self._last_seen(client)
+        # The Meshtastic node of the same name is no namesake, and is not touched.
+        assert seen[self.KEY] == newest
+        assert seen['!0a0b0c0d'] == tmp_db.fetch_node_summary('!0a0b0c0d')['last_seen']
+        assert self._last_seen(client, '?backend=meshtastic')['!0a0b0c0d'] == seen['!0a0b0c0d']
+
+    def test_what_arrives_later_is_added_without_reading_it_all_again(self, tmp_db, monkeypatch):
+        import meshconsole.web as web
+        monkeypatch.setattr(web, 'SAID_EVERY_SECONDS', 0)
+        self._node(tmp_db)
+        first = self._said(tmp_db, 50)
+        _, _, client = make(tmp_db)
+        assert self._last_seen(client, '?backend=meshcore')[self.KEY] == first
+        asked = []
+        speakers = tmp_db.fetch_channel_speakers
+        monkeypatch.setattr(tmp_db, 'fetch_channel_speakers', lambda since: asked.append(since) or speakers(since))
+        newest = self._said(tmp_db, 0)
+        assert self._last_seen(client)[self.KEY] == newest
+        # The second reading goes back two hours, not thirty days.
+        assert len(asked) == 1 and asked[0] > _ts(3 * 60) and asked[0] < _ts(60)
+
+    def test_the_panel_is_told_when_it_spoke_and_how_much(self, tmp_db):
+        pytest.importorskip('Crypto')
+        self._node(tmp_db)
+        self._said(tmp_db, 3 * self.DAYS)
+        self._said(tmp_db, 40)
+        heard = _overheard('GRP_TXT', _craft_group('#Devon', 'Hill Top: on devon'), minutes_ago=7)
+        tmp_db.log_packet(heard)
+        orch, _, client = make(tmp_db)
+        orch.resolve_node_name = lambda node_id: 'Hill Top' if node_id == self.KEY else node_id
+        body = client.get(f'/api/node/{self.KEY}').get_json()
+        assert body['said_last'] == heard['timestamp'] and body['said_24h'] == 2
+        # What the node's own key was heard sending is left as it is.
+        assert body['last_seen'] == tmp_db.fetch_node_summary(self.KEY)['last_seen'] and body['packets_24h'] == 0
+
+    def test_a_node_nobody_speaks_as_has_nothing_to_add(self, tmp_db):
+        self._node(tmp_db)
+        orch, _, client = make(tmp_db)
+        orch.resolve_node_name = lambda node_id: 'Hill Top' if node_id == self.KEY else node_id
+        body = client.get(f'/api/node/{self.KEY}').get_json()
+        assert body['said_last'] is None and body['said_24h'] == 0
+        assert client.get('/api/node/!0a0b0c0d').status_code == 404
 
 
 class TestChannelPeople:

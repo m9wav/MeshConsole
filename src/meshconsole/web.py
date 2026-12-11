@@ -85,6 +85,9 @@ MAX_ID_LENGTH = 96
 OVERHEARD_WINDOW_HOURS = 48
 LEARN_FROM_DAYS = 30            # how far back channel chat is read for channel names
 LEARN_EVERY_SECONDS = 60        # ...and how often it is read again
+SAID_DAYS = 30                  # how far back "last spoke on a channel" is read
+SAID_EVERY_SECONDS = 20         # ...and how often what has arrived since is added
+SAID_REREAD_HOURS = 2           # each reading goes back this far, so a clock set back loses nothing
 REMEMBER_EVERY_SECONDS = 600    # how often names that were only mentioned again are stored
 _VALID_BACKENDS = ('meshtastic', 'meshcore')
 _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
@@ -1918,6 +1921,46 @@ def create_app(orchestrator):
             return {}
         return {r[0]: r[1] for r in rows if r[0] and r[1]}
 
+    said_lock = threading.Lock()
+    said_state = {'at': None, 'read': None, 'book': None, 'names': {}}
+
+    def _last_said() -> dict:
+        """``{sender name: when a channel message under it was last heard}``
+        over the last ``SAID_DAYS`` days.
+
+        A MeshCore channel message names its sender in its text only, never by
+        key.  Those delivered on the radios' own channels are stored under
+        that name; those on channels the radios only listen to are read from
+        the group packets kept.  The first reading covers the whole period
+        (a fraction of a second on a log of months); after that only what has
+        arrived since is read."""
+        with said_lock:
+            now = time.monotonic()
+            if said_state['at'] is not None and now - said_state['at'] < SAID_EVERY_SECONDS:
+                return dict(said_state['names'])
+            learn_channel_names()
+            clock = datetime.now()
+            floor = (clock - timedelta(days=SAID_DAYS)).isoformat()
+            last = said_state['read']
+            since = max(floor, (last - timedelta(hours=SAID_REREAD_HOURS)).isoformat()) if last else floor
+            # A channel name learned since makes packets already kept readable.
+            listened_since = since if said_state['book'] == len(channel_book) else floor
+            names = said_state['names']
+            try:
+                for name, when in db.fetch_channel_speakers(since):
+                    if when > names.get(name, ''):
+                        names[name] = when
+                for when, raw in db.fetch_group_packets(listened_since):
+                    dec = decode_group(raw.get('pkt_payload'), channel_book, text_only=True)
+                    who = group_sender(dec.get('text') or '') if dec else ''
+                    if who and when > names.get(who, ''):
+                        names[who] = when
+            except Exception as e:
+                logger.debug(f"Could not read who spoke on channels: {e}")
+                return dict(names)
+            said_state.update(at=now, read=clock, book=len(channel_book))
+            return dict(names)
+
     @app.route('/nodes')
     def get_nodes():
         backend_filter = backend_arg()
@@ -1997,6 +2040,24 @@ def create_app(orchestrator):
                 node = nodes_by_id.get(node_id)
                 if node is not None and heard > (node.get('lastSeen') or ''):
                     node['lastSeen'] = heard
+
+            # A MeshCore channel message names its sender but carries no key.
+            # Where one node alone goes by that name, hearing the message is
+            # hearing the node: most people's radios announce themselves
+            # rarely, and would show as offline while they chat.  Where
+            # several nodes share the name nothing says which one spoke.
+            if backend_filter in (None, '', 'meshcore'):
+                said = _last_said()
+                bearers = {}
+                for node in nodes_by_id.values() if said else ():
+                    if node.get('backend') == 'meshcore' and node.get('longName'):
+                        bearers.setdefault(str(node['longName']).lower(), []).append(node)
+                for group in bearers.values():
+                    if len(group) != 1:
+                        continue
+                    when = said.get(group[0]['longName'])
+                    if when and when > (group[0].get('lastSeen') or ''):
+                        group[0]['lastSeen'] = when
 
             local_ids = set(_local_ids())
             valid_nodes = []
@@ -2167,13 +2228,25 @@ def create_app(orchestrator):
             # channel message names its sender in its text only, so these are
             # found by the name, not by the key.
             said = []
+            said_last = None
+            said_24h = 0
             if node_id.startswith('mc:') and name not in placeholders:
                 said = [p for p in db.fetch_packets_filtered(node_filter=name, limit=20, backend='meshcore')
                         if p.get('from_id') == name and str(p.get('to_id') or '').startswith('channel:')]
-                said = sorted(said + _heard_from(name)[:20], key=lambda p: p.get('timestamp') or '',
+                listened = _heard_from(name)
+                said = sorted(said + listened[:20], key=lambda p: p.get('timestamp') or '',
                               reverse=True)[:20]
                 _name_packets(said)
                 _enrich_packets(said)
+                # When this name last spoke and how much in a day.  The panel
+                # counts them as the node being heard where no other node goes
+                # by the name: last_seen and packets_24h stay what the node's
+                # own key was heard sending.
+                day_ago = (datetime.now() - timedelta(hours=24)).isoformat()
+                said_last = max([t for t in (_last_said().get(name), said[0].get('timestamp') if said else None) if t],
+                                default=None)
+                said_24h = (db.count_channel_messages(name, day_ago)
+                            + sum(1 for p in listened if (p.get('timestamp') or '') >= day_ago))
 
             body = dumps({
                 'id': node_id,
@@ -2191,6 +2264,8 @@ def create_app(orchestrator):
                 'neighbors': _node_neighbors(node_id),
                 'recent_packets': recent,
                 'channel_messages': said,
+                'said_last': said_last,
+                'said_24h': said_24h,
                 'name_only': name_only,
             })
             return json_response(body)

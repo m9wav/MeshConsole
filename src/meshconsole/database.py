@@ -2291,6 +2291,66 @@ class DatabaseHandler:
             logger.error(f"Error fetching channel mentions: {e}")
             return []
 
+    def fetch_channel_speakers(self, since: str) -> list[tuple[str, str]]:
+        """``(sender name, newest timestamp)`` for the MeshCore channel messages
+        stored at or after ``since``.
+
+        A MeshCore channel message names its sender in its text only, and a
+        delivered one is stored under that name.  One sent from here is
+        stored under the radio's ID and is left out."""
+        try:
+            with self._reader() as cur:
+                cur.execute('''
+                    SELECT from_id, MAX(timestamp) FROM packets
+                    WHERE port_name = 'TEXT_MESSAGE' AND timestamp >= ?
+                      AND backend = 'meshcore' AND to_id LIKE 'channel:%'
+                    GROUP BY from_id
+                ''', (since,))
+                return [(name, when) for name, when in cur.fetchall()
+                        if name and when and not name.startswith(('!', 'mc:'))]
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching channel speakers: {e}")
+            return []
+
+    def count_channel_messages(self, name: str, since: str) -> int:
+        """How many MeshCore channel messages were stored under ``name`` at or
+        after ``since``."""
+        try:
+            with self._reader() as cur:
+                cur.execute('''
+                    SELECT COUNT(*) FROM packets
+                    WHERE port_name = 'TEXT_MESSAGE' AND from_id = ? AND timestamp >= ?
+                      AND backend = 'meshcore' AND to_id LIKE 'channel:%'
+                ''', (name, since))
+                return int(cur.fetchone()[0] or 0)
+        except sqlite3.Error as e:
+            logger.error(f"Error counting channel messages: {e}")
+            return 0
+
+    def fetch_group_packets(self, since: str) -> list[tuple[str, dict]]:
+        """``(timestamp, raw packet)`` of the MeshCore group packets stored at or
+        after ``since``, oldest first."""
+        try:
+            with self._reader() as cur:
+                cur.execute('''
+                    SELECT timestamp, raw_packet FROM packets
+                    WHERE port_name = 'GRP_TXT' AND timestamp >= ? AND backend = 'meshcore'
+                    ORDER BY timestamp
+                ''', (since,))
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching group packets: {e}")
+            return []
+        out = []
+        for stamp, stored in rows:
+            try:
+                raw = decode_raw_packet(stored)
+            except Exception:
+                continue
+            if isinstance(raw, dict):
+                out.append((stamp, raw))
+        return out
+
     # ── Shutdown ──────────────────────────────────────────────────
 
     def _close_read_pool(self):

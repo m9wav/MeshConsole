@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.12.1 (2026-12-11)
+
+### Fixed
+
+- **Somebody who is chatting no longer reads as offline.** A MeshCore channel message names its sender and carries no key, so a node's "last heard" moved only when the radio itself was heard, and most people's radios announce themselves rarely. A node could say "last heard three months ago, offline" above a list of what it said this afternoon. Over a day on two stations, 44 of 52 and 24 of 30 people who spoke on a channel, and whose name belongs to one known node, were shown as offline; 29 and 11 of them as unheard for over a month.
+- **Where one node alone goes by a name, a channel message under that name now counts as the node being heard**: in the Nodes list and everything drawn from it, and in the node's panel (its state, last heard and packets in 24 hours). The panel says so in a line, with when the node's own key was last heard. Messages on channels the radios only listen to count as well.
+- Where several nodes share a name nothing says which of them spoke, and none is marked; the panel already says so.
+- The name is the only thing a channel message gives, so the link was checked against something else: the repeater a message first passes, and the repeater the node's own adverts first pass. They are the same for 58% and 62% of such names (about 80% of those whose node has ten or more adverts to compare), where 1% would be chance.
+- `/api/node` gains `said_last` and `said_24h`; its `last_seen` and `packets_24h` remain what the node's own key was heard sending.
+
 ## 4.12.0 (2026-12-11)
 
 ### Cinema and live trails: drawn where the packet went
