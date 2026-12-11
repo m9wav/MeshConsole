@@ -1,5 +1,24 @@
 # Changelog
 
+## 4.13.0 (2026-12-11)
+
+### MeshCore regions
+
+- **Tools has a Regions page.** A MeshCore sender can keep a message inside a region, and a repeater passes it on only when that region is set on it. *Ask nearby repeaters* has the station's own radio find the repeaters it can reach directly and ask each which regions it passes on. The page lists every repeater that answered the call, how well it was heard, its regions, and whether it passes on messages sent to no region; and every region known, with how many repeaters in reach pass it on and how many packets sent to it were heard in the last day.
+- **How it asks.** One short call that no repeater passes on, to which repeaters in earshot answer with their key; then one request to each of the eight heard best, one at a time, each answered straight back. A repeater answers only a request that reached it directly, so repeaters further away cannot be asked this way. A round takes from about ten seconds to two minutes.
+- **A message sent to a region says so.** In Chat the line under a message names the region ("ex") beside the hop count, and a packet's panel has a Region row. This covers channels the radios are on and channels they only listen to. A packet carries a code made from the region's name and not the name, so a region is named once its name is known: from a repeater's answer, or from `names` under `[Regions]`. Otherwise the message is marked as scoped, with no name.
+- **Nothing needs switching on to hear a region.** A companion radio hears a message sent to any region as soon as one reaches it. Whether one reaches it depends on the repeaters between: the page shows which of the ones in reach would pass it on.
+- **Asking is the signed-in operator's**, and counts against the same airtime limit as other transmissions. The page itself can be read by anyone who can read the dashboard.
+- **The station can ask by itself**: `ask_every_hours` under `[Regions]`. It is off unless set, so a station transmits nothing it was not asked to. When set, a radio asks once it has been connected for two minutes and then at that interval, never more than hourly.
+- What a repeater said is kept, with when it last answered. One that stops answering keeps its regions, marked as not having answered the last time; one not found for 30 days is forgotten.
+
+### Under the bonnet
+
+- `meshconsole.regions` holds the region code (`region_key`, `transport_code`) and the book of known names (`RegionBook`).
+- A message delivered on one of the radio's own channels now keeps the region code of the frame that carried it (`scope` in the stored packet). Messages stored before this version do not have it.
+- `GET /api/regions` returns the regions, the repeaters and their answers, the last round per radio and the round in progress. `POST /meshcore/discover-regions` starts a round (`device_id` to ask from one radio).
+- `/packets` and `/channel-messages/<name>` gain `scoped` and `region` on packets and messages sent to a region.
+
 ## 4.12.2 (2026-12-11)
 
 ### Fixed

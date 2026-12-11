@@ -12,9 +12,11 @@ License: MIT
 """
 
 import asyncio
+import concurrent.futures
 import configparser
 import logging
 import os
+import random
 import threading
 import time
 from datetime import datetime
@@ -25,6 +27,7 @@ from meshconsole.backend.base import MeshBackend
 from meshconsole.errors import RecipientUnknownError
 from meshconsole.meshcore_rx import UNKNOWN_SENDER, sender_prefix
 from meshconsole.meshcore_channels import derive_hash, derive_secret, group_channel_hash, group_sender
+from meshconsole.regions import SCOPED_ROUTES, parse_names
 
 # How long RX_LOG_DATA signal/path data stays attributable to the event that
 # follows it.  The companion radio emits RX_LOG_DATA immediately before the
@@ -32,6 +35,15 @@ from meshconsole.meshcore_channels import derive_hash, derive_secret, group_chan
 _RX_CONTEXT_MAX_AGE = 1.5
 # How long we wait for a PATH_RESPONSE to count as the answer to our request.
 _TRACEROUTE_WINDOW = 60.0
+# Asking nearby repeaters for their regions.  A repeater answers the call for
+# repeaters after a random wait, so they do not all answer at once.
+REGION_LISTEN = 8.0          # seconds to wait for repeaters to answer the call
+REGION_ANSWER_WAIT = 12.0    # the longest one repeater is waited for
+REGION_ANSWER_MIN = 6.0      # ...and the shortest, whatever the radio suggests
+REGION_MAX_ASKED = 8         # only the repeaters heard best are asked
+_REPEATERS = 1 << 2          # the kind of node the call is for
+_ASK_ANONYMOUSLY = 0x39      # the radio command that sends a request needing no login
+_ASK_FOR_REGIONS = 0x01
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +114,8 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_path_hash_size: int = 1
         self._last_rx_type: str = ""               # ...and what kind of packet it was
         self._last_rx_time: float = 0.0            # monotonic time of that RX_LOG_DATA
+        self._last_rx_scope: dict | None = None    # the region code that frame carried, if any
+        self._scopes_by_msg: dict = {}             # the same, by the message a frame carried
         self._connect_time: float = 0.0            # wall time the current connect began
         self._pending_traceroute: tuple[str, float] | None = None  # (pubkey prefix, monotonic)
         self._stats_cache: tuple[float, dict] = (0.0, {})
@@ -541,6 +555,183 @@ class MeshCoreBackend(MeshBackend):
         logger.info(f"Advertisement sent (flood={flood}) from {self._device_name}")
         return "ok"
 
+    # ── Regions ────────────────────────────────────────────────
+
+    def discover_regions(self, listen: float = REGION_LISTEN, progress=None) -> list[dict]:
+        """Ask the repeaters this radio reaches directly which regions they pass on.
+
+        Transmits one short call that no repeater passes on; the repeaters that
+        hear it answer.  Each of those (the ``REGION_MAX_ASKED`` heard best) is
+        then sent one request, again not passed on.  Blocks until every one has
+        answered or been given up on.  ``progress(done, of)`` is called as it goes.
+
+        Returns one entry per repeater that answered the call::
+
+            {'key': <64 hex>, 'snr': 9.5, 'snr_there': 8.0,
+             'answered': True, 'regions': ['ex', 'sw'], 'unscoped': True, 'note': ''}
+
+        ``unscoped`` says whether it also passes on packets sent to no region;
+        ``note`` says why there is no answer.  Raises ``ConnectionError`` when
+        the radio is not connected and ``RuntimeError`` when the radio or the
+        installed library cannot make the call.
+        """
+        if not self.is_connected or not self._loop or not self._meshcore:
+            raise ConnectionError(f"MeshCore device {self.device_id} is not connected")
+        future = asyncio.run_coroutine_threadsafe(self._discover_regions(listen, progress), self._loop)
+        try:
+            return future.result(timeout=listen + REGION_MAX_ASKED * (REGION_ANSWER_WAIT + 6) + 20)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise RuntimeError("The radio took too long to answer") from None
+
+    @staticmethod
+    def _stop_listening(mc, subscription) -> None:
+        try:
+            if subscription is not None and hasattr(mc, "unsubscribe"):
+                mc.unsubscribe(subscription)
+        except Exception:
+            pass
+
+    async def _discover_regions(self, listen: float, progress) -> list[dict]:
+        mc = self._meshcore
+        call = getattr(mc.commands, "send_node_discover_req", None)
+        answer_type = getattr(EventType, "DISCOVER_RESPONSE", None)
+        if call is None or answer_type is None or getattr(EventType, "BINARY_RESPONSE", None) is None:
+            raise RuntimeError("The installed meshcore library cannot look for repeaters; a newer one is needed")
+        tag = random.getrandbits(32) or 1
+        tag_hex = tag.to_bytes(4, "little").hex()
+        found: dict[str, dict] = {}
+
+        async def heard(event):
+            p = getattr(event, "payload", None) or {}
+            key = str(p.get("pubkey") or "").lower()
+            if p.get("tag") != tag_hex or len(key) != 64:
+                return
+            found.setdefault(key, {"key": key, "snr": p.get("SNR"), "snr_there": p.get("SNR_in")})
+
+        listening = mc.subscribe(answer_type, heard)
+        try:
+            sent = await call(_REPEATERS, prefix_only=False, tag=tag)
+            if sent is None or self._is_error(sent):
+                raise RuntimeError("The radio would not make the call; its firmware may be too old to look for repeaters")
+            await asyncio.sleep(max(0.0, listen))
+        finally:
+            self._stop_listening(mc, listening)
+
+        def heard_best(entry):
+            snr = entry.get("snr")
+            return -snr if isinstance(snr, (int, float)) and not isinstance(snr, bool) else 99.0
+
+        nearest = sorted(found.values(), key=heard_best)[:REGION_MAX_ASKED]
+        logger.info(f"Region discovery from {self._device_name}: {len(found)} repeater(s) answered the call")
+        # The radio's list of contacts decides how each request is sent.
+        try:
+            if hasattr(mc, "ensure_contacts"):
+                await asyncio.wait_for(mc.ensure_contacts(follow=True), timeout=20)
+        except Exception as e:
+            logger.debug(f"Could not refresh contacts before asking for regions: {e}")
+        for done, entry in enumerate(nearest):
+            if progress:
+                try:
+                    progress(done, len(nearest))
+                except Exception:
+                    pass
+            try:
+                entry.update(await self._ask_regions(entry["key"]))
+            except Exception as e:
+                logger.warning(f"Asking {entry['key'][:12]} for its regions failed: {e}")
+                entry.update(answered=False, regions=[], unscoped=False, note="the request could not be sent")
+        return nearest
+
+    def _radio_contact(self, key: str) -> dict | None:
+        """The radio's own entry for a node, as the library holds it (with the
+        way the radio would send to it), or ``None`` when it has none."""
+        lookup = getattr(self._meshcore, "get_contact_by_key_prefix", None)
+        try:
+            contact = lookup(key) if lookup else None
+        except Exception:
+            contact = None
+        return contact if isinstance(contact, dict) and "out_path_len" in contact else None
+
+    async def _ask_regions(self, key: str) -> dict:
+        """Ask one repeater in earshot for the regions it passes on.
+
+        A repeater answers this only when it is sent straight to it, not as a
+        flood.  The radio sends a request the way its contact for the node
+        says: straight for a node it does not hold, along the stored route for
+        one it has a route to, as a flood for one it holds without a route.
+        In that last case the contact is given an empty route for the moment
+        of sending and put back as it was."""
+        mc = self._meshcore
+        cmds = mc.commands
+        nothing = {"answered": False, "regions": [], "unscoped": False}
+        contact = self._radio_contact(key)
+        hops = contact.get("out_path_len") if contact else 0
+        back = b"\x00"                       # the way back: straight, no repeater between
+        borrowed = False
+        if contact is not None and isinstance(hops, int) and hops > 0:
+            size = (contact.get("out_path_hash_mode") or 0) + 1
+            try:
+                path = bytes.fromhex(contact.get("out_path") or "")
+            except ValueError:
+                path = b""
+            if size not in (1, 2, 3) or len(path) != hops * size:
+                return {**nothing, "note": "the radio's stored route to it could not be read"}
+            steps = [path[i:i + size] for i in range(0, len(path), size)]
+            back = bytes([hops | ((size - 1) << 6)]) + b"".join(reversed(steps))
+
+        answers: dict[str, str] = {}
+
+        async def answered(event):
+            p = getattr(event, "payload", None) or {}
+            if p.get("tag"):
+                answers[str(p["tag"])] = str(p.get("data") or "")
+
+        listening = mc.subscribe(EventType.BINARY_RESPONSE, answered)
+        try:
+            if contact is not None and hops == -1:
+                try:
+                    set_path = await cmds.change_contact_path(contact, "", path_hash_mode=0)
+                except TypeError:
+                    set_path = await cmds.change_contact_path(contact, "")
+                if set_path is None or self._is_error(set_path):
+                    return {**nothing, "note": "the radio would not set a direct route to it"}
+                borrowed = True
+            try:
+                frame = bytes([_ASK_ANONYMOUSLY]) + bytes.fromhex(key) + bytes([_ASK_FOR_REGIONS]) + back
+                sent = await cmds.send(frame, [EventType.MSG_SENT, EventType.ERROR])
+            finally:
+                if borrowed:
+                    try:
+                        await cmds.reset_path(contact)
+                    except Exception as e:
+                        logger.warning(f"Could not put back the route of {key[:12]}: {e}")
+            if sent is None or self._is_error(sent):
+                return {**nothing, "note": "the radio would not send the request; its firmware may be too old"}
+            info = getattr(sent, "payload", None) or {}
+            if info.get("type") == 1:
+                # Sent as a flood: the radio holds this node without a route
+                # and the library did not know.  A repeater does not answer that.
+                return {**nothing, "note": "the radio had no direct route to it"}
+            tag = info.get("expected_ack")
+            tag = tag.hex() if isinstance(tag, (bytes, bytearray)) else str(tag or "")
+            suggested = info.get("suggested_timeout")
+            wait = suggested / 800.0 if isinstance(suggested, (int, float)) and suggested > 0 else 0.0
+            deadline = time.monotonic() + min(REGION_ANSWER_WAIT, max(REGION_ANSWER_MIN, wait))
+            while tag not in answers and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            if tag not in answers:
+                return {**nothing, "note": "it did not answer"}
+            try:
+                data = bytes.fromhex(answers[tag])
+            except ValueError:
+                return {**nothing, "note": "its answer could not be read"}
+            # The answer: the repeater's clock (4 bytes), then the names.
+            names, unscoped = parse_names(data[4:])
+            return {"answered": True, "regions": names, "unscoped": unscoped, "note": ""}
+        finally:
+            self._stop_listening(mc, listening)
+
     def on_packet_received(self, callback: Callable[[UnifiedPacket], None]) -> None:
         """Register a callback for incoming packets."""
         self._packet_callback = callback
@@ -859,6 +1050,7 @@ class MeshCoreBackend(MeshBackend):
                 from_id = embedded_name
 
         rx_type = self._last_rx_type
+        rx_scope = self._take_rx_scope()
         rx_snr, rx_rssi, rx_path, rx_hs = self._take_rx_context()
         snr = payload.get("snr") or rx_snr
         rssi = payload.get("rssi") or rx_rssi
@@ -881,6 +1073,18 @@ class MeshCoreBackend(MeshBackend):
                     and (not isinstance(mode, int) or mode + 1 == rx_hs)):
                 enriched["path"] = rx_path
                 enriched["path_hash_size"] = rx_hs
+        # The region the message was sent to, from the frame that carried it:
+        # the frame whose text the library hashed to this message's.  A frame
+        # the library could not hash is taken when it came just before, was a
+        # group text and came the same number of hops.
+        scope = None
+        if payload.get("txt_hash") is not None:
+            scope = self._scopes_by_msg.pop(payload["txt_hash"], None)
+        if (scope is None and rx_scope and rx_type == "GRP_TXT" and rx_scope.get("hash") is None
+                and rx_scope.get("hops") == payload.get("path_len")):
+            scope = rx_scope
+        if scope:
+            enriched["scope"] = {k: scope[k] for k in ("code", "type", "payload")}
 
         packet = UnifiedPacket(
             timestamp=timestamp,
@@ -1123,6 +1327,16 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_path_hash_size = payload.get("path_hash_size", 1) or 1
         self._last_rx_type = payload_type
         self._last_rx_time = time.monotonic()
+        # A frame sent to one region carries that region's code.  A message on
+        # one of this radio's own channels is delivered without it, so it is
+        # kept here for the handler that stores the message.
+        self._last_rx_scope = self._frame_scope(payload) if payload_type == "GRP_TXT" else None
+        if self._last_rx_scope and payload.get("msg_hash") is not None:
+            kept = self._scopes_by_msg
+            kept[payload["msg_hash"]] = self._last_rx_scope
+            if len(kept) > 64:
+                for old in list(kept)[:16]:
+                    del kept[old]
 
         # Always update contacts cache from adverts (RX_LOG_DATA carries
         # adv_name, adv_key, and sometimes lat/lon + SNR/RSSI that the
@@ -1252,6 +1466,31 @@ class MeshCoreBackend(MeshBackend):
     # ══════════════════════════════════════════════════════════════
     # Internal helpers
     # ══════════════════════════════════════════════════════════════
+
+    @staticmethod
+    def _frame_scope(payload) -> dict | None:
+        """The region code a received frame carries, with what is needed to
+        name the region later, or ``None`` when it was sent to no region."""
+        if str(payload.get("route_typename") or "").upper() not in SCOPED_ROUTES:
+            return None
+        code = payload.get("transport_code")
+        body = payload.get("pkt_payload")
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            body = bytes(body).hex()
+        if not isinstance(code, str) or len(code) < 4 or not isinstance(body, str):
+            return None
+        code = code[:4].lower()
+        if code in ("0000", "ffff"):
+            return None
+        return {"code": code, "type": payload.get("payload_type", 5), "payload": body,
+                "hops": payload.get("path_len"), "hash": payload.get("msg_hash")}
+
+    def _take_rx_scope(self) -> dict | None:
+        """Return and clear the region code of the frame just received.  Call
+        before :meth:`_take_rx_context`, which forgets when that frame came."""
+        fresh = (time.monotonic() - self._last_rx_time) <= _RX_CONTEXT_MAX_AGE
+        scope, self._last_rx_scope = self._last_rx_scope, None
+        return scope if fresh else None
 
     def _take_rx_context(self):
         """Return and clear ``(snr, rssi, path, hash_size)`` of the RX_LOG_DATA

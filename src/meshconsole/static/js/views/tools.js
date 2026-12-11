@@ -1,12 +1,14 @@
 /* Tools view: operator utilities behind one sub-navigation.
- *   #/tools?tool=traceroute[&dest=<id>] | advert | export | alerts
+ *   #/tools?tool=traceroute[&dest=<id>] | advert | regions | export | alerts
  * Each tool is a small module with mount(el) / onRoute(params) / unmount(). */
 import { createTraceroute } from './tools/traceroute.js';
 import { createAdvert, createExport, createAlerts } from './tools/panels.js';
+import { createRegions } from './tools/regions.js';
 
 const TOOLS = [
     { id: 'traceroute', label: 'Traceroute', icon: 'route' },
     { id: 'advert', label: 'Flood advert', icon: 'megaphone' },
+    { id: 'regions', label: 'Regions', icon: 'map-pin' },
     { id: 'export', label: 'Export', icon: 'download' },
     { id: 'alerts', label: 'Alerts', icon: 'bell' },
 ];
@@ -20,6 +22,7 @@ const els = {};
 
 function make(id) {
     if (id === 'advert') return createAdvert(ctx);
+    if (id === 'regions') return createRegions(ctx);
     if (id === 'export') return createExport(ctx);
     if (id === 'alerts') return createAlerts(ctx, { onUnsupported: () => { alertsSupported = false; syncTabs(); ctx.router.go('tools', { tool: 'traceroute' }, { replace: true }); } });
     return createTraceroute(ctx);
@@ -56,7 +59,7 @@ export default {
     id: 'tools',
     title: 'Tools',
     icon: 'wrench',
-    keywords: 'traceroute flood advert export alerts webhook download',
+    keywords: 'traceroute flood advert regions scope export alerts webhook download',
 
     mount(root, context) {
         ctx = context;

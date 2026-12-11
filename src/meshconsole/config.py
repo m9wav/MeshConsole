@@ -264,6 +264,25 @@ class MeshConsoleConfig:
     def hide_dm_from_feed(self) -> bool:
         return self._parser.getboolean('Privacy', 'hide_dm_from_feed', fallback=False)
 
+    # ── MeshCore regions ──────────────────────────────────────────
+
+    @property
+    def region_names(self) -> list[str]:
+        """Region names the operator wants recognised besides those nearby
+        repeaters report."""
+        return _split_list(self._parser.get('Regions', 'names', fallback=''))
+
+    @property
+    def region_ask_hours(self) -> float:
+        """How often, in hours, the station asks nearby repeaters for their
+        regions on its own.  0 (the default): only when an operator asks."""
+        try:
+            hours = float(self._parser.get('Regions', 'ask_every_hours', fallback='0') or 0)
+        except ValueError:
+            logger.warning("[Regions] ask_every_hours is not a number; ignoring")
+            return 0.0
+        return max(1.0, hours) if hours > 0 else 0.0
+
     # ── Alerts ────────────────────────────────────────────────────
 
     @property

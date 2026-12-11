@@ -450,6 +450,9 @@ function metaBits(m) {
         bits.push(ctx.html`<button type="button" class="cm-hops" data-msg-packet="${m.packet_id}"
             data-tip="How this message got here" aria-label="How this message got here${label ? `: ${label}` : ''}">${ctx.icon('route')}${label}</button>`);
     } else if (known) bits.push(ctx.html`<span data-tip="Hops from the sender">${hops}h</span>`);
+    // Sent to one region only: repeaters outside it did not pass this on.
+    if (m.region) bits.push(ctx.html`<span class="cm-region" data-tip="Sent to region ${m.region} only">${m.region}</span>`);
+    else if (m.scoped) bits.push(ctx.html`<span class="cm-region" data-tip="Sent to one region only. This station does not know that region's name.">scoped</span>`);
     if (typeof m.snr === 'number') bits.push(ctx.html`<span data-tip="Signal-to-noise ratio">${m.snr} dB</span>`);
     else if (typeof m.rssi === 'number') bits.push(ctx.html`<span data-tip="Received signal strength">${m.rssi} dBm</span>`);
     return bits;

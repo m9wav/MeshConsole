@@ -406,6 +406,32 @@ class DatabaseHandler:
             ''')
             self.cursor.execute('DROP TABLE IF EXISTS path_links')
 
+            # What nearby repeaters answered when asked which regions they
+            # pass on (see meshconsole.regions), one row for each repeater and
+            # station radio that asked; and when each radio last asked.
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS region_carriers (
+                    repeater TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    regions TEXT,
+                    unscoped INTEGER DEFAULT 0,
+                    snr REAL,
+                    snr_there REAL,
+                    note TEXT,
+                    asked_at TEXT,
+                    answered_at TEXT,
+                    PRIMARY KEY (repeater, device_id)
+                )
+            ''')
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS region_asks (
+                    device_id TEXT PRIMARY KEY,
+                    asked_at TEXT,
+                    found INTEGER DEFAULT 0,
+                    note TEXT
+                )
+            ''')
+
             # Message indexes for conversation queries (v3.8.0)
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(from_id, to_id, timestamp DESC)')
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC)')
@@ -2350,6 +2376,95 @@ class DatabaseHandler:
             if isinstance(raw, dict):
                 out.append((stamp, raw))
         return out
+
+    # ── Regions nearby repeaters pass on ─────────────────────────
+
+    def store_region_answers(self, device_id: str, entries, when: str, note: str = '',
+                             keep_days: int = 30) -> None:
+        """Record one asking round of a station radio: what each repeater that
+        answered the call said.  A repeater that did not answer this time keeps
+        the regions it gave before.  Repeaters not found for ``keep_days`` are
+        forgotten."""
+        device_id = str(device_id or '')
+        entries = [e for e in (entries or ()) if isinstance(e, dict) and e.get('key')]
+        cutoff = (datetime.fromisoformat(when) - timedelta(days=keep_days)).isoformat()
+        with self.lock:
+            try:
+                for e in entries:
+                    key = str(e['key']).lower()
+                    if e.get('answered'):
+                        self.cursor.execute(
+                            '''INSERT INTO region_carriers
+                                   (repeater, device_id, regions, unscoped, snr, snr_there, note, asked_at, answered_at)
+                               VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)
+                               ON CONFLICT(repeater, device_id) DO UPDATE SET
+                                   regions = excluded.regions, unscoped = excluded.unscoped, snr = excluded.snr,
+                                   snr_there = excluded.snr_there, note = '', asked_at = excluded.asked_at,
+                                   answered_at = excluded.answered_at''',
+                            (key, device_id, json.dumps(list(e.get('regions') or ())), 1 if e.get('unscoped') else 0,
+                             e.get('snr'), e.get('snr_there'), when, when))
+                    else:
+                        self.cursor.execute(
+                            '''INSERT INTO region_carriers (repeater, device_id, snr, snr_there, note, asked_at)
+                               VALUES (?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(repeater, device_id) DO UPDATE SET
+                                   snr = excluded.snr, snr_there = excluded.snr_there, note = excluded.note,
+                                   asked_at = excluded.asked_at''',
+                            (key, device_id, e.get('snr'), e.get('snr_there'), str(e.get('note') or ''), when))
+                self.cursor.execute(
+                    '''INSERT INTO region_asks (device_id, asked_at, found, note) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(device_id) DO UPDATE SET asked_at = excluded.asked_at,
+                           found = excluded.found, note = excluded.note''',
+                    (device_id, when, len(entries), str(note or '')))
+                self.cursor.execute('DELETE FROM region_carriers WHERE asked_at < ?', (cutoff,))
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to store region answers: {e}")
+
+    def load_region_carriers(self) -> list[dict]:
+        """Every repeater a station radio has asked, the most recently asked first."""
+        try:
+            with self._reader() as cur:
+                cur.execute('''SELECT repeater, device_id, regions, unscoped, snr, snr_there, note, asked_at, answered_at
+                               FROM region_carriers ORDER BY asked_at DESC, repeater''')
+                rows = cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load region carriers: {e}")
+            return []
+        out = []
+        for repeater, device_id, regions, unscoped, snr, snr_there, note, asked_at, answered_at in rows:
+            try:
+                names = json.loads(regions) if regions else []
+            except ValueError:
+                names = []
+            out.append({'key': repeater, 'device_id': device_id,
+                        'regions': [n for n in names if isinstance(n, str)] if isinstance(names, list) else [],
+                        'unscoped': bool(unscoped), 'snr': snr, 'snr_there': snr_there, 'note': note or '',
+                        'asked_at': asked_at, 'answered_at': answered_at})
+        return out
+
+    def load_region_asks(self) -> dict[str, dict]:
+        """When each station radio last asked: ``{device_id: {'asked_at', 'found', 'note'}}``."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT device_id, asked_at, found, note FROM region_asks')
+                return {d: {'asked_at': a, 'found': f or 0, 'note': n or ''} for d, a, f, n in cur.fetchall()}
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load region asks: {e}")
+            return {}
+
+    def note_region_ask(self, device_id: str, when: str, note: str) -> None:
+        """Record an asking round that could not be made, with the reason."""
+        with self.lock:
+            try:
+                self.cursor.execute(
+                    '''INSERT INTO region_asks (device_id, asked_at, found, note) VALUES (?, ?, 0, ?)
+                       ON CONFLICT(device_id) DO UPDATE SET asked_at = excluded.asked_at,
+                           found = 0, note = excluded.note''',
+                    (str(device_id or ''), when, str(note or '')))
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to note a region ask: {e}")
 
     # ── Shutdown ──────────────────────────────────────────────────
 

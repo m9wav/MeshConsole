@@ -57,6 +57,7 @@ from meshconsole.models import BackendType
 from meshconsole.backbone import Backbone
 from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, is_travelled, path_hash_size, split_path
 from meshconsole.placement import place, usable
+from meshconsole.regions import RegionBook, scope_of
 
 logger = logging.getLogger(__name__)
 
@@ -956,6 +957,24 @@ def create_app(orchestrator):
     path_solver = getattr(orchestrator, 'path_solver', None) or PathSolver(db)
     # Counts the packets each trunk between repeaters carries (see backbone).
     backbone = getattr(orchestrator, 'backbone', None) or Backbone(path_solver)
+    # The region names this station knows (see regions).
+    region_book = getattr(orchestrator, 'regions', None)
+    if not isinstance(region_book, RegionBook):
+        region_book = RegionBook()
+
+    def region_generation():
+        """Changes when a region name is learned or dropped."""
+        value = getattr(orchestrator, 'region_generation', 0)
+        return value if isinstance(value, int) else 0
+
+    def _mark_region(target, raw):
+        """Say on a packet or message that it was sent to one region, and
+        which, when its name is one this station knows."""
+        told = region_book.describe(raw)
+        if told:
+            target['scoped'] = True
+            if told['region']:
+                target['region'] = told['region']
 
     def _hop_count(raw, backend):
         """How many times a packet was passed on before it was heard, or None."""
@@ -1673,6 +1692,7 @@ def create_app(orchestrator):
         hash_size = path_hash_size(raw)
         if path and len(path) >= 4:
             packet['route_hops'] = orchestrator.decode_route(path, hash_size)
+        _mark_region(packet, raw)
 
         # An entry of the radio's receive log that is not an advert is a
         # packet it overheard: whatever sender it was stored under (the
@@ -2497,6 +2517,97 @@ def create_app(orchestrator):
             return jsonify(result), 503
         return jsonify(result)
 
+    # ── Regions ───────────────────────────────────────────────
+
+    REGION_HEARD_HOURS = 24
+
+    def _scoped_heard():
+        """Packets sent to one region that were heard in the last day, each
+        counted once: how many, how many to a region this station cannot
+        name, and how many to each one it can."""
+        key = f'regions-heard:{region_generation()}'
+        heard = cache.get(key, ttl=60)
+        if heard is not None:
+            return heard
+        since = (datetime.now() - timedelta(hours=REGION_HEARD_HOURS)).isoformat()
+        seen, by_region, total, unnamed = set(), {}, 0, 0
+        read = getattr(db, 'iter_meshcore_raw_since', None)
+        for _stamp, raw in (read(since) if read else ()):
+            scope = scope_of(raw)
+            if scope is None:
+                continue
+            body = scope['payload']
+            body = body.lower() if isinstance(body, str) else bytes(body or b'').hex()
+            if (scope['code'], body) in seen:
+                continue                              # heard again: one packet, not two
+            seen.add((scope['code'], body))
+            total += 1
+            name = region_book.name_for(scope)
+            if name:
+                by_region[name] = by_region.get(name, 0) + 1
+            else:
+                unnamed += 1
+        heard = {'hours': REGION_HEARD_HOURS, 'scoped': total, 'unnamed': unnamed, 'by_region': by_region}
+        cache.set(key, heard)
+        return heard
+
+    @app.route('/api/regions')
+    def api_regions():
+        """The regions this station knows, the repeaters that said they pass
+        them on, and how much traffic sent to a region was heard."""
+        try:
+            carriers = db.load_region_carriers()
+            ids = sorted({f"mc:{c['key'][:12]}" for c in carriers})
+            names = orchestrator.resolve_node_names_bulk(ids) if ids else {}
+            radios = {d['device_id']: d.get('device_name') or d['device_id']
+                      for d in orchestrator.get_meshcore_devices()}
+            heard = _scoped_heard()
+            passed_by = {}
+            for c in carriers:
+                for name in c['regions']:
+                    passed_by.setdefault(name, set()).add(c['key'])
+            listed = set(region_book.names()) | set(region_book.private()) | set(passed_by)
+            regions = [{'name': name, 'repeaters': len(passed_by.get(name, ())),
+                        'heard': heard['by_region'].get(name, 0), 'private': name.startswith('$')}
+                       for name in sorted(listed)]
+            repeaters = []
+            for c in carriers:
+                node_id = f"mc:{c['key'][:12]}"
+                name = names.get(node_id)
+                repeaters.append({
+                    'id': node_id, 'name': name if name and name != node_id else '',
+                    'regions': c['regions'], 'unscoped': c['unscoped'],
+                    'answered': bool(c['answered_at']) and c['answered_at'] == c['asked_at'],
+                    'note': c['note'], 'snr': c['snr'], 'snr_there': c['snr_there'],
+                    'asked_at': c['asked_at'], 'answered_at': c['answered_at'],
+                    'device_id': c['device_id'], 'device_name': radios.get(c['device_id'], ''),
+                })
+            # The latest round first, and within it the repeater heard best.
+            repeaters.sort(key=lambda r: r['snr'] if isinstance(r['snr'], (int, float)) else -999.0, reverse=True)
+            repeaters.sort(key=lambda r: r['asked_at'] or '', reverse=True)
+            asks = [{'device_id': device_id, 'device_name': radios.get(device_id, ''), **ask}
+                    for device_id, ask in sorted(db.load_region_asks().items())]
+            body = {'regions': regions, 'repeaters': repeaters, 'asks': asks,
+                    'heard': {k: heard[k] for k in ('hours', 'scoped', 'unnamed')},
+                    'job': orchestrator.region_job()}
+            return json_response(dumps(body))
+        except Exception as e:
+            return server_error('Reading regions', e, regions=[], repeaters=[], asks=[])
+
+    @app.route('/meshcore/discover-regions', methods=['POST'])
+    @transmits
+    def discover_regions_api():
+        data = request.get_json(silent=True)
+        data = data if isinstance(data, dict) else {}
+        device_id = body_str(data, 'device_id', required=False)
+        try:
+            result = orchestrator.start_region_discovery(device_id=device_id or None)
+        except Exception as e:
+            return transmit_error('Asking nearby repeaters', e)
+        if not result.get('success'):
+            return jsonify(result), 409 if result.get('busy') else 503
+        return jsonify(result)
+
     @app.route('/traceroute', methods=['POST'])
     @transmits
     def traceroute_api():
@@ -2797,6 +2908,7 @@ def create_app(orchestrator):
                 'packet_id': pk.get('id'),
                 'hops': _hop_count(raw, 'meshcore'),
             })
+            _mark_region(out[-1], raw)
         return out[-limit:]
 
     def _attach_packets(channel_name, messages):
@@ -2808,7 +2920,10 @@ def create_app(orchestrator):
         for m in messages:
             packet_id, stored = index.get((m['timestamp'], m['from_id']), (None, None))
             m['packet_id'] = packet_id
-            m['hops'] = _hop_count(decode_raw_packet(stored), m.get('backend')) if packet_id else None
+            raw = decode_raw_packet(stored) if packet_id else None
+            m['hops'] = _hop_count(raw, m.get('backend')) if packet_id else None
+            if m.get('backend') == 'meshcore':
+                _mark_region(m, raw)
 
     @app.route('/channel-messages/<path:channel_name>')
     def get_channel_messages(channel_name):
@@ -2819,8 +2934,8 @@ def create_app(orchestrator):
         search = str_arg('search', 128) or None
         backend = backend_arg()
 
-        cache_key = (f"ch-msgs:{messages_generation()}:{group_generation()}:{channel_name}:{limit}:{hours}:"
-                     f"{search or ''}:{backend or ''}")
+        cache_key = (f"ch-msgs:{messages_generation()}:{group_generation()}:{region_generation()}:"
+                     f"{channel_name}:{limit}:{hours}:{search or ''}:{backend or ''}")
         cached = cache.get(cache_key, ttl=15)
         if cached:
             return json_response(cached)

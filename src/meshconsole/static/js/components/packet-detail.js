@@ -267,6 +267,8 @@ function render(body, p, ctx) {
                 ${row('RSSI', sig.rssi !== null ? html`<span class="num">${sig.rssi} dBm</span>` : '')}
                 ${row('SNR', sig.snr !== null ? html`<span class="num">${sig.snr} dB</span>` : '')}
                 ${row('Hops', hops !== null ? html`<span class="num">${hops}</span>${n(r.hopStart) !== null ? html` <span class="faint">of ${r.hopStart} allowed</span>` : ''}` : '')}
+                ${p.scoped ? row('Region', p.region ? html`<span class="mono">${p.region}</span> <span class="faint">only repeaters with this region pass it on</span>`
+                    : html`<span class="faint">Sent to one region; this station does not know its name</span>`) : ''}
             </dl>
         </section>
 

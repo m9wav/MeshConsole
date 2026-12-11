@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.12.2" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.12.2" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.13.0" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.13.0" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -128,7 +128,7 @@ To use a configuration file somewhere else, put `--config` before the command, a
 - **Nodes** is a sortable, searchable table of everything heard, with honest online, quiet and offline states. Click a node name anywhere for its details: last heard, where it is on the map, telemetry history and recent packets.
 - **Topology** has four modes: a clustered **map** with link lines and live packet trails, the **backbone**, a force-directed **graph** of MeshCore routes with neighbourhood focus, and **Cinema**, which replays any time window of mesh activity. A trail, in a film or live on the map, goes only through repeaters whose identity the paths seen so far confirm, and only to positions radio could have reached in the hops between: a node that says it is in the Arctic is not drawn there. The backbone shows only the busiest trunks between MeshCore repeaters, each as thick as the traffic it carried in the last hour, six hours or day. Packets cross it as you watch, the list beside it ranks the trunks and counts along, and any repeater opens with a click. A packet is counted on a trunk only when the repeaters at both ends are known, so the figures are a floor and never a guess. If your MeshCore radio gives no position, set one under `[Station]` to draw the trunks that end at your station.
 - **Stats** covers packet rates, traffic by type, the split between networks, each radio's own telemetry, and the state of the database.
-- **Tools** (login required) has traceroute with a hop-by-hop result, MeshCore flood adverts, export to JSON or CSV, and recent alerts.
+- **Tools** (login required) has traceroute with a hop-by-hop result, MeshCore flood adverts, export to JSON or CSV, and recent alerts. **Regions** asks the MeshCore repeaters your radio can reach directly which regions they pass on, and lists them with how much traffic sent to each has been heard. A MeshCore sender can keep a message inside a region, and a repeater passes it on only when that region is set on it. Your radio hears such a message whenever one reaches it, whatever the region; once the region's name is known, Chat and the packet panel say which region a message was sent to. Anyone can read the Regions page; asking needs a login. To have the station ask by itself, set `ask_every_hours` under `[Regions]`.
 
 It installs as an app on phones and desktops (it's a PWA), and all its scripts, fonts and map code are served by MeshConsole itself. Only map tiles come from elsewhere (OpenStreetMap). Those requests tell OpenStreetMap the dashboard's address (scheme and host, which its usage policy requires) and nothing else.
 
@@ -180,7 +180,7 @@ When radios are listed like this, MeshConsole never touches any other serial por
 |---|---|---|
 | Live feed, channels, nodes, map, graph, stats | yes (unless `public_read = false`) | yes |
 | Direct messages | never | yes |
-| Send messages, traceroute, flood advert, rename channels | no | yes |
+| Send messages, traceroute, flood advert, ask repeaters for their regions, rename channels | no | yes |
 | Export, alerts | no | yes |
 
 With no password set (or the placeholder `changeme`), the signed-in column is simply unavailable. If the machine really is only reachable by you, `allow_unauthenticated_send = true` turns the password off entirely.

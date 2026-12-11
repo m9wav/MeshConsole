@@ -64,6 +64,7 @@ from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
 from meshconsole.backbone import BUCKET, KEEP, Backbone
 from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash_size
+from meshconsole.regions import RegionBook
 from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
 from meshconsole.sse import SSEBroker, build_trail
@@ -169,6 +170,17 @@ class MeshtasticTool:
         except Exception as e:
             logger.warning(f"nodes_live backfill skipped: {e}")
         self._start_retention()
+
+        # The region names this station knows: those nearby repeaters gave
+        # when asked, and the operator's (see meshconsole.regions).
+        self.regions = RegionBook()
+        self.region_generation = 0
+        self._region_job: dict = {'running': False}
+        self._region_lock = threading.Lock()
+        self._region_ask_hours = self.settings.region_ask_hours
+        self._region_next_check = 0.0
+        self._region_tried: dict[str, float] = {}       # when each radio last asked on its own
+        self._load_regions()
 
         # Called with each packet as it arrives, after it is stored.
         self.packet_listeners: list = []
@@ -743,6 +755,10 @@ class MeshtasticTool:
 
     def _on_supervisor_tick(self) -> None:
         self.alerts.tick()
+        try:
+            self._ask_regions_when_due()
+        except Exception as e:
+            logger.debug(f"Region check skipped: {e}")
         if self._auto_mode and self._hotplug.due():
             # Probing can take many seconds per port; keep it off the
             # supervisor thread so health checks stay on schedule.
@@ -1115,6 +1131,114 @@ class MeshtasticTool:
             'device_name': getattr(backend, '_device_name', '') or backend.device_id,
             'pub_key': getattr(backend, '_local_pub_key', '') or '',
         }
+
+    # ── Regions ────────────────────────────────────────────────
+
+    def _load_regions(self) -> None:
+        """Rebuild the book of region names from what repeaters answered and
+        what the operator listed."""
+        names = list(self.settings.region_names)
+        try:
+            for row in self.db_handler.load_region_carriers():
+                names.extend(row['regions'])
+        except Exception as e:
+            logger.warning(f"Could not read stored regions: {e}")
+        before = (self.regions.names(), self.regions.private())
+        self.regions.replace(names)
+        if (self.regions.names(), self.regions.private()) != before:
+            self.region_generation += 1
+
+    def region_job(self) -> dict:
+        """Where the asking round under way has got to (``running`` False when none is)."""
+        with self._region_lock:
+            return dict(self._region_job)
+
+    def start_region_discovery(self, device_id: str | None = None) -> dict:
+        """Have a MeshCore radio (the one named, else each connected one in
+        turn) ask the repeaters it reaches directly which regions they pass
+        on.  Returns at once; :meth:`region_job` follows the round.
+
+        This transmits: one call per radio that no repeater passes on, and one
+        request to each repeater that answers it."""
+        if device_id:
+            self._backend_by_device_id(device_id)            # UnknownDeviceError for a radio we do not have
+        radios = [b for b in self.backends
+                  if b.backend_type == BackendType.MESHCORE and b.is_connected and hasattr(b, 'discover_regions')
+                  and (not device_id or b.device_id == device_id)]
+        if not radios:
+            return {'success': False, 'error': 'No MeshCore radio is connected'}
+        with self._region_lock:
+            if self._region_job.get('running'):
+                return {'success': False, 'busy': True, 'error': 'Nearby repeaters are already being asked'}
+            self._region_job = {'running': True, 'started_at': datetime.now().isoformat(), 'step': 'calling',
+                                'device_id': radios[0].device_id, 'device_name': self._device_name(radios[0]),
+                                'done': 0, 'of': 0, 'errors': []}
+        threading.Thread(target=self._discover_regions, args=(radios,), name='region-discovery', daemon=True).start()
+        return {'success': True}
+
+    def _discover_regions(self, radios) -> None:
+        def note(**changes):
+            with self._region_lock:
+                self._region_job.update(changes)
+
+        errors = []
+        try:
+            for b in radios:
+                name = self._device_name(b) or b.device_id
+                note(device_id=b.device_id, device_name=name, step='calling', done=0, of=0)
+                when = datetime.now().isoformat()
+                try:
+                    entries = b.discover_regions(
+                        progress=lambda done, of: note(step='asking', done=done, of=of))
+                except Exception as e:
+                    logger.warning(f"Region discovery from {name} failed: {e}")
+                    errors.append({'device_id': b.device_id, 'device_name': name, 'error': str(e)})
+                    try:
+                        self.db_handler.note_region_ask(b.device_id, when, str(e))
+                    except Exception as kept:
+                        logger.warning(f"Could not record the failed round: {kept}")
+                    continue
+                try:
+                    self.db_handler.store_region_answers(b.device_id, entries, when)
+                except Exception as e:
+                    logger.warning(f"Could not keep what the repeaters near {name} said: {e}")
+                    errors.append({'device_id': b.device_id, 'device_name': name,
+                                   'error': 'The answers could not be saved'})
+                    continue
+                answered = sum(1 for e in entries if e.get('answered'))
+                logger.info(f"Region discovery from {name}: {len(entries)} repeater(s) in reach, {answered} answered")
+            self._load_regions()
+        finally:
+            note(running=False, step='', errors=errors, finished_at=datetime.now().isoformat())
+
+    def _ask_regions_when_due(self) -> None:
+        """With ``[Regions] ask_every_hours`` set: start a round for a radio
+        that has not asked for that long (or ever).  Called on every
+        supervisor tick; looks once a minute."""
+        hours = self._region_ask_hours
+        now = time.time()
+        if hours <= 0 or now < self._region_next_check or self._region_job.get('running'):
+            return
+        self._region_next_check = now + 60
+        asks = self.db_handler.load_region_asks()
+        for b in self.backends:
+            if b.backend_type != BackendType.MESHCORE or not b.is_connected or not hasattr(b, 'discover_regions'):
+                continue
+            if now - (getattr(b, '_connect_time', 0.0) or 0.0) < 120:
+                continue                                      # just connected: let it settle first
+            last = (asks.get(b.device_id) or {}).get('asked_at')
+            try:
+                age = (datetime.now() - datetime.fromisoformat(last)).total_seconds() if last else None
+            except ValueError:
+                age = None
+            # Whatever the database says, a radio asks on its own once per
+            # interval at most while this process runs.
+            if now - self._region_tried.get(b.device_id, 0.0) < hours * 3600:
+                continue
+            if age is None or age >= hours * 3600:
+                self._region_tried[b.device_id] = now
+                self.start_region_discovery(b.device_id)
+                return
 
     # ══════════════════════════════════════════════════════════════
     # Traceroute
