@@ -51,11 +51,12 @@ from meshconsole.database import (
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
-    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash,
+    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret, group_channel_hash,
     group_sender)
 from meshconsole.models import BackendType
 from meshconsole.backbone import Backbone
-from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, path_hash_size, split_path
+from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, is_travelled, path_hash_size, split_path
+from meshconsole.placement import place, usable
 
 logger = logging.getLogger(__name__)
 
@@ -3308,14 +3309,9 @@ def create_app(orchestrator):
             truncated = len(rows) > max_packets
             rows = rows[:max_packets]
 
-            nodes_by_name = {}
-            nodes_by_prefix = {}
             nodes_out = []
             for n in db.fetch_nodes_live():
-                if n['has_gps'] and n['lat'] is not None and n['lon'] is not None:
-                    nodes_by_prefix.setdefault(n['full_key'][:12].lower(), n)
-                    if n['name']:
-                        nodes_by_name.setdefault(n['name'], n)
+                if n['has_gps'] and usable(n['lat'], n['lon']):
                     nodes_out.append({
                         'full_key': n['full_key'],
                         'name': n['name'] or n['full_key'][:12],
@@ -3324,40 +3320,45 @@ def create_app(orchestrator):
                         'hash_byte': n['hash_byte'],
                     })
 
+            # A hop is placed only where the links seen on other paths say
+            # which repeater it was, and a position only where radio could
+            # have carried the packet there (see meshconsole.placement).  The
+            # same goes for a MeshCore sender: from_lat and from_lon are the
+            # whole answer, and a client must not look the position up itself.
+            station = _station_point()
+            station_xy = (station['lat'], station['lon']) if station else None
+            own_hashes = None
+
             packets = []
             for ts, from_id, to_id, port_name, backend, raw, rowid in rows:
                 addressing = {'port_name': port_name, 'to_id': to_id}
                 if not authed and is_dm(addressing):
                     continue
+                rp = None
                 hops = []
                 from_coord = None
                 if backend == 'meshcore':
                     rp = decode_raw_packet(raw)
-                    path_hex = rp.get('path', '') if isinstance(rp, dict) else ''
+                    if not isinstance(rp, dict):
+                        rp = {}
+                    path_hex = rp.get('path', '')
                     hash_size = path_hash_size(rp)
-                    if isinstance(path_hex, str) and len(path_hex) >= 2 * hash_size:
-                        for hop in orchestrator.decode_route(path_hex, hash_size):
-                            hop_name = hop.get('name')
-                            coord = nodes_by_name.get(hop_name) if hop_name else None
-                            hops.append({
-                                'name': hop_name,
-                                'hash': hop.get('hash'),
-                                'node_id': hop.get('node_id'),
-                                'lat': coord['lat'] if coord else None,
-                                'lon': coord['lon'] if coord else None,
-                                'confidence': hop.get('confidence', 0),
-                            })
-                    prefix = (from_id or '').replace('mc:', '').lower()[:12]
-                    sender = nodes_by_prefix.get(prefix) if len(prefix) == 12 else None
-                    if sender:
-                        from_coord = (sender['lat'], sender['lon'])
+                    if not isinstance(path_hex, str) or len(path_hex) < 2 * hash_size:
+                        path_hex = ''
+                    sender_key = ''
+                    if isinstance(from_id, str) and from_id.startswith('mc:') and len(from_id) >= 15:
+                        sender_key = from_id[3:15].lower()
+                    placed, from_coord = place(path_solver, path_hex, hash_size, sender_key, station_xy,
+                                               travelled=is_travelled(rp))
+                    hops = [dict(hop, confidence=1.0 if hop['node_id'] else 0) for hop in placed]
 
                 # Message text only for the ports the DM rule knows about, so a
                 # signed-out client gets it for nothing but a message that rule
                 # positively classes as public (broadcast or channel).
                 text = None
                 if port_name in _DM_TEXT_PORTS and (authed or not is_dm(addressing)):
-                    rp = decode_raw_packet(raw)
+                    if rp is None:
+                        rp = decode_raw_packet(raw)
                     if isinstance(rp, dict):
                         decoded = rp.get('decoded') if isinstance(rp.get('decoded'), dict) else {}
                         candidate = rp.get('text') or decoded.get('text')
@@ -3377,6 +3378,26 @@ def create_app(orchestrator):
                 })
                 if text:
                     packets[-1]['text'] = text
+                if backend == 'meshcore' and port_name == 'GRP_TXT':
+                    # A channel message as the radio overheard it: say who and
+                    # what where the channel can be read, and otherwise that
+                    # it is encrypted, not who it is "from" in the database.
+                    if own_hashes is None:
+                        learn_channel_names()
+                        own_keys = own_channel_keys()
+                        own_hashes = {derive_hash(k) for k in own_keys}
+                    payload = rp.get('pkt_payload')
+                    said = decode_group(payload, channel_book, text_only=True)
+                    channel_hash = group_channel_hash(payload) or ''
+                    if said and said.get('text'):
+                        packets[-1].update(channel=said['channel_name'], said_by=group_sender(said['text']),
+                                           text=said['text'][:240])
+                    elif channel_hash and channel_hash in own_hashes:
+                        # On a channel a radio here is on: the message the
+                        # radio delivered is in the window too, with its text.
+                        packets[-1]['own_copy'] = True
+                    else:
+                        packets[-1].update(encrypted=True, channel_id=channel_hash)
 
             body = dumps({
                 'start': start_s,

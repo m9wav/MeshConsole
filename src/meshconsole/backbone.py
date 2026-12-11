@@ -22,7 +22,6 @@ from meshconsole.path_solver import STATION, is_travelled, path_hash_size
 BUCKET = 300          # seconds in one bucket
 KEEP = 288            # buckets kept: one day
 _RECENT = 4000        # packets remembered, so that one heard again by another route counts once
-_SOLVED = 50000       # paths remembered while history is read
 
 
 class Backbone:
@@ -44,30 +43,17 @@ class Backbone:
 
     # ── counting ────────────────────────────────────────────
 
-    def _hops(self, path, size, solved):
-        key = (path, size)
-        if solved is not None and key in solved:
-            return solved[key]
-        keys = [h['node_id'][3:] if h['how'] != 'unknown' else None
-                for h in self._solver.solve(path, size)]
-        if solved is not None:
-            if len(solved) >= _SOLVED:
-                solved.clear()
-            solved[key] = keys
-        return keys
-
-    def record(self, raw, when=None, seen=None, solved=None) -> list[tuple[str, str]]:
+    def record(self, raw, when=None, seen=None) -> list[tuple[str, str]]:
         """Count one heard packet and return the trunks it is newly counted
         on, as ``(up, down)`` in travel order; ``down`` is ``STATION`` for
         the repeater this station heard.
 
         The same packet often arrives more than once, by different last
         hops.  It is counted once on each trunk, however many copies crossed
-        it.  ``when`` (seconds), ``seen`` and ``solved`` are for reading
-        stored history."""
+        it.  ``when`` (seconds) and ``seen`` are for reading stored history."""
         if not isinstance(raw, dict) or not raw.get('path') or not is_travelled(raw):
             return []
-        keys = self._hops(raw['path'], path_hash_size(raw), solved)
+        keys = self._solver.named_keys(raw['path'], path_hash_size(raw))
         if not keys:
             return []
         now = self._clock()
@@ -124,11 +110,11 @@ class Backbone:
     def backfill(self, rows) -> int:
         """Count packets already stored.  ``rows`` yields ``(when, raw)``,
         oldest first, ``when`` in seconds.  Returns how many were read."""
-        seen, solved, read = OrderedDict(), {}, 0
+        seen, read = OrderedDict(), 0
         try:
             for when, raw in rows:
                 read += 1
-                self.record(raw, when, seen, solved)
+                self.record(raw, when, seen)
         finally:
             self.ready = True
         return read

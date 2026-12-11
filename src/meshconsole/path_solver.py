@@ -28,9 +28,13 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
+
+from meshconsole.placement import usable
 
 logger = logging.getLogger(__name__)
 
@@ -237,8 +241,10 @@ class PathSolver:
     again every few minutes."""
 
     NODES_TTL = 300
+    REMEMBER = 30000            # answers kept by named_keys()
+    REMEMBER_SECONDS = 86400    # and for how long each is used
 
-    def __init__(self, db_handler=None, nodes=None):
+    def __init__(self, db_handler=None, nodes=None, clock=time.time):
         self._db = db_handler
         self._nodes = nodes or (lambda: db_handler.fetch_nodes_live(backend='meshcore'))
         self.book = LinkBook(db_handler)
@@ -246,6 +252,9 @@ class PathSolver:
         self._built = 0.0
         self._by_key: dict[str, dict] = {}
         self._by_prefix: dict[str, list[dict]] = {}
+        self._clock = clock
+        self._named: OrderedDict = OrderedDict()                    # (path, size) -> (keys, when asked)
+        self._named_lock = threading.Lock()
 
     # ── known nodes ─────────────────────────────────────────
 
@@ -266,8 +275,7 @@ class PathSolver:
                     continue
                 key = full[:12]
                 lat, lon = row.get('lat'), row.get('lon')
-                placed = (bool(row.get('has_gps')) and isinstance(lat, (int, float))
-                          and isinstance(lon, (int, float)) and (lat or lon))
+                placed = bool(row.get('has_gps')) and usable(lat, lon)
                 node = {'key': key, 'name': row.get('name') or '',
                         'pos': (float(lat), float(lon)) if placed else None}
                 if key in by_key:
@@ -326,6 +334,32 @@ class PathSolver:
         if seen:
             return (1.0 - new) * (1.0 - UNSEEN) * seen / book.into(down)
         return new * (1.0 - UNSEEN) * book.share(up)
+
+    def named_keys(self, path_hex, size: int = 1) -> tuple:
+        """The key of the repeater at each hop of a path, ``None`` where
+        :meth:`solve` does not name one.
+
+        The answer is remembered, because the same path is asked about over
+        and over: counted as it arrives, drawn on the map, drawn again each
+        time a film of that hour is played, and a path of thirty hops takes
+        milliseconds to work out.  A remembered answer is as the links stood
+        when it was first asked and is used for a day; who is at a key and
+        where is always read fresh (:meth:`node`)."""
+        asked = (path_hex, size)
+        now = self._clock()
+        with self._named_lock:
+            hit = self._named.get(asked)
+            if hit is not None and now - hit[1] < self.REMEMBER_SECONDS:
+                self._named.move_to_end(asked)
+                return hit[0]
+        keys = tuple(sys.intern(hop['node_id'][3:]) if hop.get('node_id') else None
+                     for hop in self.solve(path_hex, size))
+        with self._named_lock:
+            self._named[asked] = (keys, now)
+            self._named.move_to_end(asked)
+            while len(self._named) > self.REMEMBER:
+                self._named.popitem(last=False)
+        return keys
 
     def solve(self, path_hex, size: int = 1, station=None) -> list[dict]:
         """One dict per hop, in travel order.

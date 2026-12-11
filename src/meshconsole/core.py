@@ -553,7 +553,7 @@ class MeshtasticTool:
 
         if self._sse.subscriber_count:
             try:
-                trail = build_trail(packet_dict, self.db_handler, self.decode_route)
+                trail = build_trail(packet_dict, self.path_solver)
             except Exception:
                 trail = []
             self._sse.publish({
@@ -1274,7 +1274,7 @@ class MeshtasticTool:
         self._sse.publish(event)
 
     def _build_trail_for_sse(self, packet_dict: dict) -> list[dict]:
-        return build_trail(packet_dict, self.db_handler, self.decode_route)
+        return build_trail(packet_dict, self.path_solver)
 
     # ══════════════════════════════════════════════════════════════
     # Status, health, telemetry

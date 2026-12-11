@@ -12,7 +12,8 @@ import logging
 import queue
 import threading
 
-from meshconsole.path_solver import path_hash_size
+from meshconsole.path_solver import is_travelled, path_hash_size
+from meshconsole.placement import place
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +88,14 @@ def _mc_pubkey_prefix(node_id: str) -> str:
     return prefix
 
 
-def build_trail(packet_dict: dict, db_handler, decode_route) -> list[dict]:
+def build_trail(packet_dict: dict, solver) -> list[dict]:
     """Compact trail descriptor for the live map's trail-on-arrival animation.
 
-    A list of ``{name, lat, lon}`` from sender to last hop, with coordinates
-    where known.  Empty when there is no spatial information — the client
-    simply draws nothing.
+    A list of ``{name, lat, lon}`` from sender to last hop.  A hop has a
+    position only where the path solver names the repeater and the position
+    is one radio could have reached (see :mod:`meshconsole.placement`); the
+    client draws through the points that have one.  Empty when there is
+    nothing to place.
     """
     backend = packet_dict.get('backend')
     if hasattr(backend, 'value'):
@@ -105,38 +108,19 @@ def build_trail(packet_dict: dict, db_handler, decode_route) -> list[dict]:
 
     path_hex = raw.get('path', '') or ''
     hash_size = path_hash_size(raw)
-    hops: list[dict] = []
-    if path_hex and len(path_hex) >= 2 * hash_size:
-        try:
-            hops = decode_route(path_hex, hash_size) or []
-        except Exception:
-            hops = []
+    if not isinstance(path_hex, str) or len(path_hex) < 2 * hash_size:
+        path_hex = ''
+    sender_key = _mc_pubkey_prefix(packet_dict.get('from_id') or '')[:12]
+    if len(sender_key) < 12:
+        sender_key = ''
+    if not path_hex and not sender_key:
+        return []
 
-    sender_prefix = _mc_pubkey_prefix(packet_dict.get('from_id') or '')
-    hop_names = [h.get('name') for h in hops if h.get('name')]
-    if not sender_prefix and not hop_names:
-        return [{'name': h.get('hash'), 'lat': None, 'lon': None} for h in hops]
-
-    # One pass over nodes_live instead of one query per hop.
-    coords_by_name: dict[str, tuple] = {}
-    sender = None
-    try:
-        for row in db_handler.fetch_nodes_live(backend='meshcore'):
-            if not row.get('has_gps'):
-                continue
-            name = row.get('name') or ''
-            if name and name not in coords_by_name:
-                coords_by_name[name] = (row.get('lat'), row.get('lon'))
-            if sender_prefix and sender is None and (row.get('full_key') or '').startswith(sender_prefix):
-                sender = {'name': name or sender_prefix[:12], 'lat': row.get('lat'), 'lon': row.get('lon')}
-    except Exception as e:
-        logger.debug(f"trail lookup failed: {e}")
-
+    hops, sender = place(solver, path_hex, hash_size, sender_key, travelled=is_travelled(raw))
     trail: list[dict] = []
     if sender:
-        trail.append(sender)
+        node = solver.node(sender_key) or {}
+        trail.append({'name': node.get('name') or sender_key, 'lat': sender[0], 'lon': sender[1]})
     for hop in hops:
-        name = hop.get('name')
-        lat, lon = coords_by_name.get(name, (None, None)) if name else (None, None)
-        trail.append({'name': name or hop.get('hash'), 'lat': lat, 'lon': lon})
+        trail.append({'name': hop['name'] or hop['hash'], 'lat': hop['lat'], 'lon': hop['lon']})
     return trail

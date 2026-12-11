@@ -1,5 +1,27 @@
 # Changelog
 
+## 4.12.0 (2026-12-11)
+
+### Cinema and live trails: drawn where the packet went
+
+- **Trails no longer run off to far-away dots.** A film used to place every hop on some repeater, by the older matcher's best guess. Measured over a day on two stations, 45% and 49% of the one-byte hops it placed were put on nodes that had not been heard for more than three months. Among them were some forty nodes heard once each on two days in May, with positions scattered over open sea north of Scotland. 19% and 8% of the legs it drew were longer than 150 km, where about 2 real legs in 100 are on one station and 3 in 1,000 on the other, and the longest were 1,272 km and 8,609 km.
+- **A hop is now placed only where the links seen on fully named paths say which repeater it was.** This is the rule that names the hops in a packet's panel since 4.11.0, right 99 times in 100 on held-back paths. An unnamed hop is not drawn; the trail goes on through the hops that are known. On the same day's traffic every packet with a path still draws a trail on one station and 99 in 100 on the other, with about half the hops placed.
+- **A position is used only where radio could have carried the packet.** Two points on a trail may be 400 km apart if one hop separates them, and 100 km more for each further hop. Between repeaters named by three-byte hashes, which leave no room for a chance match, at most 3 pairs in 10,000 are further apart than that at any number of hops; a long path wanders, and sixteen hops apart the median is still about 250 km. A repeater that is known to relay but says it is in West Africa, or a sender that says it is in the Arctic, keeps its name and is not drawn there.
+- With both, legs longer than 150 km fall from 19 in 100 to 4 on the first station (a leg now often spans hops that are not placed) and from 8 in 100 to 3 in 1,000 on the second. The longest leg falls from 1,272 km to 569 km and from 8,609 km to 352 km. On held-back paths the reach test removed 45 of 26,668 correctly named hops on one station and 5 of 31,456 on the other, and nothing else, so it costs almost nothing where positions are honest.
+- The trail the Map draws as a packet arrives follows the same two rules.
+- A position that is not on the Earth, or is the 0, 0 that stands for none, is never used: in a film's node list, on a trail, on the backbone or in a packet's path.
+
+### Cinema captions
+
+- **A channel message the station cannot read is captioned as that**, with a lock and the channel's ID: "Encrypted message · channel 74". It used to read "mc:mesh message", which is how the packet is filed, not something to show.
+- **One the station can read is captioned with who said it and where**, like any other channel message, including messages on channels the radios only listen to. These were "mc:mesh message" too.
+- The sender's name is shown once, not again at the start of the text, and the same words are captioned once when a message is in the window twice (as the radio overheard it and as it was delivered, or heard again by another path).
+
+### Under the bonnet
+
+- The answer for a path is remembered for a day (`PathSolver.named_keys`), because the same path is asked about as it arrives, as it is drawn, and each time a film of that hour is played. A day's film is worked out once; without this it took about ten seconds on either station.
+- `meshconsole.placement` holds the two tests (`usable`, `within_reach`) and the figures they rest on.
+
 ## 4.11.1 (2026-12-11)
 
 ### Backbone map

@@ -23,17 +23,32 @@ export function upperBound(arr, x, n = arr.length) {
     return lo;
 }
 
-function captionFor(p, ctx, senderName) {
+const channelTag = (name) => `#${String(name).replace(/^#+/, '')}`;
+
+/** What a text packet says, for the caption shown as it plays; null for none. */
+export function captionFor(p, ctx, senderName) {
     if (!TEXT_PORT.test(p.port_name || '')) return null;
+    // A channel message as a radio overheard it.  The server says what it is:
+    // the copy of a message the station was also delivered (which has its own
+    // caption), one on a channel that cannot be read here, or one that can.
+    if (p.own_copy) return null;
+    if (p.encrypted) {
+        return { locked: true, who: 'Encrypted message', where: p.channel_id ? `channel ${p.channel_id}` : '', direct: false, text: '' };
+    }
     const from = String(p.from_id || '');
-    const who = ctx.isNodeId(from) ? ctx.nodes.name(from, senderName || '') || from : from || 'Unknown';
+    let who = ctx.isNodeId(from) ? ctx.nodes.name(from, senderName || '') || from : from || 'Unknown';
     const to = String(p.to_id || '');
     let where = '';
     let direct = false;
-    if (to.startsWith('channel:')) where = `#${to.slice(8)}`;
+    if (typeof p.channel === 'string' && p.channel) {
+        who = p.said_by || 'Someone';
+        where = channelTag(p.channel);
+    } else if (to.startsWith('channel:')) where = channelTag(to.slice(8));
     else if (!to || to === '^all' || to === 'all' || to === 'broadcast') where = '';
     else direct = true;
-    const text = typeof p.text === 'string' ? p.text : (typeof p.message === 'string' ? p.message : '');
+    let text = typeof p.text === 'string' ? p.text : (typeof p.message === 'string' ? p.message : '');
+    // A channel message carries its sender's name in its text; it is shown once.
+    if (where && text.startsWith(`${who}: `)) text = text.slice(who.length + 2);
     return { who, where, direct, text: text.slice(0, 160) };
 }
 
@@ -112,9 +127,13 @@ export function prepare(data, ctx, mapNodes = []) {
             if (n && lats[n - 1] === lat && lons[n - 1] === lon) return;
             lats.push(lat); lons.push(lon);
         };
-        const si = senderIdx(p);
+        // The server places a MeshCore sender, or nobody does: it leaves out a
+        // position the packet cannot have come from (a joke position, say),
+        // and such a sender is neither drawn from there nor lit.
+        let si = senderIdx(p);
         const fl = Number(p.from_lat); const fo = Number(p.from_lon);
         if (p.from_lat != null && okCoord(fl, fo)) push(fl, fo);
+        else if (backend === 'meshcore') si = -1;
         else if (si >= 0) push(nodes[si].lat, nodes[si].lon);
         if (si >= 0) touch.push(si);
         for (const h of p.hops || []) {

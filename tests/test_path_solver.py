@@ -199,3 +199,60 @@ class TestSolving:
 
     def test_not_a_path(self):
         assert solver().solve('xyz', 1) == [] and solver().solve('', 1) == []
+
+
+class TestRememberedAnswers:
+    """A path is worked out once however often it is drawn."""
+
+    def _taught(self, clock):
+        s = PathSolver(nodes=lambda: NODES, clock=clock)
+        for _ in range(6):
+            s.learn('aa11bb22cc33', 2)
+        return s
+
+    def test_the_keys_of_the_named_hops_and_none_for_the_rest(self):
+        s = self._taught(lambda: 1000.0)
+        assert s.named_keys('aabbcc', 1) == (A, B, C)
+        assert s.named_keys('aa11dd44', 2) == (A, 'dd4400000000')
+        # No known repeater answers to 'ee', so nothing stands beside 'aa' to confirm it.
+        assert s.named_keys('aaeecc', 1) == (None, None, C)
+        assert s.named_keys('', 1) == ()
+
+    def test_an_answer_is_used_again_for_a_day_and_then_worked_out_afresh(self):
+        now = [1000.0]
+        s = self._taught(lambda: now[0])
+        asked = []
+        solve = s.solve
+        s.solve = lambda *a, **k: (asked.append(a), solve(*a, **k))[1]
+        first = s.named_keys('aabbcc', 1)
+        now[0] += PathSolver.REMEMBER_SECONDS - 1
+        assert s.named_keys('aabbcc', 1) is first and len(asked) == 1
+        now[0] += 2
+        assert s.named_keys('aabbcc', 1) == first and len(asked) == 2
+        assert s.named_keys('aabbcc', 2) != first and len(asked) == 3          # another width is another path
+
+    def test_only_so_many_are_kept_the_least_used_going_first(self):
+        s = self._taught(lambda: 1000.0)
+        s.REMEMBER = 3
+        for path in ('aa', 'bb', 'cc'):
+            s.named_keys(path, 1)
+        s.named_keys('aa', 1)                                                  # used again: kept
+        s.named_keys('aabb', 1)
+        assert list(s._named) == [('cc', 1), ('aa', 1), ('aabb', 1)]
+
+    def test_who_is_at_a_key_is_read_fresh(self):
+        nodes = [dict(n) for n in NODES]
+        s = PathSolver(nodes=lambda: nodes, clock=lambda: 1000.0)
+        for _ in range(6):
+            s.learn('aa11bb22cc33', 2)
+        assert s.named_keys('aabbcc', 1) == (A, B, C)
+        nodes[0]['name'], nodes[0]['lat'] = 'Tor Relay (moved)', 50.9
+        s.refresh()
+        assert s.named_keys('aabbcc', 1) == (A, B, C)
+        assert s.node(A)['name'] == 'Tor Relay (moved)' and s.position(A) == (50.9, -4.0)
+
+    def test_a_position_that_is_not_one_is_no_position(self):
+        nodes = [_node('aa11', 'Tor Relay', 959.7, -4.0), _node('bb22', 'Moor Top', 0.0, 0.0),
+                 _node('cc33', 'Quay Node', 50.7, -3.6)]
+        s = PathSolver(nodes=lambda: nodes)
+        assert s.position(A) is None and s.position(B) is None and s.position(C) == (50.7, -3.6)

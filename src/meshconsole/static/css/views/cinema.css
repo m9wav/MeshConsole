@@ -314,6 +314,17 @@
     color: var(--text-3);
 }
 
+/* A message on a channel that cannot be read here: said plainly, and quietly. */
+.cin-cap.is-locked .cin-cap-who {
+    max-width: none;
+    font-weight: 500;
+    color: var(--text-2);
+}
+
+.cin-cap.is-locked .cin-cap-where {
+    color: var(--text-3);
+}
+
 .cin-cap-who {
     flex: none;
     max-width: 16ch;

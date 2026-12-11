@@ -22,6 +22,7 @@ const MAX_SPAN_MS = 7 * 24 * 3600e3;
 const MAX_SPAWN_PER_FRAME = 8;
 const CAPTION_GAP_MS = 380;
 const CAPTION_LIFE_MS = 3600;
+const CAPTION_SAME_MS = 30000;   // film time within which the same words are one message
 
 const utcParam = (d) => `${d.toISOString().slice(0, 16)}Z`;
 const parseUtcParam = (s) => {
@@ -39,6 +40,7 @@ class Cinema {
         this.cursor = 0; this.idx = 0; this.heard = 0;
         this.playing = false; this.speed = 60; this.speedPinned = false; this.loop = false;
         this.raf = 0; this.lastWall = 0; this.lastDraw = 0; this.lastSecond = -1; this.lastCaption = 0;
+        this.lastSaid = ''; this.lastSaidT = 0;
         this.fitted = false; this.userMoved = false; this.mapNodesP = null;
         this.mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
         this.reduced = !!(this.mq && this.mq.matches);
@@ -571,14 +573,19 @@ class Cinema {
     caption(packet, now, force) {
         const c = packet.caption;
         if (!c) return;
+        // A message is often in the window twice: as the radio overheard it
+        // and as it was delivered, or heard again as a repeater passed it on.
+        const same = `${c.who}\n${c.where.toLowerCase()}\n${c.text}`;
+        if (same === this.lastSaid && Math.abs(packet.t - this.lastSaidT) < CAPTION_SAME_MS) return;
         if (!force && now - this.lastCaption < CAPTION_GAP_MS) return;
         this.lastCaption = now;
+        this.lastSaid = same; this.lastSaidT = packet.t;
         const { ctx } = this; const { html } = ctx;
-        const body = c.text
+        const body = c.locked ? '' : c.text
             ? html`<span class="cin-cap-text">${c.text}</span>`
             : html`<span class="cin-cap-text is-quiet">${c.direct ? 'direct message' : 'message'}</span>`;
-        const el = ctx.node(html`<div class="cin-cap ${packet.backend === 'meshtastic' ? 'is-mt' : 'is-mc'}">
-            ${ctx.icon('message-square')}<span class="cin-cap-who">${c.who}</span>
+        const el = ctx.node(html`<div class="cin-cap ${packet.backend === 'meshtastic' ? 'is-mt' : 'is-mc'} ${c.locked ? 'is-locked' : ''}">
+            ${ctx.icon(c.locked ? 'lock' : 'message-square')}<span class="cin-cap-who">${c.who}</span>
             ${c.where ? html`<span class="cin-cap-where">${c.where}</span>` : ''}${body}</div>`);
         const box = this.$.captions;
         box.append(el);

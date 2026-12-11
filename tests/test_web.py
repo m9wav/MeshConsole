@@ -23,6 +23,8 @@ from meshconsole.errors import RecipientUnknownError, TracerouteBusyError, Unkno
 from meshconsole.models import BackendType
 from meshconsole.backbone import Backbone
 from meshconsole.path_solver import PathSolver
+from meshconsole.meshcore_channels import channel_hash_for, derive_secret
+from tests.test_meshcore_channels import craft
 from meshconsole.web import (
     AttemptLimiter, CSRF_HEADER, CSRF_VALUE, ResponseCache, TokenBucket,
     create_app, hash_password, verify_password_hash,
@@ -1874,6 +1876,102 @@ class TestCinemaText:
         _, _, client = make(tmp_db)
         [p] = client.get('/cinema/window').get_json()['packets']
         assert p['text'] == 'y' * 240
+
+
+class TestCinemaPlacement:
+    """A film places a hop only where it is known which repeater it was, and
+    a position only where radio could have carried the packet."""
+
+    A, B, C = ('aa11' + '0' * 60, 'bb22' + '0' * 60, 'cc33' + '0' * 60)
+    FAR, ODD, AWAY = ('ff44' + '0' * 60, 'ee55' + '0' * 60, 'dd66' + '0' * 60)
+
+    def _site(self, db, station=True, **kw):
+        db.upsert_node(self.A, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        db.upsert_node(self.B, 'meshcore', 'Moor Top', 50.6, -3.8)
+        db.upsert_node(self.C, 'meshcore', 'Quay Node', 50.7, -3.5)
+        db.upsert_node(self.FAR, 'meshcore', 'Far Flung', 61.3, -0.5)          # open sea, heard once
+        db.upsert_node(self.ODD, 'meshcore', 'Not On Earth', 959.7, -3.5)
+        db.upsert_node(self.AWAY, 'meshcore', 'Two Counties Off', 52.4, -1.9)
+        orch = FakeOrchestrator(db, security={'auth_password': PASSWORD}, **kw)
+        if station:
+            orch.config.add_section('Station')
+            orch.config.set('Station', 'latitude', '50.72')
+            orch.config.set('Station', 'longitude', '-3.53')
+        orch.path_solver = PathSolver(db)
+        for _ in range(8):
+            orch.path_solver.learn('aa11bb22cc33', 2)
+        return orch
+
+    def _mc(self, path, size=1, from_id='mc:mesh', port='ROUTING', minutes_ago=1, **raw):
+        return _packet(from_id, 'broadcast', port, minutes_ago, backend='meshcore',
+                       raw={'path': path, 'path_hash_size': size, 'path_len': len(path) // (2 * size), **raw})
+
+    def _film(self, db, orch):
+        return create_app(orch).test_client().get('/cinema/window').get_json()
+
+    def test_a_hop_is_placed_where_the_links_say_who_it_was_and_nowhere_else(self, tmp_db):
+        orch = self._site(tmp_db)
+        tmp_db.log_packet(self._mc('aabbffcc'))                       # ff: a known node, but never seen on a path
+        [p] = self._film(tmp_db, orch)['packets']
+        assert [(h['hash'], h['name'], h['lat']) for h in p['hops']] == [
+            ('aa', 'Tor Relay', 50.5), ('bb', 'Moor Top', 50.6), ('ff', None, None), ('cc', 'Quay Node', 50.7)]
+        assert [h['node_id'] for h in p['hops']] == ['mc:aa1100000000', 'mc:bb2200000000', None, 'mc:cc3300000000']
+        assert [h['confidence'] for h in p['hops']] == [1.0, 1.0, 0, 1.0]
+
+    def test_a_position_that_is_not_one_is_left_out_of_the_film(self, tmp_db):
+        orch = self._site(tmp_db)
+        names = {n['name'] for n in self._film(tmp_db, orch)['nodes']}
+        assert 'Not On Earth' not in names and {'Tor Relay', 'Far Flung'} <= names
+
+    def test_a_sender_is_drawn_from_where_its_packet_could_have_come(self, tmp_db):
+        orch = self._site(tmp_db)
+        tmp_db.log_packet(self._mc('bb22cc33', 2, from_id='mc:' + self.A[:12], port='NODEINFO', minutes_ago=3))
+        tmp_db.log_packet(self._mc('cc33', 2, from_id='mc:' + self.FAR[:12], port='NODEINFO', minutes_ago=2))
+        tmp_db.log_packet(self._mc('cc33', 2, from_id='mc:' + self.AWAY[:12], port='NODEINFO', minutes_ago=1))
+        near, far, away = self._film(tmp_db, orch)['packets']
+        assert (near['from_lat'], near['from_lon']) == (50.5, -4.0)
+        # 1,200 km in two hops: it is not there, or the packet did not come by radio.
+        assert far['from_lat'] is None and far['from_lon'] is None
+        assert [h['lat'] for h in far['hops']] == [50.7]
+        assert away['from_lat'] == 52.4                                # 220 km in two hops is possible
+
+    def test_without_a_station_position_a_trail_is_checked_against_itself(self, tmp_db):
+        orch = self._site(tmp_db, station=False)
+        tmp_db.log_packet(self._mc('aa11bb22cc33', 2, from_id='mc:' + self.FAR[:12], port='NODEINFO'))
+        [p] = self._film(tmp_db, orch)['packets']
+        assert p['from_lat'] is None and [h['lat'] for h in p['hops']] == [50.5, 50.6, 50.7]
+
+    def test_a_direct_routed_packet_has_no_hops_to_draw(self, tmp_db):
+        orch = self._site(tmp_db)
+        tmp_db.log_packet(self._mc('aa11bb22', 2, route_typename='DIRECT'))
+        [p] = self._film(tmp_db, orch)['packets']
+        assert p['hops'] == []
+
+    def test_a_channel_message_overheard_says_who_and_where_when_it_can_be_read(self, tmp_db):
+        orch = self._site(tmp_db, channels={'recognise': '#moorland'})
+        payload = craft('#moorland', 'Hill Walker: on the tor', timestamp=int(time.time())).hex()
+        tmp_db.log_packet(self._mc('aabbcc', port='GRP_TXT', payload_typename='GRP_TXT', pkt_payload=payload))
+        [p] = self._film(tmp_db, orch)['packets']
+        assert (p['channel'], p['said_by'], p['text']) == ('#moorland', 'Hill Walker', 'Hill Walker: on the tor')
+        assert 'encrypted' not in p and 'own_copy' not in p
+
+    def test_one_that_cannot_be_read_is_called_encrypted_with_its_channel_id(self, tmp_db):
+        orch = self._site(tmp_db)
+        payload = craft('#nobody-knows-this-one', 'Someone: hello', timestamp=int(time.time())).hex()
+        tmp_db.log_packet(self._mc('aabbcc', port='GRP_TXT', payload_typename='GRP_TXT', pkt_payload=payload))
+        tmp_db.log_packet(self._mc('aabbcc', port='GRP_TXT', payload_typename='GRP_TXT'))     # nothing to go on
+        first, second = self._film(tmp_db, orch)['packets']
+        assert first['encrypted'] is True and first['channel_id'] == channel_hash_for('#nobody-knows-this-one')
+        assert 'text' not in first and 'channel' not in first
+        assert second['encrypted'] is True and second['channel_id'] == ''
+
+    def test_the_overheard_copy_of_a_message_the_station_was_delivered_is_marked(self, tmp_db):
+        orch = self._site(tmp_db)
+        orch.backends[1].channel_keys = lambda: {derive_secret('#ours-only-and-secret')}
+        payload = craft('#ours-only-and-secret', 'Dad: tea?', timestamp=int(time.time())).hex()
+        tmp_db.log_packet(self._mc('aabbcc', port='GRP_TXT', payload_typename='GRP_TXT', pkt_payload=payload))
+        [p] = self._film(tmp_db, orch)['packets']
+        assert p['own_copy'] is True and 'encrypted' not in p and 'text' not in p
 
 
 # ── Packets a MeshCore radio overheard ────────────────────────────
