@@ -526,3 +526,5 @@
     font-size: var(--text-sm);
 }
 .cm-people-list .cm-person-last { text-align: right; }
+.cm-people-list li[hidden] { display: none; }
+.cm-people-find { display: flex; margin-bottom: var(--sp-2); }

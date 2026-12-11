@@ -62,7 +62,8 @@ from meshconsole.logging_setup import configure_logging
 from meshconsole.mesh_graph import build_device_edge_counts, build_mesh_graph
 from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
-from meshconsole.path_solver import PathSolver, path_hash_size
+from meshconsole.backbone import BUCKET, KEEP, Backbone
+from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash_size
 from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
 from meshconsole.sse import SSEBroker, build_trail
@@ -174,8 +175,10 @@ class MeshtasticTool:
         self.route_analyzer = RouteAnalyzer(self.db_handler)
         # Names the repeaters on a path from links seen on fully named paths.
         self.path_solver = PathSolver(self.db_handler)
-        if not len(self.path_solver.book):
-            threading.Thread(target=self._backfill_path_links, name='path-links', daemon=True).start()
+        # Counts the packets each trunk between repeaters carries.
+        self.backbone = Backbone(self.path_solver)
+        threading.Thread(target=self._read_path_history, args=(self.db_handler.last_packet_rowid(),),
+                         name='path-history', daemon=True).start()
         self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup)
         self._sse = SSEBroker(max_subscribers=self.settings.sse_max_clients)
 
@@ -502,6 +505,7 @@ class MeshtasticTool:
                 logger.error(f"Failed to store message: {e}")
 
         # 2. Learn route adjacency from MeshCore packets with path data
+        steps = []
         if backend_str == 'meshcore':
             path_hex = raw.get('path', '')
             if path_hex and len(path_hex) >= 4:
@@ -511,9 +515,15 @@ class MeshtasticTool:
                 except Exception as e:
                     logger.debug(f"Route learning failed: {e}")
                 try:
-                    self.path_solver.learn(path_hex, hash_size)
+                    if is_travelled(raw):
+                        self.path_solver.learn(path_hex, hash_size)
                 except Exception as e:
-                    logger.debug(f"Path link learning failed: {e}")
+                    logger.debug(f"Path step learning failed: {e}")
+            if path_hex:
+                try:
+                    steps = self.backbone.record(raw)
+                except Exception as e:
+                    logger.debug(f"Backbone count failed: {e}")
 
         # 3. Materialise NODEINFO observations into nodes_live
         if packet.port_name in _NODEINFO_PORTS:
@@ -550,6 +560,8 @@ class MeshtasticTool:
                 'backend': backend_str,
                 'from_id': packet_dict.get('from_id', ''),
                 'trail': trail,
+                # The trunks this packet is newly counted on (see backbone).
+                'steps': [[f'mc:{up}', 'station' if down == STATION else f'mc:{down}'] for up, down in steps],
                 # Consumed by the web layer: DM events are withheld from
                 # clients that are not signed in.
                 'dm': is_dm_packet(packet_dict),
@@ -1420,24 +1432,50 @@ class MeshtasticTool:
     def _get_nodeinfo_evidence(self) -> dict[str, dict]:
         return self._decoder.get_nodeinfo_evidence()
 
-    def _backfill_path_links(self, max_rows: int = 300000) -> None:
-        """Learn the links that traffic already in the database shows.
+    def _read_path_history(self, upto: int) -> None:
+        """What stored traffic can tell, read in the background at start-up:
+        the steps between repeaters, when none are known yet, and then the
+        last day's traffic on each trunk.  ``upto`` is the newest packet
+        stored before this run began; later ones are counted as they arrive."""
+        if not len(self.path_solver.book):
+            self._backfill_path_steps()
+        started = time.time()
+        since = (datetime.now() - timedelta(seconds=BUCKET * KEEP)).isoformat()
+
+        def rows():
+            for stamp, raw in self.db_handler.iter_meshcore_raw_since(since, upto):
+                try:
+                    yield datetime.fromisoformat(stamp).timestamp(), raw
+                except (TypeError, ValueError):
+                    continue
+
+        try:
+            read = self.backbone.backfill(rows())
+        except Exception as e:
+            logger.warning(f"Backbone history stopped: {e}")
+            return
+        if read:
+            logger.info(f"Backbone: read the last day's {read} packets ({time.time() - started:.1f}s)")
+
+    def _backfill_path_steps(self, max_rows: int = 600000) -> None:
+        """Count the steps that traffic already in the database shows.
 
         Runs once, in the background, the first time there are none: without
         it a path could only be named from what is heard after the upgrade."""
         started = time.time()
-        paths = links = 0
+        paths = 0
         try:
             for raw in self.db_handler.iter_recent_meshcore_raw(max_rows):
                 size = path_hash_size(raw)
-                if size < 2 or not raw.get('path'):
+                if size < 2 or not raw.get('path') or not is_travelled(raw):
                     continue
                 paths += 1
-                links += self.path_solver.learn(raw.get('path'), size)
+                self.path_solver.learn(raw.get('path'), size)
             self.path_solver.book.flush()
         except Exception as e:
-            logger.warning(f"Path links backfill stopped: {e}")
-        logger.info(f"Path links: read {paths} fully named paths from history, "
+            logger.warning(f"Path steps backfill stopped: {e}")
+        note = logger.info if paths else logger.debug
+        note(f"Path links: read {paths} fully named paths from history, "
                     f"{len(self.path_solver.book)} links known ({time.time() - started:.1f}s)")
 
     def decode_route(self, path_hex: str, hash_size: int = 1) -> list[dict]:

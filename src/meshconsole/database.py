@@ -390,18 +390,21 @@ class DatabaseHandler:
                 )
             ''')
 
-            # Links between repeaters, learned from paths that name their
-            # hops in full (see path_solver).  ``b`` is '@station' for a
-            # repeater this station hears directly.
+            # One repeater seen handing a packet to the next, counted from
+            # paths that name their hops in full (see path_solver).  ``down``
+            # is '@station' for a repeater this station hears directly.
+            # ``path_links`` held the same without the direction (4.9, 4.10);
+            # everything in it is read again from stored traffic.
             self.cursor.execute('''
-                CREATE TABLE IF NOT EXISTS path_links (
-                    a TEXT NOT NULL,
-                    b TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS path_steps (
+                    up TEXT NOT NULL,
+                    down TEXT NOT NULL,
                     count INTEGER DEFAULT 1,
                     last_seen TEXT,
-                    PRIMARY KEY (a, b)
+                    PRIMARY KEY (up, down)
                 )
             ''')
+            self.cursor.execute('DROP TABLE IF EXISTS path_links')
 
             # Message indexes for conversation queries (v3.8.0)
             self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(from_id, to_id, timestamp DESC)')
@@ -1922,33 +1925,33 @@ class DatabaseHandler:
             except sqlite3.Error as e:
                 logger.error(f"Failed to store channel names: {e}")
 
-    # ── Links between repeaters ──────────────────────────────
+    # ── Steps between repeaters ──────────────────────────────
 
-    def load_path_links(self) -> list[tuple[str, str, int]]:
-        """Every learned link as ``(a, b, count)``."""
+    def load_path_steps(self) -> list[tuple[str, str, int]]:
+        """Every step seen as ``(up, down, count)``."""
         try:
             with self._reader() as cur:
-                cur.execute('SELECT a, b, count FROM path_links')
+                cur.execute('SELECT up, down, count FROM path_steps')
                 return cur.fetchall()
         except sqlite3.Error as e:
-            logger.error(f"Failed to load path links: {e}")
+            logger.error(f"Failed to load path steps: {e}")
             return []
 
-    def batch_upsert_path_links(self, rows: list[tuple[str, str, int, str]]) -> None:
-        """Add sightings of links: rows of ``(a, b, times seen, timestamp)``."""
+    def batch_upsert_path_steps(self, rows: list[tuple[str, str, int, str]]) -> None:
+        """Add sightings of steps: rows of ``(up, down, times seen, timestamp)``."""
         if not rows:
             return
         with self.lock:
             try:
                 self.cursor.executemany(
-                    '''INSERT INTO path_links (a, b, count, last_seen) VALUES (?, ?, ?, ?)
-                       ON CONFLICT(a, b)
+                    '''INSERT INTO path_steps (up, down, count, last_seen) VALUES (?, ?, ?, ?)
+                       ON CONFLICT(up, down)
                        DO UPDATE SET count = count + excluded.count, last_seen = excluded.last_seen''',
                     rows,
                 )
                 self.conn.commit()
             except sqlite3.Error as e:
-                logger.error(f"Failed to save path links: {e}")
+                logger.error(f"Failed to save path steps: {e}")
 
     def iter_recent_meshcore_raw(self, max_rows: int = 300000, chunk: int = 2000):
         """Raw packets of the newest ``max_rows`` rows that came from MeshCore,
@@ -1979,6 +1982,51 @@ class DatabaseHandler:
                 if isinstance(raw, dict):
                     yield raw
             top = low
+
+    def last_packet_rowid(self) -> int:
+        """The row id of the newest stored packet, 0 when there are none."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT MAX(rowid) FROM packets')
+                return cur.fetchone()[0] or 0
+        except sqlite3.Error as e:
+            logger.error(f"last_packet_rowid failed: {e}")
+            return 0
+
+    def iter_meshcore_raw_since(self, since: str, upto: int | None = None, chunk: int = 2000):
+        """``(timestamp, raw packet)`` of the MeshCore rows stored at or after
+        ``since`` and no later than row ``upto``, oldest first.  Read a chunk
+        at a time so nothing else waits on it."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT MIN(rowid), MAX(rowid) FROM packets WHERE timestamp >= ?', (since,))
+                low, top = cur.fetchone()
+        except sqlite3.Error as e:
+            logger.error(f"iter_meshcore_raw_since failed: {e}")
+            return
+        if low is None:
+            return
+        low -= 1
+        if upto is not None:
+            top = min(top, int(upto))
+        while low < top:
+            high = min(top, low + chunk)
+            try:
+                with self._reader() as cur:
+                    cur.execute("SELECT timestamp, raw_packet FROM packets WHERE rowid > ? AND rowid <= ? "
+                                "AND backend = 'meshcore' ORDER BY rowid", (low, high))
+                    rows = cur.fetchall()
+            except sqlite3.Error as e:
+                logger.error(f"iter_meshcore_raw_since failed: {e}")
+                return
+            for stamp, stored in rows:
+                try:
+                    raw = decode_raw_packet(stored)
+                except Exception:
+                    continue
+                if isinstance(raw, dict):
+                    yield stamp, raw
+            low = high
 
     # ── One packet, and the packets behind a channel's messages ──
 

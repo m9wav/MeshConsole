@@ -12,6 +12,7 @@ const READ_KEY = 'mc.chat.read';          // { convKey: { ts, count } }
 const BYTE_LIMIT = { meshtastic: 228, meshcore: 200 };   // the server's per-backend caps (UTF-8 bytes)
 const RANGES = [[48, '48 hours'], [168, '7 days'], [720, '30 days']];
 const PEOPLE_DAYS = 7;                    // "recently active" on a channel
+const PEOPLE_FIND_FROM = 8;     // a list longer than this gets a box to search it
 const GROUP_GAP_MS = 5 * 60 * 1000;
 const NEAR_BOTTOM = 48;
 const encoder = new TextEncoder();
@@ -765,11 +766,38 @@ function openPeople() {
         subtitle: `Active in the last ${PEOPLE_DAYS} days`,
         render(body) {
             let alive = true;
+            let query = '';
             const draw = (people) => {
                 if (!alive) return;
-                ctx.setHTML(body, people.length
-                    ? ctx.html`<section class="drawer-section"><ul class="cm-people-list">${people.map(personRow)}</ul></section>`
-                    : ctx.ui.emptyState({ icon: 'users', title: 'Nobody yet', text: `Nobody has been heard on this channel in the last ${PEOPLE_DAYS} days.` }));
+                if (!people.length) {
+                    ctx.setHTML(body, ctx.ui.emptyState({ icon: 'users', title: 'Nobody yet', text: `Nobody has been heard on this channel in the last ${PEOPLE_DAYS} days.` }));
+                    return;
+                }
+                const typing = !!body.querySelector('[data-people-find]:focus');
+                ctx.setHTML(body, ctx.html`<section class="drawer-section">
+                    ${people.length > PEOPLE_FIND_FROM ? ctx.html`<label class="input-wrap cm-people-find">${ctx.icon('search')}
+                        <input class="input" type="search" placeholder="Find someone…" aria-label="Find someone on this channel" data-people-find></label>` : ''}
+                    <ul class="cm-people-list">${people.map(personRow)}</ul>
+                    <p class="muted" data-people-none hidden>Nobody here goes by that.</p></section>`);
+                const find = body.querySelector('[data-people-find]');
+                if (!find) return;
+                const rows = [...body.querySelectorAll('.cm-people-list > li')];
+                const none = body.querySelector('[data-people-none]');
+                const apply = () => {
+                    query = find.value;
+                    const want = query.trim().toLowerCase();
+                    let shown = 0;
+                    rows.forEach((li, i) => {
+                        const hit = !want || String(people[i].name || people[i].id).toLowerCase().includes(want);
+                        li.hidden = !hit;
+                        if (hit) shown += 1;
+                    });
+                    none.hidden = shown > 0;
+                };
+                find.value = query;
+                find.addEventListener('input', apply);
+                apply();
+                if (typing) find.focus();
             };
             if (thread && thread.people) draw(thread.people);
             else ctx.setHTML(body, ctx.html`<div class="nd-loading" aria-busy="true"><span class="skeleton" style="width:60%"></span>

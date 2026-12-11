@@ -136,6 +136,8 @@ assert.equal(m.packetParties(null), null);
     assert.deepEqual(m.typeFilterParams(''), { port_filter: '' });
     assert.deepEqual(m.typeFilterParams('POSITION_APP'), { positions: '1' });           // both networks, not one port
     assert.deepEqual(m.typeFilterParams('TELEMETRY_APP'), { port_filter: 'TELEMETRY_APP,TELEMETRY' });
+    // Text is text whichever way it was heard: stored messages and channel chat read off the air.
+    assert.deepEqual(m.typeFilterParams('TEXT_MESSAGE_APP,TEXT_MESSAGE'), { port_filter: 'TEXT_MESSAGE_APP,TEXT_MESSAGE,GRP_TXT' });
     assert.deepEqual(m.typeFilterParams('ANON_REQ'), { port_filter: 'ANON_REQ' });
     const quiet = m.typeFilterParams('quiet');
     assert.deepEqual(Object.keys(quiet), ['port_exclude']);

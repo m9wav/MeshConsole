@@ -61,7 +61,7 @@ export function packetTypeOf(p) {
 export const TYPE_FILTERS = [
     { value: '', label: 'All types' },
     { value: 'quiet', label: 'All but requests & routing', exclude: 'ROUTING,ROUTING_APP,ANON_REQ,GRP_DATA,TRACEROUTE,CONTROL' },
-    { value: 'TEXT_MESSAGE_APP,TEXT_MESSAGE', label: 'Text messages' },
+    { value: 'TEXT_MESSAGE_APP,TEXT_MESSAGE', label: 'Text messages', ports: 'TEXT_MESSAGE_APP,TEXT_MESSAGE,GRP_TXT' },
     { value: 'POSITION_APP', label: 'Positions', positions: true },
     { value: 'NODEINFO_APP,NODEINFO', label: 'Node info / adverts' },
     { value: 'TELEMETRY_APP', label: 'Telemetry', ports: 'TELEMETRY_APP,TELEMETRY' },

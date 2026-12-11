@@ -1,5 +1,28 @@
 # Changelog
 
+## 4.11.0 (2026-12-11)
+
+### The backbone
+
+- **Topology has a fourth mode, Backbone.** It draws only the busiest trunks between MeshCore repeaters, each as thick as the traffic it carried in the last hour, six hours or day, with dots drifting along it the way most of that traffic went. A packet that arrives crosses the map as a pulse, trunk by trunk, in the order it travelled. The panel beside the map ranks the trunks, each with its count and trend, ticks them up as packets arrive, and shows how many hand-offs between repeaters were heard in the last minute. Click a repeater to open it. Click a trunk, on the map or in the list, for its figures and for both of its ends.
+- **Every figure is counted, none estimated.** A packet counts on a trunk only when the repeaters at both ends are known, and once however many copies of it were heard by different routes. A trunk's figure is therefore a floor. Counts are kept for a day and read back from stored packets after a restart.
+- **`[Station] latitude` and `longitude`** give the station a position when its MeshCore radio has none: for its pin on the maps, the end of a message's route, and the trunks that end at it.
+
+### Naming repeaters: measured again, and made more careful
+
+- **A correction.** 4.9.0 said that a hop named from learned links was right 99 times in 100. That figure came from a small early test and was too high. Measured properly, on the newest 4,000 fully named paths of each of two stations, cut down to one byte a hop, with the matcher taught only by older paths, it was right 90 times in 100 on one station and 95 on the other. With a fifth to a third of the repeaters hidden from what it learned, as old firmware hides them, it fell as low as 77.
+- **Why, and what changed.** A link seen once counted the same as a link seen a thousand times, so the more links were learned, the less they told two repeaters with the same byte apart. Steps between repeaters are now counted, with their direction, and a hop is named only when those counts make one repeater at least nine times in ten likely: against every other repeater with that byte, and against one that has never been seen on a named path at all. Otherwise the hop is left unnamed, as before.
+- **The result, on the same test:** it names as many hops as before (68% and 71% on the two stations, from 69% and 73%) and is right 99.6% and 99.1% of the time. With repeaters hidden it is right 98.4% to 99.5% of the time, and gives a hidden repeater somebody else's name about once in a hundred, down from once in ten to twenty.
+- For comparison, the older matching that Live's hop chips, the Topology graph and Cinema still use gives every hop a name and was right for 54% and 31% of them on those paths. Those views are unchanged in this release.
+- `python -m meshconsole.path_benchmark --db <database>` runs the measurement on your own station's traffic, read-only, so any later change to the matching can be checked against it.
+- The first start after upgrading counts the steps again from stored traffic, in the background; route names fill in over the first minute or two. Packets routed directly are no longer learned from: their path lists the hops still ahead of them, not the ones behind.
+
+### Smaller things
+
+- A channel's people list has a box to find someone, once it is longer than eight.
+- A MeshCore node's panel lists the channel messages sent under its name, on your own channels and on ones your radios only listen to. Where several known nodes share the name, it says so.
+- Live's "Text messages" filter takes in channel messages read off the air as well as stored ones.
+
 ## 4.10.0 (2026-12-10)
 
 ### Channel names learned from chat are kept
@@ -26,7 +49,7 @@
 ### How a message got here
 
 - **A message's hop count opens its route.** In Chat, each received channel message shows how many hops it took. Click it for the message's packet, with the repeaters it passed through in order and the route drawn on a map as far as your station.
-- **Only repeaters that can be named are named.** A MeshCore path names each repeater by the start of its key: one byte on older firmware, which dozens of known nodes share, or two or three on newer firmware, which usually names one. MeshConsole now learns which repeaters hear each other from the paths that name their hops in full, and names a one-byte hop only where such a link joins it to the hop beside it. Measured against paths whose repeaters are known, hops named this way were right 99 times in 100; picking the nearest node that shares the byte was right about one time in three. A hop with no link to go by is shown as its ID and left off the map, and the line is dashed where it bridges one.
+- **Only repeaters that can be named are named.** A MeshCore path names each repeater by the start of its key: one byte on older firmware, which dozens of known nodes share, or two or three on newer firmware, which usually names one. MeshConsole now learns which repeaters hear each other from the paths that name their hops in full, and names a one-byte hop only where such a link joins it to the hop beside it. Measured against paths whose repeaters are known, hops named this way were right 99 times in 100 (too high: see the correction under 4.11.0); picking the nearest node that shares the byte was right about one time in three. A hop with no link to go by is shown as its ID and left off the map, and the line is dashed where it bridges one.
 - **It gets better as it listens.** The links are kept between restarts, and the first start after upgrading reads them from the traffic already stored. Every path in the packet list opens the same panel.
 
 ### Who is on a channel

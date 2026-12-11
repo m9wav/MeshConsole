@@ -21,6 +21,8 @@ from meshconsole import __version__
 from meshconsole import web
 from meshconsole.errors import RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.models import BackendType
+from meshconsole.backbone import Backbone
+from meshconsole.path_solver import PathSolver
 from meshconsole.web import (
     AttemptLimiter, CSRF_HEADER, CSRF_VALUE, ResponseCache, TokenBucket,
     create_app, hash_password, verify_password_hash,
@@ -1487,7 +1489,7 @@ class TestNewEndpoints:
         node = client.get('/api/node/!11112222').get_json()
         assert set(node) == {'id', 'name', 'short_name', 'backend', 'hw_model', 'role', 'first_seen',
                              'last_seen', 'position', 'telemetry', 'packets_24h', 'port_counts',
-                             'neighbors', 'recent_packets', 'name_only'}
+                             'neighbors', 'recent_packets', 'channel_messages', 'name_only'}
         assert node['name_only'] is False
         assert node['name'] == 'Hilltop' and node['short_name'] == 'HILL'
         assert node['hw_model'] == 'TBEAM' and node['role'] == 'ROUTER' and node['backend'] == 'meshtastic'
@@ -1563,7 +1565,32 @@ class TestMessagePaths:
         db.upsert_node(self.B, 'meshcore', 'Moor Top', 50.6, -3.8)
         db.upsert_node('aa99' + '0' * 60, 'meshcore', 'Far Away', 57.0, -3.0)
         now = _ts()
-        db.batch_upsert_path_links([(self.A[:12], self.B[:12], 3, now), ('@station', self.B[:12], 2, now)])
+        db.batch_upsert_path_steps([(self.A[:12], self.B[:12], 3, now), (self.B[:12], '@station', 2, now)])
+
+    def test_the_table_that_held_links_without_their_direction_is_gone(self, tmp_db):
+        tables = {r[0] for r in tmp_db.cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert 'path_steps' in tables and 'path_links' not in tables
+
+    def test_a_station_position_can_be_given_in_the_configuration(self, tmp_db):
+        self._mesh(tmp_db)
+        orch = FakeOrchestrator(tmp_db, security={'auth_password': PASSWORD})
+        orch.config.add_section('Station')
+        orch.config.set('Station', 'latitude', '50.72')
+        orch.config.set('Station', 'longitude', '-3.53')
+        client = create_app(orch).test_client()
+        station = client.get('/api/path?path=aabb').get_json()['station']
+        assert (station['lat'], station['lon'], station['id']) == (50.72, -3.53, 'mc:aaaaaaaaaaaa')
+        ours = [n for n in client.get('/network-map-data').get_json()['nodes'] if n['is_local']]
+        assert ours and all((n['lat'], n['lon']) == (50.72, -3.53) for n in ours)
+
+    def test_a_position_that_is_not_one_is_ignored(self, tmp_db):
+        for lat, lon in (('north', '-3.5'), ('95', '-3.5'), ('0', '0'), ('', '')):
+            orch = FakeOrchestrator(tmp_db, security={'auth_password': PASSWORD})
+            orch.config.add_section('Station')
+            orch.config.set('Station', 'latitude', lat)
+            orch.config.set('Station', 'longitude', lon)
+            client = create_app(orch).test_client()
+            assert client.get('/api/path?path=aabb').get_json()['station'] is None, (lat, lon)
 
     def test_a_path_is_named_by_known_links(self, tmp_db):
         self._mesh(tmp_db)
@@ -1627,6 +1654,100 @@ class TestMessagePaths:
         for packet_id in range(1, 40):
             body = anon.get(f'/api/packet/{packet_id}').get_data(as_text=True)
             assert DM_SECRET not in body and MC_DM_SECRET not in body
+
+
+class TestBackbone:
+    """The busiest trunks between repeaters, and what each carried."""
+
+    A, B, C, D = ('aa11' + '0' * 60, 'bb22' + '0' * 60, 'cc33' + '0' * 60, 'dd44' + '0' * 60)
+
+    def _site(self, db, station=True):
+        db.upsert_node(self.A, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        db.upsert_node(self.B, 'meshcore', 'Moor Top', 50.6, -3.8)
+        db.upsert_node(self.C, 'meshcore', 'Quay Node', 50.7, -3.5)
+        db.upsert_node(self.D, 'meshcore', 'No Fix')                        # has given no position
+        orch = FakeOrchestrator(db, security={'auth_password': PASSWORD})
+        if station:
+            orch.config.add_section('Station')
+            orch.config.set('Station', 'latitude', '50.72')
+            orch.config.set('Station', 'longitude', '-3.53')
+        orch.path_solver = PathSolver(db)
+        orch.backbone = Backbone(orch.path_solver)
+        for n in range(6):
+            orch.backbone.record({'path': 'aa11bb22cc33', 'path_hash_size': 2, 'pkt_hash': n})
+        for n in range(6, 9):
+            orch.backbone.record({'path': 'dd44cc33', 'path_hash_size': 2, 'pkt_hash': n})
+        orch.backbone.record({'path': 'cc33aa11', 'path_hash_size': 2, 'pkt_hash': 99})   # once: not a trunk
+        return orch, create_app(orch).test_client()
+
+    def test_trunks_come_busiest_first_with_their_ends_placed(self, tmp_db):
+        _, client = self._site(tmp_db)
+        body = client.get('/api/backbone').get_json()
+        assert [(t['a'], t['b'], t['packets']) for t in body['trunks']] == [
+            ('mc:cc3300000000', 'station', 9), ('mc:aa1100000000', 'mc:bb2200000000', 6),
+            ('mc:bb2200000000', 'mc:cc3300000000', 6)]
+        assert body['hours'] == 24 and len(body['series']) == 24 and body['packets'] == 10
+        assert body['station']['lat'] == 50.72 and body['active'] == 4
+        nodes = {n['id']: n for n in body['nodes']}
+        assert set(nodes) == {'mc:aa1100000000', 'mc:bb2200000000', 'mc:cc3300000000'}
+        assert nodes['mc:cc3300000000']['name'] == 'Quay Node' and nodes['mc:cc3300000000']['packets'] == 10
+        assert all(t['km'] > 0 and len(t['series']) == 24 for t in body['trunks'])
+
+    def test_a_trunk_with_an_end_nobody_can_place_is_counted_not_drawn(self, tmp_db):
+        _, client = self._site(tmp_db)
+        body = client.get('/api/backbone').get_json()
+        assert body['unplaced'] == 1 and body['at_station'] == 0
+        assert not any('dd44' in t['a'] + t['b'] for t in body['trunks'])
+
+    def test_without_a_station_position_its_trunks_are_counted_apart(self, tmp_db):
+        _, client = self._site(tmp_db, station=False)
+        body = client.get('/api/backbone').get_json()
+        assert body['station'] is None and body['at_station'] == 1
+        assert [t['b'] for t in body['trunks']] == ['mc:bb2200000000', 'mc:cc3300000000']
+
+    def test_the_period_and_the_number_of_trunks_can_be_asked_for(self, tmp_db):
+        _, client = self._site(tmp_db)
+        hour = client.get('/api/backbone?hours=1&limit=5').get_json()
+        assert hour['hours'] == 1 and len(hour['series']) == 12 and hour['point_seconds'] == 300
+        assert client.get('/api/backbone?hours=6').get_json()['hours'] == 6
+        assert client.get('/api/backbone?hours=nine').status_code == 400
+
+    def test_nothing_heard_is_an_empty_answer_not_an_error(self, tmp_db):
+        _, _, client = make(tmp_db)
+        body = client.get('/api/backbone').get_json()
+        assert body['trunks'] == [] and body['nodes'] == [] and body['packets'] == 0
+
+
+class TestNodeChannelMessages:
+    """A node's panel lists what was said on channels under its name."""
+
+    KEY = 'mc:1111aaaa2222'
+
+    def _node(self, db, name='Hill Top'):
+        db.log_packet(_packet(self.KEY, 'broadcast', 'NODEINFO', 50, backend='meshcore',
+                              raw={'adv_name': name, 'adv_key': self.KEY[3:] * 5}))
+
+    def test_messages_on_own_and_listened_channels_are_listed_newest_first(self, tmp_db):
+        pytest.importorskip('Crypto')
+        self._node(tmp_db)
+        tmp_db.log_packet(_packet('Hill Top', 'channel:Public', 'TEXT_MESSAGE', 9, backend='meshcore', text='Hill Top: on public'))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'Hill Top: on devon'), minutes_ago=4))
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'Somebody Else: not this one'), minutes_ago=3))
+        orch, _, client = make(tmp_db)
+        orch.resolve_node_name = lambda node_id: 'Hill Top' if node_id == self.KEY else node_id
+        said = client.get(f'/api/node/{self.KEY}').get_json()['channel_messages']
+        assert [(p.get('channel_text') or p.get('message')) for p in said] == ['Hill Top: on devon', 'Hill Top: on public']
+
+    def test_a_node_with_no_name_has_none(self, tmp_db):
+        tmp_db.log_packet(_packet(self.KEY, 'broadcast', 'ROUTING', 5, backend='meshcore'))
+        _, _, client = make(tmp_db)
+        assert client.get(f'/api/node/{self.KEY}').get_json()['channel_messages'] == []
+
+    def test_a_name_only_sender_keeps_its_one_list(self, tmp_db):
+        tmp_db.log_packet(_packet('Hill Top', 'channel:Public', 'TEXT_MESSAGE', 9, backend='meshcore', text='Hill Top: hello'))
+        _, _, client = make(tmp_db)
+        body = client.get('/api/node/Hill%20Top').get_json()
+        assert body['name_only'] is True and body['channel_messages'] == [] and len(body['recent_packets']) == 1
 
 
 class TestChannelPeople:

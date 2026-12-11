@@ -132,6 +132,9 @@ function renderDetail(body, d, ctx, drawer) {
     const ports = Object.entries(d.port_counts || {}).sort((a, b) => b[1] - a[1]).slice(0, 8);
     const recent = Array.isArray(d.recent_packets) ? d.recent_packets.slice(0, 25) : [];
     const neighbors = Array.isArray(d.neighbors) ? d.neighbors.slice(0, 12) : [];
+    // What was said on channels under this node's name: found by the name, which is all a channel message gives.
+    const said = !byName && Array.isArray(d.channel_messages) ? d.channel_messages.slice(0, 20) : [];
+    const namesakes = said.length ? nodes.named(d.name).length : 0;
 
     setHTML(body, html`
         <section class="drawer-section">
@@ -180,6 +183,16 @@ function renderDetail(body, d, ctx, drawer) {
             <div class="nd-ports">${ports.map(([port, count]) => html`<span class="chip">${packetType(port).label}<b class="num">${count}</b></span>`)}</div>
         </section>` : ''}
 
+        ${said.length ? html`<section class="drawer-section">
+            <h3 class="section-title">${icon('messages-square')} Channel messages under this name</h3>
+            ${namesakes > 1 ? html`<p class="muted nd-note">${namesakes} known nodes go by this name, and a channel message does not say which of them sent it.</p>` : ''}
+            <ul class="nd-recent">${said.map((p, i) => html`<li><button type="button" class="nd-pkt" data-nd-said="${i}">
+                <span class="num faint">${fmtSmart(p.timestamp)}</span>
+                <span class="nd-dir" data-tip="Sent under this name">${icon('arrow-up')}</span>
+                <span class="badge badge-type">${heardOn(p) || 'Channel'}</span>
+                <span class="truncate">${packetSummary(p, { names: true })}</span></button></li>`)}</ul>
+        </section>` : ''}
+
         <section class="drawer-section">
             <h3 class="section-title">${icon('list')} ${byName ? 'Recent messages' : 'Recent packets'}</h3>
             ${recent.length ? html`<ul class="nd-recent">${recent.map((p, i) => {
@@ -217,7 +230,12 @@ function renderDetail(body, d, ctx, drawer) {
         sec.hidden = false;
     });
 
-    const off = on(body, 'click', '[data-nd], [data-nd-pkt]', async (e, btn) => {
+    const off = on(body, 'click', '[data-nd], [data-nd-pkt], [data-nd-said]', async (e, btn) => {
+        if (btn.hasAttribute('data-nd-said')) {
+            const p = said[+btn.getAttribute('data-nd-said')];
+            if (p) ctx.openPacket(p, { push: true });
+            return;
+        }
         if (btn.hasAttribute('data-nd-pkt')) {
             const p = recent[+btn.getAttribute('data-nd-pkt')];
             if (p) ctx.openPacket(p, { push: true });

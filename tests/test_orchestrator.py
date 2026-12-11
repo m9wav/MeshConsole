@@ -1,6 +1,7 @@
 """Orchestrator tests: zero-device start, packet worker, sends, traceroute
 state, hot-plug, health, SSE cap, config/CLI plumbing."""
 
+from datetime import datetime, timedelta
 import os
 import threading
 import time
@@ -535,6 +536,50 @@ class TestSSE:
         assert tool.get_health()['sse_clients'] == 1
         tool.unsubscribe_sse(q)
         assert tool.get_health()['sse_clients'] == 0
+
+    def test_a_meshcore_packet_tells_which_trunks_it_crossed(self, tool):
+        a, b = 'aa11' + '0' * 60, 'bb22' + '0' * 60
+        tool.db_handler.upsert_node(a, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        tool.db_handler.upsert_node(b, 'meshcore', 'Moor Top', 50.6, -3.8)
+        tool.path_solver.refresh()
+        q = tool.subscribe_sse()
+        radio = add_fake(tool, 'fake:mc', BackendType.MESHCORE)
+
+        def heard(path, n, **more):
+            radio._packet_cb(packet(port='GRP_TXT', kind=BackendType.MESHCORE, from_id='mc:mesh', to_id='broadcast',
+                                    raw_packet={'path': path, 'path_hash_size': 2, 'pkt_hash': n, **more}))
+            tool.drain_packets()
+            return q.get(timeout=2)['steps']
+
+        assert heard('aa11bb22', 1) == [['mc:aa1100000000', 'mc:bb2200000000'], ['mc:bb2200000000', 'station']]
+        assert heard('aa11', 1) == [['mc:aa1100000000', 'station']]          # the same packet by another last hop
+        assert heard('aa11bb22', 2, route_typename='DIRECT') == []           # a path still ahead of the packet
+        trunks = {(t['a'], t['b']): t['packets'] for t in tool.backbone.snapshot(1)['trunks']}
+        assert trunks[('aa1100000000', 'bb2200000000')] == 1 and len(trunks) == 3
+        assert not tool.path_solver.book.direct('bb2200000000') or tool.path_solver.book.count('bb2200000000', '@station') == 1
+        tool.unsubscribe_sse(q)
+
+    def test_the_last_day_is_read_back_from_stored_packets(self, tool):
+        a, b = 'aa11' + '0' * 60, 'bb22' + '0' * 60
+        tool.db_handler.upsert_node(a, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        tool.db_handler.upsert_node(b, 'meshcore', 'Moor Top', 50.6, -3.8)
+        tool.path_solver.refresh()
+        now = datetime.now()
+        for hours, n in ((30, 1), (5, 2), (5, 2), (0.2, 3)):
+            tool.db_handler.log_packet({
+                'timestamp': (now - timedelta(hours=hours)).isoformat(), 'from_id': 'mc:mesh', 'to_id': 'broadcast',
+                'port_name': 'GRP_TXT', 'payload': '', 'message': '', 'backend': 'meshcore',
+                'raw_packet': {'path': 'aa11bb22', 'path_hash_size': 2, 'pkt_hash': n}})
+        tool.db_handler.log_packet({'timestamp': now.isoformat(), 'from_id': '!1', 'to_id': '!2', 'port_name': 'TEXT_MESSAGE_APP',
+                                    'payload': '', 'message': '', 'backend': 'meshtastic', 'raw_packet': {'path': 'aa11bb22'}})
+        rows = list(tool.db_handler.iter_meshcore_raw_since((now - timedelta(hours=24)).isoformat()))
+        assert [raw['pkt_hash'] for _, raw in rows] == [2, 2, 3]            # oldest first, MeshCore only, a day at most
+        assert tool.db_handler.last_packet_rowid() == 5
+        assert len(list(tool.db_handler.iter_meshcore_raw_since('2000-01-01', upto=2))) == 2
+        tool._read_path_history(tool.db_handler.last_packet_rowid())
+        assert tool.backbone.ready is True
+        assert tool.path_solver.book.count('aa1100000000', 'bb2200000000') == 4     # every stored path taught a step
+        assert tool.backbone.snapshot(24)['packets'] == 2 and tool.backbone.snapshot(1)['packets'] == 1
 
 
 # ── Config and CLI ────────────────────────────────────────────────

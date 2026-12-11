@@ -1,16 +1,18 @@
-/* Topology: one space, three modes — Map, Graph and Cinema — switched by the
- * segmented control and the hash (#/topology?mode=map|graph|cinema).
+/* Topology: one space, four modes — Map, Backbone, Graph and Cinema — switched
+ * by the segmented control and the hash (#/topology?mode=map|backbone|graph|cinema).
  *
  * Each mode is a sub-view module:
  *     { mount(el, ctx, host?), onRoute(params), onRefresh?(info), onPacketEvent?(evt), unmount() }
  * `el` is the mode's own container (fills the stage). Map and Graph also get
- * `host.tools`, a slot in the pane head for their toolbar. Cinema is loaded
- * lazily from ./topology/cinema.js and renders everything inside `el`. */
+ * `host.tools`, a slot in the pane head for their toolbar, and so does
+ * Backbone. Backbone and Cinema are loaded when first opened; Cinema renders
+ * everything inside `el`. */
 import mapMode from './topology/map.js';
 import graphMode from './topology/graph.js';
 
 const MODES = [
     { id: 'map', label: 'Map', icon: 'map', load: () => Promise.resolve(mapMode) },
+    { id: 'backbone', label: 'Backbone', icon: 'activity', load: () => import('./topology/backbone.js').then((m) => m.default) },
     { id: 'graph', label: 'Graph', icon: 'waypoints', load: () => Promise.resolve(graphMode) },
     { id: 'cinema', label: 'Cinema', icon: 'film', load: () => import('./topology/cinema.js').then((m) => m.default) },
 ];
@@ -87,7 +89,7 @@ export default {
     id: 'topology',
     title: 'Topology',
     icon: 'waypoints',
-    keywords: 'map graph cinema network mesh links routes',
+    keywords: 'map backbone trunks graph cinema network mesh links routes traffic',
 
     mount(el, c) {
         ctx = c;

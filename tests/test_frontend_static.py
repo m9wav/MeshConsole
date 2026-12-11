@@ -576,6 +576,13 @@ class TestMessagePathAndPeople:
         assert "if (hop.how) return hop.how === 'unknown' ? 'none' : 'high';" in route
         assert "hop.how === 'unknown' ? ''" in route
 
+    def test_a_long_list_of_people_can_be_searched(self):
+        chat = _read(self.CHAT)
+        panel = chat[chat.index('function openPeople('):chat.index('async function openMessagePacket(')]
+        assert 'people.length > PEOPLE_FIND_FROM' in panel and 'data-people-find' in panel
+        assert 'li.hidden = !hit' in panel
+        assert '.cm-people-list li[hidden] { display: none; }' in _read(os.path.join(CSS, 'views', 'chat.css'))
+
     def test_a_channel_lists_who_has_been_on_it(self):
         chat = _read(self.CHAT)
         assert 'const PEOPLE_DAYS = 7;' in chat and '/channel-people/' in chat
@@ -583,4 +590,57 @@ class TestMessagePathAndPeople:
         # A person is a node: shown the same way whichever kind of sender it is.
         assert 'ctx.packets.nodeRef(p.id, p.name)' in row and 'ctx.packets.senderRef(' in row
         assert 'name only' not in row.lower()
+
+
+
+
+class TestBackboneMap:
+    """Topology's Backbone mode: the busiest trunks, and traffic crossing them live."""
+
+    MODE = os.path.join(JS, 'views', 'topology', 'backbone.js')
+
+    def test_it_is_a_mode_of_topology_loaded_when_opened(self):
+        topology = _read(os.path.join(JS, 'views', 'topology.js'))
+        assert "{ id: 'backbone', label: 'Backbone'" in topology and "import('./topology/backbone.js')" in topology
+
+    def test_it_draws_what_the_server_counted_and_nothing_else(self):
+        mode = _read(self.MODE)
+        assert "ctx.api.get('/api/backbone'" in mode
+        assert 'decode_route' not in mode and 'route_hops' not in mode and 'evt.trail' not in mode
+
+    def test_a_repeater_opens_with_a_click_and_so_does_each_end_of_a_trunk(self):
+        mode = _read(self.MODE)
+        assert "n.marker.on('click', () => ctx.openNode(n.id, n.name));" in mode
+        assert "open.addEventListener('click', () => ctx.openNode(end.id, end.name));" in mode
+
+    def test_live_packets_cross_the_trunks_they_were_counted_on(self):
+        mode = _read(self.MODE)
+        assert 'if (map && evt && Array.isArray(evt.steps) && evt.steps.length) arrive(evt.steps);' in mode
+        assert 'byPair.get(pairKey(String(step[0]), String(step[1])))' in mode
+
+    def test_nothing_moves_for_someone_who_asked_for_no_motion(self):
+        mode = _read(self.MODE)
+        assert 'if (!document.hidden && !still) pulse(' in mode and 'if (!still) {' in mode
+        css = _read(os.path.join(CSS, 'views', 'topology.css'))
+        reduced = css[css.rindex('@media (prefers-reduced-motion: reduce)'):]
+        assert '.bb-flow' in reduced and 'animation: none' in reduced
+
+    def test_how_the_station_is_set_up_is_told_to_the_operator_only(self):
+        mode = _read(self.MODE)
+        hint = mode[mode.index('[Station] in config.ini') - 400:mode.index('[Station] in config.ini')]
+        assert 'canOperate()' in hint
+
+    def test_names_reach_the_page_as_text(self):
+        mode = _read(self.MODE)
+        assert 'innerHTML' not in mode
+        # The one HTML string handed to Leaflet has nothing interpolated into it.
+        assert "html: '<div class=\"bb-station\"><span></span></div>'" in mode
+
+
+class TestNodePanelMessages:
+    def test_a_node_lists_the_channel_messages_under_its_name(self):
+        drawer = _read(os.path.join(JS, 'components', 'node-drawer.js'))
+        assert 'Channel messages under this name' in drawer and 'd.channel_messages' in drawer
+        assert 'a channel message does not say which of them sent it' in drawer
+        assert "[data-nd], [data-nd-pkt], [data-nd-said]" in drawer
 

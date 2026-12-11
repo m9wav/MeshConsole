@@ -1,6 +1,7 @@
-"""Naming the repeaters on a MeshCore path from links seen on fully named paths."""
+"""Naming the repeaters on a MeshCore path from steps counted on fully named paths."""
 
-from meshconsole.path_solver import STATION, LinkBook, PathSolver, path_hash_size, split_path
+from meshconsole.path_solver import (
+    STATION, SURE, LinkBook, PathSolver, is_travelled, path_hash_size, split_path)
 
 
 def _node(key, name, lat=None, lon=None):
@@ -32,6 +33,14 @@ class TestPathHashSize:
         assert [path_hash_size(r) for r in ({}, None, {'path_hash_size': 'x'}, {'path_hash_mode': 9})] == [1, 1, 1, 1]
 
 
+class TestIsTravelled:
+    def test_a_flooded_packet_carries_where_it_has_been(self):
+        assert all(is_travelled(r) for r in ({'route_typename': 'FLOOD'}, {'route_typename': 'TC_FLOOD'}, {}, None))
+
+    def test_a_directly_routed_one_carries_what_is_still_ahead(self):
+        assert not is_travelled({'route_typename': 'DIRECT'}) and not is_travelled({'route_typename': 'tc_direct'})
+
+
 class TestSplitPath:
     def test_by_size(self):
         assert split_path('AA11bb22', 1) == ['aa', '11', 'bb', '22']
@@ -50,6 +59,25 @@ class TestLinkBook:
         assert not book.linked(A, C)
         assert book.direct(C) and not book.direct(A)
         assert book.knows(A) and not book.knows(STATION)
+        assert len(book) == 3
+
+    def test_a_step_is_counted_with_its_direction(self):
+        book = LinkBook()
+        for _ in range(3):
+            book.learn([A, B, C])
+        book.learn([B, A])
+        assert (book.count(A, B), book.count(B, A), book.count(B, C), book.count(C, B)) == (3, 1, 3, 0)
+        assert book.into(B) == 3 and book.into(STATION) == 4
+        assert sorted(book.steps()) == sorted([(A, B, 3), (B, C, 3), (C, STATION, 3), (B, A, 1), (A, STATION, 1)])
+
+    def test_a_busy_repeater_has_a_bigger_share_and_fewer_surprises(self):
+        book = LinkBook()
+        for _ in range(40):
+            book.learn([B, C])
+        book.learn([A, C])
+        assert book.share(C) > book.share(B) > book.share(A) > 0
+        assert book.share('never seen') > 0                    # small, never nothing
+        assert book.novel(C) < book.novel('never seen')        # a well known node rarely has a new neighbour
 
     def test_a_hop_that_could_not_be_named_breaks_the_chain(self):
         book = LinkBook()
@@ -63,7 +91,9 @@ class TestLinkBook:
         book.flush()
         again = LinkBook(tmp_db)
         assert again.linked(A, B) and again.direct(C) and again.direct(B) and len(again) == len(book)
-        assert dict(((a, b), n) for a, b, n in tmp_db.load_path_links())[(A, B)] == 2
+        assert again.count(A, B) == 2 and again.count(B, A) == 0
+        assert (again.share(A), again.novel(B)) == (book.share(A), book.novel(B))
+        assert dict(((a, b), n) for a, b, n in tmp_db.load_path_steps())[(A, B)] == 2
 
 
 class TestLearning:
@@ -89,7 +119,7 @@ class TestSolving:
         assert hops[0]['candidates'] == 2                    # how many known nodes share the byte
 
     def test_nothing_is_named_without_a_link(self):
-        # The nearest node that shares the byte is right about one time in three: not good enough.
+        # A node that merely shares the byte, however near, is a guess.
         hops = solver().solve('aabbcc', 1, station=(50.7, -3.5))
         assert [h['how'] for h in hops] == ['unknown'] * 3
         assert all(h['name'] is None and h['node_id'] is None and h['lat'] is None for h in hops)
@@ -108,13 +138,53 @@ class TestSolving:
 
     def test_an_unknown_hop_offers_the_repeaters_it_could_be_and_picks_none(self):
         s = PathSolver(nodes=lambda: NODES + [_node('bb55', 'Other Moor', 50.61, -3.81)])
-        s.learn('aa11bb22', 2)
+        for _ in range(10):
+            s.learn('aa11bb22', 2)
         s.learn('bb55cc33', 2)
         hop = s.solve('bb', 1)[0]                             # bb22 is heard directly; bb55 is not
         assert hop['how'] == 'linked' and hop['name'] == 'Moor Top'
         lone = s.solve('eebbee', 1)[1]
         assert lone['how'] == 'unknown' and lone['name'] is None
         assert sorted(lone['candidate_names']) == ['Moor Top', 'Other Moor']
+
+    def test_two_repeaters_sharing_a_byte_are_told_apart_by_how_often_each_is_seen_there(self):
+        twin = 'bb5500000000'
+        s = PathSolver(nodes=lambda: NODES + [_node('bb55', 'Other Moor', 50.61, -3.81)])
+        for _ in range(60):
+            s.book.learn([A, B, C])                           # Moor Top carries this route
+        s.book.learn([A, twin, C])                            # Other Moor did, once
+        hop = s.solve('aabbcc', 1)[1]
+        assert (hop['how'], hop['name']) == ('linked', 'Moor Top')
+
+    def test_when_it_is_not_clear_which_of_two_it_was_neither_is_named(self):
+        twin = 'bb5500000000'
+        s = PathSolver(nodes=lambda: NODES + [_node('bb55', 'Other Moor', 50.61, -3.81)])
+        for _ in range(6):
+            s.book.learn([A, B, C])
+            s.book.learn([A, twin, C])
+        hops = s.solve('aabbcc', 1)
+        assert [h['how'] for h in hops] == ['linked', 'unknown', 'linked']
+        assert hops[1]['name'] is None and sorted(hops[1]['candidate_names']) == ['Moor Top', 'Other Moor']
+
+    def test_a_link_seen_once_in_a_thousand_is_not_enough(self):
+        # Quay Node is fed by Moor Top nearly always.  Tor Relay was seen
+        # handing to it once: a packet through 'aa' then Quay Node is far more
+        # likely to have come through somebody unseen whose key starts 'aa'.
+        s = solver()
+        for _ in range(1000):
+            s.book.learn([B, C])
+        s.book.learn([A, C])
+        hops = s.solve('aacc', 1)
+        assert [h['how'] for h in hops] == ['unknown', 'linked']
+        assert SURE >= 0.9
+
+    def test_a_long_hash_two_nodes_share_is_settled_the_same_way(self):
+        s = PathSolver(nodes=lambda: NODES + [_node('aa11ff', 'Twin Of Tor')])
+        for _ in range(20):
+            s.book.learn([A, B])
+        hops = s.solve('aa11bb22', 2)                         # aa11 is Tor Relay or its twin
+        assert [(h['how'], h['name']) for h in hops] == [('linked', 'Tor Relay'), ('certain', 'Moor Top')]
+        assert hops[0]['candidates'] == 2
 
     def test_not_a_path(self):
         assert solver().solve('xyz', 1) == [] and solver().solve('', 1) == []

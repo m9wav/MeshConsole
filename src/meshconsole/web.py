@@ -54,7 +54,8 @@ from meshconsole.meshcore_channels import (
     MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_secret, group_channel_hash,
     group_sender)
 from meshconsole.models import BackendType
-from meshconsole.path_solver import MAX_PATH_BYTES, PathSolver, path_hash_size, split_path
+from meshconsole.backbone import Backbone
+from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, path_hash_size, split_path
 
 logger = logging.getLogger(__name__)
 
@@ -949,6 +950,8 @@ def create_app(orchestrator):
 
     # Names the repeaters on a MeshCore path (see path_solver).
     path_solver = getattr(orchestrator, 'path_solver', None) or PathSolver(db)
+    # Counts the packets each trunk between repeaters carries (see backbone).
+    backbone = getattr(orchestrator, 'backbone', None) or Backbone(path_solver)
 
     def _hop_count(raw, backend):
         """How many times a packet was passed on before it was heard, or None."""
@@ -961,8 +964,22 @@ def create_app(orchestrator):
         start, limit = raw.get('hopStart'), raw.get('hopLimit')
         return start - limit if whole(start) and whole(limit) and start >= limit else None
 
+    def _configured_point():
+        """The position given under ``[Station]`` in the configuration, or None."""
+        try:
+            lat, lon = float(cfg('Station', 'latitude')), float(cfg('Station', 'longitude'))
+        except ValueError:
+            return None
+        if not (abs(lat) <= 90 and abs(lon) <= 180) or (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+            return None
+        return lat, lon
+
+    station_at = _configured_point()
+
     def _station_point():
-        """Where the station's MeshCore radio says it is, ``{lat, lon, name}``, or None."""
+        """Where this station is, ``{lat, lon, name}``, or None: the position
+        given in the configuration, or else the one its MeshCore radio gives."""
+        name = node_id = ''
         for b in getattr(orchestrator, 'backends', []):
             local = getattr(b, 'local_node_id', None) or ''
             if not str(local).startswith('mc:'):
@@ -971,12 +988,18 @@ def create_app(orchestrator):
                 own = b.get_nodes().get(local)
             except Exception:
                 own = None
+            if not node_id:
+                node_id, name = local, getattr(own, 'display_name', '') or ''
+            if station_at:
+                continue
             lat, lon = getattr(own, 'latitude', None), getattr(own, 'longitude', None)
-            name = getattr(own, 'display_name', '') or ''
             if not (lat and lon):
                 lat, lon = path_solver.position(local[3:]) or (None, None)
             if lat and lon:
-                return {'lat': float(lat), 'lon': float(lon), 'name': name}
+                return {'lat': float(lat), 'lon': float(lon), 'id': local,
+                        'name': getattr(own, 'display_name', '') or ''}
+        if station_at:
+            return {'lat': station_at[0], 'lon': station_at[1], 'id': node_id, 'name': name}
         return None
 
     def same_packet(payload, seen):
@@ -2139,6 +2162,18 @@ def create_app(orchestrator):
             _name_packets(recent)
             _enrich_packets(recent)
 
+            # What was said on channels under this node's name.  A MeshCore
+            # channel message names its sender in its text only, so these are
+            # found by the name, not by the key.
+            said = []
+            if node_id.startswith('mc:') and name not in placeholders:
+                said = [p for p in db.fetch_packets_filtered(node_filter=name, limit=20, backend='meshcore')
+                        if p.get('from_id') == name and str(p.get('to_id') or '').startswith('channel:')]
+                said = sorted(said + _heard_from(name)[:20], key=lambda p: p.get('timestamp') or '',
+                              reverse=True)[:20]
+                _name_packets(said)
+                _enrich_packets(said)
+
             body = dumps({
                 'id': node_id,
                 'name': name,
@@ -2154,6 +2189,7 @@ def create_app(orchestrator):
                 'port_counts': port_counts,
                 'neighbors': _node_neighbors(node_id),
                 'recent_packets': recent,
+                'channel_messages': said,
                 'name_only': name_only,
             })
             return json_response(body)
@@ -2179,21 +2215,84 @@ def create_app(orchestrator):
 
         Query: ``path`` (hex, as a packet carries it) and ``size`` (bytes per
         hop, 1 to 3).  A hop is named only when the packet names it outright
-        or a link seen on a fully named path joins it to its neighbour; the
-        rest come back as ``how: unknown``.  ``station`` is where this
-        station is, when its radio says."""
+        or what has been seen on fully named paths makes one repeater all but
+        certain; the rest come back as ``how: unknown``.  ``station`` is where
+        this station is, when its radio says."""
         path_hex = str_arg('path', MAX_PATH_BYTES * 2)
         size = int_arg('size', 1, 1, 3)
         if not split_path(path_hex, size):
             raise BadRequest("'path' is not a packet path")
         try:
             station = _station_point()
-            hops = path_solver.solve(path_hex, size,
-                                     station=(station['lat'], station['lon']) if station else None)
+            hops = path_solver.solve(path_hex, size)
             return jsonify({'hops': hops, 'station': station,
                             'named': sum(1 for h in hops if h['how'] != 'unknown')})
         except Exception as e:
             return server_error('Reading path', e, hops=[])
+
+    @app.route('/api/backbone')
+    def api_backbone():
+        """The busiest trunks between repeaters and what each has carried.
+
+        Query: ``hours`` (1, 6 or 24) and ``limit`` (most trunks to return).
+        A trunk is two repeaters seen handing packets to each other, or a
+        repeater and this station; only trunks whose ends have both given a
+        position are returned, since the rest cannot be drawn.  ``a`` to ``b``
+        is the way most of a trunk's traffic went."""
+        hours = int_arg('hours', 24, 1, 24)
+        hours = 1 if hours < 4 else 6 if hours < 16 else 24
+        limit = int_arg('limit', 40, 5, 100)
+        key = f'backbone:{hours}:{limit}'
+        cached = cache.get(key, ttl=20)
+        if cached:
+            return json_response(cached)
+        try:
+            snap = backbone.snapshot(hours, points=12 if hours == 1 else 24)
+            station = _station_point()
+            nodes, trunks = {}, []
+            unplaced = at_station = 0
+
+            def place(node_key):
+                node = path_solver.node(node_key)
+                if not node or not node['pos']:
+                    return None
+                node_id = f'mc:{node_key}'
+                if node_id not in nodes:
+                    relay = snap['relays'].get(node_key) or {}
+                    nodes[node_id] = {'id': node_id, 'name': node['name'] or node_key,
+                                      'lat': node['pos'][0], 'lon': node['pos'][1],
+                                      'packets': relay.get('packets', 0), 'last': relay.get('last')}
+                return node['pos']
+
+            busy = [t for t in snap['trunks'] if t['packets'] >= 2]
+            for t in busy:
+                to_station = t['b'] == STATION
+                if to_station and not station:
+                    at_station += 1
+                    continue
+                if len(trunks) >= limit:
+                    break
+                a_pos = (path_solver.node(t['a']) or {}).get('pos')
+                b_pos = (station['lat'], station['lon']) if to_station else (path_solver.node(t['b']) or {}).get('pos')
+                if not a_pos or not b_pos:
+                    unplaced += 1
+                    continue
+                place(t['a'])
+                if not to_station:
+                    place(t['b'])
+                trunks.append({'a': f"mc:{t['a']}", 'b': 'station' if to_station else f"mc:{t['b']}",
+                               'ab': t['ab'], 'ba': t['ba'], 'packets': t['packets'], 'last': t['last'],
+                               'series': t['series'], 'km': round(_km(a_pos, b_pos), 1)})
+            body = dumps({
+                'hours': hours, 'point_seconds': snap['point_seconds'], 'ready': bool(backbone.ready),
+                'station': station, 'packets': snap['packets'], 'series': snap['series'],
+                'active': len(busy), 'unplaced': unplaced, 'at_station': at_station,
+                'nodes': list(nodes.values()), 'trunks': trunks,
+            })
+            cache.set(key, body)
+            return json_response(body)
+        except Exception as e:
+            return server_error('Reading the backbone', e, nodes=[], trunks=[])
 
     # ── Sending ───────────────────────────────────────────────
 
@@ -2898,7 +2997,8 @@ def create_app(orchestrator):
                     nodes_with_coords.append({
                         'id': b.local_node_id,
                         'name': getattr(b, '_device_name', '') or b.local_node_id,
-                        'lat': None, 'lon': None,
+                        'lat': station_at[0] if station_at else None,
+                        'lon': station_at[1] if station_at else None,
                         'backend': b.backend_type.value,
                         'last_seen': '',
                         'is_local': True,
