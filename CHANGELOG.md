@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.12.2 (2026-12-11)
+
+### Fixed
+
+- **Clicking a sender in Chat opens that sender's node** where one known node goes by the name, as it was meant to. A page just opened draws its messages before the list of nodes has arrived, and a click then opened a panel headed "Known by name only", which said the sender had never announced itself, above a link to its node. The name is now looked up at the click, not when the message is drawn.
+- That panel, where it is still reached, no longer says a sender was never heard announcing itself when a node does go by the name.
+
 ## 4.12.1 (2026-12-11)
 
 ### Fixed

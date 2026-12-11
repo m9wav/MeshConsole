@@ -87,3 +87,16 @@ def test_the_panel_uses_it_for_the_state_the_tiles_and_the_note():
     assert 'nodeState(heard.lastHeard)' in js and 'nodeState(d.last_seen)' not in js
     assert 'heard.packets24h.toLocaleString()' in js
     assert 'Last heard by a channel message under this name.' in js
+
+
+def test_a_sender_opens_its_node_as_the_list_of_nodes_stands_at_the_click():
+    with open(DRAWER, encoding='utf-8') as f:
+        js = f.read()
+    opener = js[js.index('export function openNode('):js.index('openDrawer({', js.index('export function openNode('))]
+    # Looked up at the click: a link drawn before the nodes arrived still finds the node.
+    assert 'const sole = nodes.idForName(id);' in opener
+    assert "openNode(sole || id, sole ? id : name, ctx, { push, asked: true });" in opener
+    # A page just opened waits a moment for the list, and opens by name if it does not come.
+    assert 'if (nodes.loaded) open();' in opener and 'Promise.race([nodes.load(),' in opener and '.then(open, open)' in opener
+    # The name's own panel no longer says a node was never heard when one goes by the name.
+    assert "'A channel message gives a name and no key. One known node goes by this name.'" in js

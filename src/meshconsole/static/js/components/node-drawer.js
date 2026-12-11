@@ -149,7 +149,9 @@ function renderDetail(body, d, ctx, drawer) {
             </div>
             ${byName ? html`<p class="muted nd-note">${sameName.length > 1
                 ? `${sameName.length} known nodes go by this name, and a channel message does not say which of them sent it.`
-                : 'Known only by the name on its channel messages. It has not been heard announcing itself, so there is no key, position or hardware to show.'}</p>`
+                : sameName.length === 1
+                    ? 'A channel message gives a name and no key. One known node goes by this name.'
+                    : 'Known only by the name on its channel messages. It has not been heard announcing itself, so there is no key, position or hardware to show.'}</p>`
             : html`<div class="nd-actions">
                 <button class="btn btn-sm" type="button" data-nd="filter">${icon('filter')} Show in Live</button>
                 <button class="btn btn-sm" type="button" data-nd="dm">${icon(authed ? 'send' : 'lock')} Message</button>
@@ -278,11 +280,26 @@ export function initNodeDrawer({ getAuth }) {
 }
 
 /** Open the node drawer. ctx: { openPacket } */
-export function openNode(id, name, ctx, { push = true } = {}) {
+/** How long a click on a sender waits for the list of nodes before opening by name. */
+const NODES_WAIT_MS = 1200;
+
+export function openNode(id, name, ctx, { push = true, asked = false } = {}) {
     if (!id) return;
     const byName = !isNodeId(id);
     if (byName && !isSenderName(id)) {
         toast.info('This message does not say who sent it.');
+        return;
+    }
+    if (byName && !asked) {
+        // A channel message gives a name and no key.  Where one known node alone goes by the
+        // name, that node's panel is the sender's.  Asked now and not when the link was drawn:
+        // a page just opened draws its messages before the list of nodes has arrived.
+        const open = () => {
+            const sole = nodes.idForName(id);
+            openNode(sole || id, sole ? id : name, ctx, { push, asked: true });
+        };
+        if (nodes.loaded) open();
+        else Promise.race([nodes.load(), new Promise((done) => { setTimeout(done, NODES_WAIT_MS); })]).then(open, open);
         return;
     }
     openDrawer({
