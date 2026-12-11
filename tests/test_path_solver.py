@@ -61,6 +61,17 @@ class TestLinkBook:
         assert book.knows(A) and not book.knows(STATION)
         assert len(book) == 3
 
+    def test_nothing_is_written_while_stored_history_is_being_read(self, tmp_db):
+        book = LinkBook(tmp_db)
+        book.holding = True
+        for n in range(LinkBook._FLUSH_AT + 5):
+            book.learn([f'{n:012x}', B])
+        book.flush()
+        assert tmp_db.load_path_steps() == [] and book.count(f'{3:012x}', B) == 1     # learned, not yet stored
+        book.holding = False
+        book.flush()
+        assert len(tmp_db.load_path_steps()) == LinkBook._FLUSH_AT + 6                # each step, and B heard direct
+
     def test_a_step_is_counted_with_its_direction(self):
         book = LinkBook()
         for _ in range(3):

@@ -8,6 +8,11 @@
 - Repeater names are placed so that they do not cover each other, and more of them appear as you zoom in.
 - A trunk longer than 150 km is drawn dotted, without the drifting dots, and its panel says what else it may be: a link carried over the internet, a repeater that gives the wrong position, or two repeaters whose keys begin alike. Its count is still what was heard.
 
+### Fixed
+
+- **Stopping in the first minute or two after starting could crash on the way out.** 4.11.0 reads stored traffic in the background at start-up, and a shutdown during that reading closed the database connection it was using. Nothing stored was harmed, but the process could end with a crash instead of cleanly. Shutdown now stops that reading and waits for it, and a connection in use is never closed from under its reader.
+- The steps between repeaters that the first start reads from stored traffic are written only once all of it has been read. Cut short, by a shutdown or a power cut, the reading is done again at the next start instead of being taken as finished.
+
 ## 4.11.0 (2026-12-11)
 
 ### The backbone

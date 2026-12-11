@@ -16,6 +16,7 @@ from meshconsole.core import (
     TracerouteBusyError,
     UnknownDeviceError,
 )
+from meshconsole.database import DatabaseHandler
 from meshconsole.devices import HotplugScanner, validate_device_config, DeviceConfigError
 from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.sse import SSEBroker
@@ -558,6 +559,31 @@ class TestSSE:
         assert trunks[('aa1100000000', 'bb2200000000')] == 1 and len(trunks) == 3
         assert not tool.path_solver.book.direct('bb2200000000') or tool.path_solver.book.count('bb2200000000', '@station') == 1
         tool.unsubscribe_sse(q)
+
+    def test_shutting_down_waits_for_the_history_reader(self, tool):
+        tool.cleanup()
+        assert tool._closing.is_set() and not tool._history.is_alive()
+
+    def test_a_history_read_cut_short_leaves_nothing_stored(self, tool):
+        a, b = 'aa11' + '0' * 60, 'bb22' + '0' * 60
+        tool.db_handler.upsert_node(a, 'meshcore', 'Tor Relay', 50.5, -4.0)
+        tool.db_handler.upsert_node(b, 'meshcore', 'Moor Top', 50.6, -3.8)
+        tool.path_solver.refresh()
+        for n in range(3):
+            tool.db_handler.log_packet({
+                'timestamp': datetime.now().isoformat(), 'from_id': 'mc:mesh', 'to_id': 'broadcast', 'port_name': 'GRP_TXT',
+                'payload': '', 'message': '', 'backend': 'meshcore',
+                'raw_packet': {'path': 'aa11bb22', 'path_hash_size': 2, 'pkt_hash': n}})
+        learn = tool.path_solver.learn
+        tool.path_solver.learn = lambda *a, **k: (learn(*a, **k), tool._closing.set())[0]     # shutdown after the first
+        tool._backfill_path_steps()
+        assert tool.path_solver.book.count('aa1100000000', 'bb2200000000') == 1
+        tool.cleanup()                                                         # flushes what may be flushed
+        again = DatabaseHandler(tool.db_file)
+        try:
+            assert again.load_path_steps() == []                               # so the next start reads it all again
+        finally:
+            again.close()
 
     def test_the_last_day_is_read_back_from_stored_packets(self, tool):
         a, b = 'aa11' + '0' * 60, 'bb22' + '0' * 60

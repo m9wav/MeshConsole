@@ -112,6 +112,10 @@ class LinkBook:
         self._total = 0                                  # every repeater's sightings together
         self._pending: dict[tuple[str, str], int] = {}
         self.generation = 0
+        # While set, nothing is written: stored history is being read, and a
+        # reading cut short must leave nothing behind, or it would pass for
+        # a finished one at the next start.
+        self.holding = False
         loader = getattr(db_handler, 'load_path_steps', None)
         if loader:
             try:
@@ -163,13 +167,16 @@ class LinkBook:
             for up, down in steps:
                 self._add(up, down, 1)
                 self._pending[(up, down)] = self._pending.get((up, down), 0) + 1
-            if len(self._pending) >= self._FLUSH_AT:
+            if len(self._pending) >= self._FLUSH_AT and not self.holding:
                 batch, self._pending = self._pending, {}
         if batch:
             self._write(batch)
         return len(steps)
 
     def flush(self) -> None:
+        """Write what has been learned since the last write, unless held."""
+        if self.holding:
+            return
         with self._lock:
             batch, self._pending = self._pending, {}
         if batch:

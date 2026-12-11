@@ -2296,26 +2296,21 @@ class DatabaseHandler:
     def _close_read_pool(self):
         with self._read_pool_lock:
             conns, self._read_conns = self._read_conns, []
-        # Drain idle connections; in-use ones are closed by _reader() on
-        # return when the handler is closed, or simply dropped from tracking
-        # here (compact) and garbage-collected after their query finishes.
-        idle = []
+        # Close the idle connections.  One that is in use belongs to the
+        # thread reading with it: closing it from here, in the middle of that
+        # thread's query, can crash the interpreter.  _reader() closes it on
+        # return when the handler is closed; after a compact it is dropped
+        # from tracking here and garbage-collected once its query finishes.
+        del conns
         while True:
             try:
-                idle.append(self._read_pool.get_nowait())
+                conn = self._read_pool.get_nowait()
             except queue.Empty:
                 break
-        for c in idle:
             try:
-                c.close()
+                conn.close()
             except sqlite3.Error:
                 pass
-        for c in conns:
-            if c not in idle and self._closed:
-                try:
-                    c.close()
-                except sqlite3.Error:
-                    pass
 
     def close(self):
         """Stop background work and close every connection.  Idempotent."""

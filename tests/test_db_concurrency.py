@@ -2,6 +2,7 @@
 read-only connections, and reads that do not wait for the writer lock."""
 
 import json
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
@@ -198,6 +199,19 @@ class TestConcurrentAccess:
             db.cursor.execute('SELECT COUNT(*) FROM packets')
             assert db.cursor.fetchone()[0] == 1
         assert db.conn is not None
+
+    def test_a_connection_in_use_is_left_to_its_reader_when_the_handler_closes(self, tmp_path):
+        # Closing it from another thread in the middle of a query can crash the interpreter.
+        handler = DatabaseHandler(db_file=str(tmp_path / 'c.db'))
+        handler.log_packet(pkt(ts()))
+        with handler._reader() as cur:
+            conn = cur.connection
+            handler.close()
+            cur.execute('SELECT COUNT(*) FROM packets')
+            assert cur.fetchone()[0] == 1
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute('SELECT 1')                  # closed by its reader on the way out
+        assert handler._read_conns == []
 
     def test_close_while_idle_readers_exist(self, tmp_path):
         handler = DatabaseHandler(db_file=str(tmp_path / 'c.db'))

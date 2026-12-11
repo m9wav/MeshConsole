@@ -177,8 +177,11 @@ class MeshtasticTool:
         self.path_solver = PathSolver(self.db_handler)
         # Counts the packets each trunk between repeaters carries.
         self.backbone = Backbone(self.path_solver)
-        threading.Thread(target=self._read_path_history, args=(self.db_handler.last_packet_rowid(),),
-                         name='path-history', daemon=True).start()
+        # Set when shutting down: whatever is reading stored history stops.
+        self._closing = threading.Event()
+        self._history = threading.Thread(target=self._read_path_history, args=(self.db_handler.last_packet_rowid(),),
+                                         name='path-history', daemon=True)
+        self._history.start()
         self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup)
         self._sse = SSEBroker(max_subscribers=self.settings.sse_max_clients)
 
@@ -1439,11 +1442,15 @@ class MeshtasticTool:
         stored before this run began; later ones are counted as they arrive."""
         if not len(self.path_solver.book):
             self._backfill_path_steps()
+        if self._closing.is_set():
+            return
         started = time.time()
         since = (datetime.now() - timedelta(seconds=BUCKET * KEEP)).isoformat()
 
         def rows():
             for stamp, raw in self.db_handler.iter_meshcore_raw_since(since, upto):
+                if self._closing.is_set():
+                    return
                 try:
                     yield datetime.fromisoformat(stamp).timestamp(), raw
                 except (TypeError, ValueError):
@@ -1461,19 +1468,27 @@ class MeshtasticTool:
         """Count the steps that traffic already in the database shows.
 
         Runs once, in the background, the first time there are none: without
-        it a path could only be named from what is heard after the upgrade."""
+        it a path could only be named from what is heard after the upgrade.
+        Nothing is written until all of it has been read, so a reading cut
+        short by a shutdown or a crash is simply done again at the next start."""
         started = time.time()
         paths = 0
+        book = self.path_solver.book
+        book.holding = True
         try:
             for raw in self.db_handler.iter_recent_meshcore_raw(max_rows):
+                if self._closing.is_set():
+                    return
                 size = path_hash_size(raw)
                 if size < 2 or not raw.get('path') or not is_travelled(raw):
                     continue
                 paths += 1
                 self.path_solver.learn(raw.get('path'), size)
-            self.path_solver.book.flush()
+            book.holding = False
+            book.flush()
         except Exception as e:
             logger.warning(f"Path steps backfill stopped: {e}")
+            return
         note = logger.info if paths else logger.debug
         note(f"Path links: read {paths} fully named paths from history, "
                     f"{len(self.path_solver.book)} links known ({time.time() - started:.1f}s)")
@@ -1592,6 +1607,15 @@ class MeshtasticTool:
             self.route_analyzer.flush()
         except Exception as e:
             logger.error(f"Error flushing route analyzer: {e}")
+
+        # Whatever is still reading stored history stops before the database
+        # goes: a connection must not be closed under a thread that is using it.
+        try:
+            self._closing.set()
+            if self._history is not threading.current_thread():
+                self._history.join(timeout=15)
+        except Exception as e:
+            logger.debug(f"Error stopping the history reader: {e}")
 
         try:
             self.path_solver.book.flush()
