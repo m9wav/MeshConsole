@@ -1538,16 +1538,83 @@ class TestNewEndpoints:
         [node] = [n for n in client.get('/nodes').get_json()['nodes'] if n['id'] == '!11112222']
         announced, newest = rows[4]['timestamp'], rows[5]['timestamp']      # NODEINFO, then TELEMETRY
         assert node['lastSeen'] == newest and newest > announced
-        # a node silent for longer than the window keeps the time it last announced itself
-        old = _packet('!55556666', '^all', 'NODEINFO_APP', 60 * 30,
-                      raw={'decoded': {'user': {'longName': 'Sleeper', 'shortName': 'SLP'}}})
-        db.log_packet(old)
-        db.log_packet(_packet('!55556666', '^all', 'TELEMETRY_APP', 60 * 26))
-        _, _, client = make(db)
-        [sleeper] = [n for n in client.get('/nodes').get_json()['nodes'] if n['id'] == '!55556666']
-        assert sleeper['lastSeen'] == old['timestamp']
         # and the backend filter still applies
         assert [n['id'] for n in client.get('/nodes?backend=meshcore').get_json()['nodes']] == []
+
+    DAY = 24 * 60
+
+    def _quiet(self, db, node_id, announced_days, heard_days, name='Sleeper'):
+        """A node that announced itself once, and sent something else since."""
+        announced = _packet(node_id, '^all', 'NODEINFO_APP', announced_days * self.DAY,
+                            raw={'decoded': {'user': {'longName': name, 'shortName': name[:3].upper()}}})
+        heard = _packet(node_id, '^all', 'TELEMETRY_APP', heard_days * self.DAY)
+        db.log_packet(announced)
+        db.log_packet(heard)
+        return announced['timestamp'], heard['timestamp']
+
+    @staticmethod
+    def _last_seen(client, query=''):
+        return {n['id']: n['lastSeen'] for n in client.get('/nodes' + query).get_json()['nodes']}
+
+    def test_last_seen_counts_every_packet_for_as_long_as_a_node_is_listed(self, tmp_db):
+        # Announced itself six weeks ago and reported telemetry a fortnight ago: heard a fortnight ago.
+        # By its announcement alone it would be left out of every list as silent for thirty days.
+        _, fortnight = self._quiet(tmp_db, '!55556666', 42, 14)
+        # Silent for longer than nodes are listed for: it keeps the time it last announced itself.
+        announced, _ = self._quiet(tmp_db, '!77778888', 60, 45, name='Gone')
+        _, _, client = make(tmp_db)
+        body = client.get('/nodes').get_json()
+        assert body['hide_after_days'] == 30
+        seen = {n['id']: n['lastSeen'] for n in body['nodes']}
+        assert seen['!55556666'] == fortnight
+        assert seen['!77778888'] == announced
+
+    def test_every_node_is_returned_however_long_silent(self, tmp_db):
+        # Leaving a node out of the lists is the page's doing: names and senders are matched against all of them.
+        self._quiet(tmp_db, '!77778888', 400, 399, name='Gone')
+        _, _, client = make(tmp_db)
+        assert '!77778888' in self._last_seen(client)
+        assert client.get('/api/node/!77778888').status_code == 200
+
+    def test_how_long_a_node_is_listed_for_is_the_stations_choice(self, tmp_db):
+        _, heard = self._quiet(tmp_db, '!55556666', 80, 50)
+        for value, days in (('90', 90), ('0', 0), ('-4', 0), ('soon', 30), ('', 30)):
+            _, _, client = make(tmp_db, web_cfg={'hide_nodes_after_days': value})
+            assert client.get('/nodes').get_json()['hide_after_days'] == days, value
+        # A longer period reads further back for what was heard...
+        _, _, client = make(tmp_db, web_cfg={'hide_nodes_after_days': '90'})
+        assert self._last_seen(client)['!55556666'] == heard
+        # ...and with every node listed, the day within which a node is online or quiet is all that is read.
+        announced, _ = self._quiet(tmp_db, '!99990000', 3, 2, name='Dozer')
+        _, _, client = make(tmp_db, web_cfg={'hide_nodes_after_days': '0'})
+        assert self._last_seen(client)['!99990000'] == announced
+
+    def test_what_arrives_later_is_read_without_starting_again(self, tmp_db):
+        self._quiet(tmp_db, '!55556666', 42, 14)
+        _, _, client = make(tmp_db)
+        first = self._last_seen(client)['!55556666']
+        fresh = _packet('!55556666', '^all', 'TELEMETRY_APP', 1)
+        tmp_db.log_packet(fresh)
+        # Another answer of the same server (a different one is kept for each network): only the new packet is read.
+        later = self._last_seen(client, '?backend=meshtastic')
+        assert later['!55556666'] == fresh['timestamp'] > first
+
+    def test_a_repeater_seen_passing_packets_on_has_been_heard(self, tmp_db):
+        # Its own announcement was last heard in the spring, and routes go through it every day:
+        # it is not left out of the lists while paths are drawn through it.
+        for key, name in (('aa1100000000', 'Tor Relay'), ('bb2200000000', 'Moor Top')):
+            tmp_db.log_packet(_packet(f'mc:{key}', 'broadcast', 'NODEINFO', 200 * self.DAY, backend='meshcore',
+                                      raw={'adv_name': name, 'adv_key': key.ljust(64, '0')}))
+        _, _, client = make(tmp_db)
+        announced = self._last_seen(client)
+        seen, earlier = _ts(2 * self.DAY), _ts(5 * self.DAY)
+        # Tor Relay: named by three bytes.  Moor Top: by two, on one day only, which is too little to go by.
+        tmp_db.batch_upsert_relay_seen([('aa1100000000', seen, earlier, seen), ('bb2200000000', seen, '', '')])
+        _, _, client = make(tmp_db)
+        later = self._last_seen(client)
+        assert later['mc:aa1100000000'] == seen > announced['mc:aa1100000000']
+        assert later['mc:bb2200000000'] == announced['mc:bb2200000000']
+        assert 'mc:aa1100000000' not in self._last_seen(client, '?backend=meshtastic')
 
     def test_nodes_include_role(self, seeded):
         db, _ = seeded

@@ -64,6 +64,10 @@ from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
 from meshconsole.backbone import BUCKET, KEEP, Backbone
 from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash_size
+
+# Stored traffic is gone through this far back for repeaters seen relaying,
+# or as far as the station's period if that is longer.
+RELAY_HISTORY_DAYS = 90
 from meshconsole.regions import RegionBook
 from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
@@ -185,8 +189,10 @@ class MeshtasticTool:
         # Called with each packet as it arrives, after it is stored.
         self.packet_listeners: list = []
         self.route_analyzer = RouteAnalyzer(self.db_handler)
-        # Names the repeaters on a path from links seen on fully named paths.
-        self.path_solver = PathSolver(self.db_handler)
+        # Names the repeaters on a path from links seen on fully named paths,
+        # and knows which nodes are still about: heard or seen relaying
+        # within the station's period ([Web] hide_nodes_after_days).
+        self.path_solver = PathSolver(self.db_handler, keep_days=self.settings.hide_nodes_after_days)
         # Counts the packets each trunk between repeaters carries.
         self.backbone = Backbone(self.path_solver)
         # Set when shutting down: whatever is reading stored history stops.
@@ -194,7 +200,8 @@ class MeshtasticTool:
         self._history = threading.Thread(target=self._read_history, args=(self.db_handler.last_packet_rowid(),),
                                          name='path-history', daemon=True)
         self._history.start()
-        self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup)
+        self._route_decoder = RouteDecoder(self, build_lookup=self._call_build_route_lookup,
+                                           current=self.is_current_key)
         self._sse = SSEBroker(max_subscribers=self.settings.sse_max_clients)
 
         self._init_traceroute_state()
@@ -531,7 +538,7 @@ class MeshtasticTool:
                     logger.debug(f"Route learning failed: {e}")
                 try:
                     if is_travelled(raw):
-                        self.path_solver.learn(path_hex, hash_size)
+                        self.path_solver.learn(path_hex, hash_size, when=packet.timestamp)
                 except Exception as e:
                     logger.debug(f"Path step learning failed: {e}")
             if path_hex:
@@ -1543,8 +1550,21 @@ class MeshtasticTool:
         decoder = self.__dict__.get('_route_decoder')
         if decoder is None:
             decoder = self.__dict__['_route_decoder'] = RouteDecoder(
-                self, build_lookup=self._call_build_route_lookup)
+                self, build_lookup=self._call_build_route_lookup, current=self.is_current_key)
         return decoder
+
+    def is_current_key(self, key: str) -> bool:
+        """Whether the MeshCore node with this key (its first twelve
+        characters are enough) has been heard or seen relaying within the
+        station's period.  Always true when there is no period."""
+        solver = self.__dict__.get('path_solver')
+        return solver.is_current(key) if solver is not None else True
+
+    def current_floor(self) -> str:
+        """The time before which a sighting no longer counts, as stored
+        timestamps are written; empty when there is no period."""
+        solver = self.__dict__.get('path_solver')
+        return solver.floor if solver is not None else ''
 
     def _call_build_route_lookup(self, hash_size: int):
         # Looked up on every call so the method can be wrapped/replaced.
@@ -1581,6 +1601,11 @@ class MeshtasticTool:
             self._backfill_path_steps()
         if self._closing.is_set():
             return
+        read = self.path_solver.relays_read
+        if read is None or read < self.path_solver.keep_days:
+            self._backfill_relays(upto)
+        if self._closing.is_set():
+            return
         started = time.time()
         since = (datetime.now() - timedelta(seconds=BUCKET * KEEP)).isoformat()
 
@@ -1600,6 +1625,33 @@ class MeshtasticTool:
             return
         if read:
             logger.info(f"Backbone: read the last day's {read} packets ({time.time() - started:.1f}s)")
+
+    def _backfill_relays(self, upto: int) -> None:
+        """Note when each repeater was last seen passing packets on, from
+        traffic already in the database.
+
+        Runs once in the background, and again only if the station's period
+        is made longer than what was read.  Until it has finished every known
+        node is offered as a hop, as before; a reading cut short is done
+        again at the next start."""
+        started = time.time()
+        days = max(float(self.path_solver.keep_days), RELAY_HISTORY_DAYS)
+        since = (datetime.now() - timedelta(days=days)).isoformat()
+        named = 0
+        try:
+            for stamp, raw in self.db_handler.iter_meshcore_raw_since(since, upto):
+                if self._closing.is_set():
+                    return
+                size = path_hash_size(raw)
+                if size < 2 or not raw.get('path') or not is_travelled(raw):
+                    continue
+                named += self.path_solver.note_relays(raw.get('path'), size, stamp)
+            self.path_solver.flush_relays(read=days)
+        except Exception as e:
+            logger.warning(f"Reading relay sightings from history stopped: {e}")
+            return
+        logger.info(f"Relays: {len(self.path_solver.relayed())} repeaters seen passing packets on "
+                    f"in the last {days:g} days ({time.time() - started:.1f}s)")
 
     def _backfill_path_steps(self, max_rows: int = 600000) -> None:
         """Count the steps that traffic already in the database shows.
@@ -1756,6 +1808,7 @@ class MeshtasticTool:
 
         try:
             self.path_solver.book.flush()
+            self.path_solver.flush_relays()
         except Exception as e:
             logger.error(f"Error saving path links: {e}")
 

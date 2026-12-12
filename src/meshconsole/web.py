@@ -45,6 +45,7 @@ from functools import wraps
 from flask import Flask, render_template, jsonify, Response, request, session
 from flask.sessions import SecureCookieSessionInterface
 
+from meshconsole.config import node_list_days
 from meshconsole.database import (
     PLACEHOLDER_NODE_IDS, decode_raw_packet, is_dm_packet as _db_is_dm_packet, _TEXT_PORTS as _DM_TEXT_PORTS,
 )
@@ -90,6 +91,8 @@ SAID_DAYS = 30                  # how far back "last spoke on a channel" is read
 SAID_EVERY_SECONDS = 20         # ...and how often what has arrived since is added
 SAID_REREAD_HOURS = 2           # each reading goes back this far, so a clock set back loses nothing
 REMEMBER_EVERY_SECONDS = 600    # how often names that were only mentioned again are stored
+HEARD_HOURS = 25                # "last heard" covers at least the day a list calls a node online or quiet in
+HEARD_REREAD_HOURS = 2          # each later reading goes back this far, so a clock set back loses nothing
 _VALID_BACKENDS = ('meshtastic', 'meshcore')
 _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 
@@ -953,8 +956,18 @@ def create_app(orchestrator):
         """The same for channel chat that is read from group packets."""
         return getattr(db, 'group_generation', 0)
 
-    # Names the repeaters on a MeshCore path (see path_solver).
-    path_solver = getattr(orchestrator, 'path_solver', None) or PathSolver(db)
+    # A node neither heard nor seen relaying for this many days is left out
+    # of the site: the lists it draws (Nodes, the Topology map, search, the
+    # counts) and the names given to the hops of a route (0 keeps every node).
+    # Nothing is removed from the database, and /nodes goes on returning every
+    # node, because names and senders are matched against all of them; the
+    # page is told the period and leaves the others out.
+    hide_nodes_after_days = node_list_days(cfg('Web', 'hide_nodes_after_days', ''))
+
+    # Names the repeaters on a MeshCore path (see path_solver), and knows
+    # which of them have been seen passing packets on lately.
+    path_solver = (getattr(orchestrator, 'path_solver', None)
+                   or PathSolver(db, keep_days=hide_nodes_after_days))
     # Counts the packets each trunk between repeaters carries (see backbone).
     backbone = getattr(orchestrator, 'backbone', None) or Backbone(path_solver)
     # The region names this station knows (see regions).
@@ -1904,24 +1917,28 @@ def create_app(orchestrator):
 
     # ── Nodes ─────────────────────────────────────────────────
 
-    def _recently_heard(backend=None, hours=25) -> dict:
+    # "Last heard" is read back as far as a node stays listed (see
+    # hide_nodes_after_days above), and never less than a day.
+    heard_hours = max(HEARD_HOURS, hide_nodes_after_days * 24 + 1)
+    said_days = max(SAID_DAYS, hide_nodes_after_days)
+    heard_lock = threading.Lock()
+    heard_state = {'read': None, 'times': {}}
+
+    def _recently_heard() -> dict:
         """``{node_id: newest packet timestamp}`` for senders heard lately.
 
-        Bounded to a recent window so it reads only that slice of the
-        timestamp index, however large the packet log is; the window covers
-        the 24 hours within which the UI calls a node online or quiet.
-        """
+        Lately is the period a node stays listed for, and never less than the
+        24 hours within which the UI calls a node online or quiet: a node that
+        sends telemetry or messages but seldom announces itself has been
+        heard, and must not be taken for a silent one.  The first reading
+        covers the whole period from the timestamp index, however large the
+        packet log is (a month of a busy log is a fraction of a second);
+        after that only what has arrived since is read."""
         # Without the hint SQLite walks the whole from_id index to satisfy the
-        # GROUP BY (seconds on a large log); the time index reads one day.
-        sql = ('SELECT from_id, MAX(timestamp) FROM packets {hint} '
-               'WHERE timestamp >= ?')
-        params = [(datetime.now() - timedelta(hours=hours)).isoformat()]
-        if backend:
-            sql += ' AND backend = ?'
-            params.append(backend)
-        sql += ' GROUP BY from_id'
+        # GROUP BY (seconds on a large log); the time index reads the period.
+        sql = 'SELECT from_id, MAX(timestamp) FROM packets {hint} WHERE timestamp >= ? GROUP BY from_id'
 
-        def run(statement):
+        def run(statement, params):
             reader = getattr(db, '_reader', None)
             if reader:
                 with reader() as cur:
@@ -1931,22 +1948,34 @@ def create_app(orchestrator):
                 db.cursor.execute(statement, params)
                 return db.cursor.fetchall()
 
-        try:
+        with heard_lock:
+            clock = datetime.now()
+            floor = (clock - timedelta(hours=heard_hours)).isoformat()
+            last = heard_state['read']
+            since = max(floor, (last - timedelta(hours=HEARD_REREAD_HOURS)).isoformat()) if last else floor
+            times = heard_state['times']
             try:
-                rows = run(sql.format(hint='' if backend else 'INDEXED BY idx_packets_timestamp'))
-            except sqlite3.OperationalError:
-                rows = run(sql.format(hint=''))
-        except Exception as e:
-            logger.debug(f"Last-heard lookup failed: {e}")
-            return {}
-        return {r[0]: r[1] for r in rows if r[0] and r[1]}
+                try:
+                    rows = run(sql.format(hint='INDEXED BY idx_packets_timestamp'), [since])
+                except sqlite3.OperationalError:
+                    rows = run(sql.format(hint=''), [since])
+            except Exception as e:
+                logger.debug(f"Last-heard lookup failed: {e}")
+                return {node_id: when for node_id, when in times.items() if when >= floor}
+            for node_id, when in rows:
+                if node_id and when and when > times.get(node_id, ''):
+                    times[node_id] = when
+            for node_id in [node_id for node_id, when in times.items() if when < floor]:
+                del times[node_id]
+            heard_state['read'] = clock
+            return dict(times)
 
     said_lock = threading.Lock()
     said_state = {'at': None, 'read': None, 'book': None, 'names': {}}
 
     def _last_said() -> dict:
         """``{sender name: when a channel message under it was last heard}``
-        over the last ``SAID_DAYS`` days.
+        for as long as a node stays listed, and at least ``SAID_DAYS`` days.
 
         A MeshCore channel message names its sender in its text only, never by
         key.  Those delivered on the radios' own channels are stored under
@@ -1960,7 +1989,7 @@ def create_app(orchestrator):
                 return dict(said_state['names'])
             learn_channel_names()
             clock = datetime.now()
-            floor = (clock - timedelta(days=SAID_DAYS)).isoformat()
+            floor = (clock - timedelta(days=said_days)).isoformat()
             last = said_state['read']
             since = max(floor, (last - timedelta(hours=SAID_REREAD_HOURS)).isoformat()) if last else floor
             # A channel name learned since makes packets already kept readable.
@@ -2056,10 +2085,26 @@ def create_app(orchestrator):
             # "Last heard" means any packet, not only the last announcement: a
             # node that reports telemetry every few minutes but announces itself
             # every few hours is online, not quiet.
-            for node_id, heard in _recently_heard(backend_filter).items():
+            for node_id, heard in _recently_heard().items():
                 node = nodes_by_id.get(node_id)
                 if node is not None and heard > (node.get('lastSeen') or ''):
                     node['lastSeen'] = heard
+
+            # A repeater at work is seen passing packets on far more often
+            # than its own announcements are heard, and some are never heard
+            # here at all.  Being named on a path is being seen (path_solver
+            # says how sure a sighting has to be), so it is not left out of
+            # the lists while routes are being drawn through it.
+            if backend_filter in (None, '', 'meshcore'):
+                try:
+                    relayed = path_solver.relayed()
+                except Exception as e:
+                    logger.debug(f"Relay sightings unavailable: {e}")
+                    relayed = {}
+                for key, when in relayed.items():
+                    node = nodes_by_id.get(f'mc:{key}')
+                    if node is not None and when > (node.get('lastSeen') or ''):
+                        node['lastSeen'] = when
 
             # A MeshCore channel message names its sender but carries no key.
             # Where one node alone goes by that name, hearing the message is
@@ -2091,7 +2136,7 @@ def create_app(orchestrator):
                     continue        # packet-hash artefacts
                 valid_nodes.append(node)
 
-            body = dumps({'nodes': valid_nodes})
+            body = dumps({'nodes': valid_nodes, 'hide_after_days': hide_nodes_after_days})
             cache.set(cache_key, body)
             return json_response(body)
         except Exception as e:

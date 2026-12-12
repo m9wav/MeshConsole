@@ -1,4 +1,8 @@
-/* Nodes view: sortable, searchable, virtualised node table. */
+/* Nodes view: sortable, searchable, virtualised node table.
+ *
+ * It lists the nodes heard within the period the server sets (30 days unless the
+ * station says otherwise). The others are still known and still open from a packet
+ * or message of their own; a search that only they match says so. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { backendBadge } from '../lib/packets.js';
@@ -43,13 +47,20 @@ function createRow(n) {
         </div>`);
 }
 
+/** Whether a node is in the network chosen and fits the search (q: lower case). */
+function fits(n, q) {
+    if (params.net && n.backend !== params.net) return false;
+    return !q || n.name.toLowerCase().includes(q) || n.id.toLowerCase().includes(q) || n.shortName.toLowerCase().includes(q) || n.hwModel.toLowerCase().includes(q);
+}
+
+const days = (n) => `${n} day${n === 1 ? '' : 's'}`;
+
 function compute() {
-    const all = ctx.nodes.all;
+    const all = ctx.nodes.listed;
     const q = params.q.trim().toLowerCase();
     const counts = { online: 0, stale: 0, offline: 0 };
     let list = all.filter((n) => {
-        if (params.net && n.backend !== params.net) return false;
-        if (q && !(n.name.toLowerCase().includes(q) || n.id.toLowerCase().includes(q) || n.shortName.toLowerCase().includes(q) || n.hwModel.toLowerCase().includes(q))) return false;
+        if (!fits(n, q)) return false;
         const st = nodeState(n.lastSeen);
         counts[st]++;
         return !params.state || st === params.state;
@@ -80,8 +91,11 @@ function render() {
     const counts = compute();
     vlist.setItems(view);
     vlist.invalidate();
-    const total = ctx.nodes.all.length;
-    els.count.textContent = view.length === total ? `${total.toLocaleString()} nodes` : `${view.length.toLocaleString()} of ${total.toLocaleString()} nodes`;
+    const total = ctx.nodes.listed.length;
+    const period = ctx.nodes.hideAfterDays;
+    els.count.textContent = view.length === total
+        ? `${total.toLocaleString()} node${total === 1 ? '' : 's'}${period ? ` heard in the last ${days(period)}` : ''}`
+        : `${view.length.toLocaleString()} of ${total.toLocaleString()} nodes`;
     els.grid.setAttribute('aria-rowcount', String(view.length));
 
     // header sort state
@@ -102,9 +116,24 @@ function render() {
     els.state.hidden = !empty;
     els.grid.hidden = empty;
     if (empty) {
+        // A node that has gone quiet is not listed, so a search for it finds nothing: say it is known, and why it is not here.
+        const q = params.q.trim().toLowerCase();
+        const anyListed = counts.online + counts.stale + counts.offline > 0;
+        const quiet = period && q && !anyListed ? ctx.nodes.all.filter((n) => !ctx.nodes.isListed(n.lastSeen) && fits(n, q)).length : 0;
+        const known = ctx.nodes.all.length;
         setHTML(els.state, total
-            ? ctx.ui.emptyState({ icon: 'search', title: 'No nodes match', text: 'Nothing fits this search and filter combination.', action: 'Clear filters', actionAttr: 'data-clear' })
-            : ctx.ui.emptyState({ icon: 'users', title: 'No nodes heard yet', text: 'Nodes appear here once a radio hears their node info or advert.' }));
+            ? ctx.ui.emptyState({
+                icon: 'search', title: 'No nodes match',
+                text: quiet
+                    ? (quiet === 1
+                        ? `One node fits this search, but it has not been heard for ${days(period)}, so it is not listed.`
+                        : `${quiet.toLocaleString()} nodes fit this search, but none has been heard for ${days(period)}, so they are not listed.`)
+                    : 'Nothing fits this search and filter combination.',
+                action: 'Clear filters', actionAttr: 'data-clear',
+            })
+            : period && known
+                ? ctx.ui.emptyState({ icon: 'users', title: `No nodes heard in the last ${days(period)}`, text: 'A node is listed again as soon as a radio hears it.' })
+                : ctx.ui.emptyState({ icon: 'users', title: 'No nodes heard yet', text: 'Nodes appear here once a radio hears their node info or advert.' }));
     }
 }
 

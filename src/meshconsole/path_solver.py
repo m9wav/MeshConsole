@@ -22,6 +22,25 @@ hops in ten and was right for 99 in 100 of those; with a third of the
 repeaters hidden it named four in ten and was right for 98 in 100.  The rule
 before it, which named a hop wherever any link joined it to its neighbour,
 was right for 90 to 95 in 100 and for as few as 77 with repeaters hidden.
+
+Who is still there
+------------------
+A station that has run for a year knows thousands of nodes that have gone.
+A solver given ``keep_days`` offers as a one-byte hop only the nodes that are
+*current*: heard announcing themselves within that many days, or seen passing
+packets on within them.  The second matters as much as the first.  On one
+station one hop in seven of a week's traffic went through a repeater whose
+own announcements had not been heard for a month, and leaving those out named
+78 hops in 100 where 91 had been named; counting them, as many hops were
+named as from every node ever heard, and no more names were wrong.
+
+A repeater is seen passing a packet on when a path names it by two or three
+bytes that no other known node shares.  Three bytes are taken at their word.
+Two are not: a repeater this station has never heard announce itself shares
+its two bytes with some known node one time in ten, and the same station saw
+1,500 such hashes in a month.  So two bytes count only once the node has been
+seen on two different days in the period, which four in five of those chance
+matches are not.
 """
 
 from __future__ import annotations
@@ -40,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 MAX_PATH_BYTES = 64                 # the longest path a packet can carry
 STATION = '@station'                # the far end of a step to the radio that heard the packet
+RELAYS_READ = '@read'               # in the relay sightings: stored traffic has been gone through
 
 SURE = 0.9                          # how likely a repeater has to be before a hop is given its name
 UNSEEN = 0.2                        # share of hops made by repeaters never seen on a named path
@@ -237,14 +257,18 @@ class PathSolver:
     """Names the hops of a path from the steps counted in a :class:`LinkBook`.
 
     ``nodes`` is a callable returning the known MeshCore nodes as dicts with
-    ``full_key``, ``name``, ``lat``, ``lon`` and ``has_gps``; it is read
-    again every few minutes."""
+    ``full_key``, ``name``, ``lat``, ``lon``, ``has_gps`` and ``last_seen``
+    (when the node was last heard announcing itself); it is read again every
+    few minutes.  ``keep_days``: a node neither heard nor seen relaying for
+    that long is not offered as a hop (see :meth:`is_current`); 0 offers
+    every known node."""
 
     NODES_TTL = 300
     REMEMBER = 30000            # answers kept by named_keys()
     REMEMBER_SECONDS = 86400    # and for how long each is used
+    RELAYS_FLUSH_AT = 200       # relay sightings written once this many repeaters have newer ones
 
-    def __init__(self, db_handler=None, nodes=None, clock=time.time):
+    def __init__(self, db_handler=None, nodes=None, clock=time.time, keep_days: float = 0):
         self._db = db_handler
         self._nodes = nodes or (lambda: db_handler.fetch_nodes_live(backend='meshcore'))
         self.book = LinkBook(db_handler)
@@ -255,6 +279,31 @@ class PathSolver:
         self._clock = clock
         self._named: OrderedDict = OrderedDict()                    # (path, size) -> (keys, when asked)
         self._named_lock = threading.Lock()
+        self.keep_days = max(0.0, float(keep_days or 0))
+        self._floor = ''                                            # heard or seen before this: no longer current
+        # key -> [newest sighting, newest on an earlier day than that, newest by three bytes]
+        self._relays: dict[str, list] = {}
+        self._relays_new: set[str] = set()                          # the ones not written yet
+        self._relays_lock = threading.Lock()
+        # Days of stored traffic gone through for sightings; None: not yet,
+        # and until then every known node is offered, as before there was a
+        # period at all.  A solver with nowhere to keep them has nothing to read.
+        self.relays_read = None
+        loader = getattr(db_handler, 'load_relay_seen', None)
+        if loader is None:
+            self.relays_read = 0.0
+        else:
+            try:
+                for key, last, before, wide in loader():
+                    if key == RELAYS_READ:
+                        try:
+                            self.relays_read = float(before or 0)
+                        except ValueError:
+                            self.relays_read = 0.0
+                    elif key:
+                        self._relays[key] = [last or '', before or '', wide or '']
+            except Exception as e:
+                logger.warning(f"Relay sightings could not be loaded: {e}")
 
     # ── known nodes ─────────────────────────────────────────
 
@@ -277,17 +326,28 @@ class PathSolver:
                 lat, lon = row.get('lat'), row.get('lon')
                 placed = bool(row.get('has_gps')) and usable(lat, lon)
                 node = {'key': key, 'name': row.get('name') or '',
-                        'pos': (float(lat), float(lon)) if placed else None}
+                        'pos': (float(lat), float(lon)) if placed else None,
+                        'heard': str(row.get('last_seen') or '')}
                 if key in by_key:
                     continue
                 by_key[key] = node
                 for width in (2, 4, 6):
                     by_prefix.setdefault(key[:width], []).append(node)
             self._by_key, self._by_prefix, self._built = by_key, by_prefix, now
+            self._floor = (datetime.fromtimestamp(self._clock() - self.keep_days * 86400).isoformat()
+                           if self.keep_days and self.relays_read is not None else '')
+        self.flush_relays()
 
     def refresh(self) -> None:
         """Read the known nodes again on the next use."""
         self._built = 0.0
+
+    @property
+    def floor(self) -> str:
+        """The time before which a sighting no longer makes a node current,
+        as stored timestamps are written; empty when every node is."""
+        self._index()
+        return self._floor
 
     def node(self, key: str):
         """``{'key', 'name', 'pos'}`` of a known node by the first twelve
@@ -302,21 +362,153 @@ class PathSolver:
 
     # ── learning ────────────────────────────────────────────
 
-    def learn(self, path_hex, size: int) -> int:
-        """Learn the steps a path shows.  Only a path that names its hops by
-        two or three bytes can teach anything, and only where a hop matches
-        exactly one known node."""
+    def _named_outright(self, path_hex, size: int) -> list:
+        """The key at each hop of a path that names its hops by two or three
+        bytes, ``None`` where a hash does not match exactly one known node.
+        Empty for a path that names nobody."""
         if int(size or 1) < 2:
-            return 0
+            return []
         hashes = split_path(path_hex, size)
         if not hashes:
-            return 0
+            return []
         self._index()
         keys = []
         for h in hashes:
             found = self._by_prefix.get(h, ())
             keys.append(found[0]['key'] if len(found) == 1 else None)
+        return keys
+
+    def learn(self, path_hex, size: int, when: str | None = None) -> int:
+        """Learn the steps a path shows.  Only a path that names its hops by
+        two or three bytes can teach anything, and only where a hop matches
+        exactly one known node.  ``when``, the time the packet was heard,
+        also notes each repeater it names as seen passing a packet on then."""
+        keys = self._named_outright(path_hex, size)
+        if not keys:
+            return 0
+        if when:
+            self._note_relays(keys, str(when), size)
         return self.book.learn(keys)
+
+    # ── who is still there ──────────────────────────────────
+
+    def note_relays(self, path_hex, size: int, when: str) -> int:
+        """Note the repeaters a path names as seen passing a packet on at
+        ``when``, without counting its steps again: for stored traffic whose
+        steps are already known.  Returns how many it named."""
+        keys = [k for k in self._named_outright(path_hex, size) if k]
+        if keys and when:
+            self._note_relays(keys, str(when), size)
+        return len(keys)
+
+    def _note_relays(self, keys, when: str, size: int = 2) -> None:
+        wide = int(size or 1) >= 3
+        day = when[:10]
+        batch = None
+        with self._relays_lock:
+            for key in keys:
+                if not key:
+                    continue
+                seen = self._relays.get(key)
+                if seen is None:
+                    seen = self._relays[key] = ['', '', '']
+                changed = False
+                if day > seen[0][:10]:
+                    seen[1], seen[0] = seen[0], when
+                    changed = True
+                elif when > seen[0]:
+                    seen[0] = when
+                    changed = True
+                elif day < seen[0][:10] and when > seen[1]:
+                    seen[1] = when
+                    changed = True
+                if wide and when > seen[2]:
+                    seen[2] = when
+                    changed = True
+                if changed:
+                    self._relays_new.add(key)
+            if len(self._relays_new) >= self.RELAYS_FLUSH_AT:
+                batch = self._take_relays()
+        if batch:
+            self._write_relays(batch)
+
+    def _take_relays(self) -> list:
+        """The rows not written yet.  The caller holds the lock."""
+        rows = [(key, *self._relays[key]) for key in self._relays_new]
+        self._relays_new = set()
+        return rows
+
+    def flush_relays(self, read: float | None = None) -> None:
+        """Write the sightings not written yet.  ``read``: so many days of
+        stored traffic have now been gone through for them, which is noted
+        so that it is not done again, and from now on only current nodes
+        are offered as hops."""
+        with self._relays_lock:
+            batch = self._take_relays()
+        if read is not None:
+            batch.append((RELAYS_READ, datetime.fromtimestamp(self._clock()).isoformat(), f'{float(read):g}', ''))
+        if batch:
+            self._write_relays(batch)
+        if read is not None:
+            self.relays_read = float(read)
+            self.forget()
+
+    def forget(self) -> None:
+        """Drop what is remembered, so the next question is worked out again."""
+        with self._lock:
+            self._built = 0.0
+        with self._named_lock:
+            self._named.clear()
+
+    def _write_relays(self, batch: list) -> None:
+        writer = getattr(self._db, 'batch_upsert_relay_seen', None)
+        if not writer:
+            return
+        try:
+            writer(batch)
+        except Exception as e:
+            logger.error(f"Relay sightings could not be saved: {e}")
+
+    @staticmethod
+    def _relaying(seen, floor: str):
+        """When a node with these sightings was last seen passing packets on,
+        or ``None`` if what there is since ``floor`` is too little to go by:
+        three bytes once, or two bytes on two different days."""
+        if not seen:
+            return None
+        last, before, wide = seen
+        if before and before >= floor and last >= floor:
+            return last
+        if wide and wide >= floor:
+            return last
+        return None
+
+    def relayed(self) -> dict:
+        """``{key: when}`` for every node seen passing packets on within the
+        period (ever, when there is none), by the first twelve characters of
+        its key."""
+        self._index()
+        floor = self._floor
+        with self._relays_lock:
+            found = {key: self._relaying(seen, floor) for key, seen in self._relays.items()}
+        return {key: when for key, when in found.items() if when}
+
+    def _current(self, node: dict) -> bool:
+        floor = self._floor
+        return (not floor or node['heard'] >= floor
+                or self._relaying(self._relays.get(node['key']), floor) is not None)
+
+    def is_current(self, key: str) -> bool:
+        """Whether a node is still part of the mesh as this station sees it:
+        heard announcing itself, or seen passing packets on, within
+        ``keep_days``.  Every node is, when no period is set.  So is a node
+        this solver does not know: one heard for the first time a moment
+        ago, or one only the radio's own table holds."""
+        self._index()
+        if not self._floor:
+            return True
+        node = self._by_key.get(str(key or '').lower()[:12])
+        return node is None or self._current(node)
 
     # ── solving ─────────────────────────────────────────────
 
@@ -382,14 +574,19 @@ class PathSolver:
         # Who each hop could be: the one node a long hash names, or else every
         # known repeater with that hash that has been seen on a named path,
         # and "somebody never seen on one" (None).
-        layers, sharing, unseen = [], [], []
+        layers, sharing, unseen, outright = [], [], [], []
+        current = self._current
         for h in hashes:
             found = self._by_prefix.get(h, [])
-            sharing.append(found)
             unseen.append(UNSEEN / 256.0 ** (len(h) // 2))
-            if len(h) > 2 and len(found) == 1:
+            outright.append(len(h) > 2 and len(found) == 1)
+            if outright[-1]:
+                # Named outright, and so at work now, whenever it was last heard.
+                sharing.append(found)
                 layers.append([found[0]['key']])
             else:
+                found = [n for n in found if current(n)] if self._floor else found
+                sharing.append(found)
                 layers.append([n['key'] for n in found if book.knows(n['key'])] + [None])
 
         # Two passes, each hop weighing its candidates by the hops on one side
@@ -416,7 +613,7 @@ class PathSolver:
             scale = sum(odds) or 1.0
             ranked = sorted(((p / scale, key) for p, key in zip(odds, layers[i]) if key), reverse=True)
             how, key = 'unknown', None
-            if len(h) > 2 and len(sharing[i]) == 1:
+            if outright[i]:
                 how, key = 'certain', layers[i][0]
             elif ranked and ranked[0][0] >= SURE:
                 best = ranked[0][1]

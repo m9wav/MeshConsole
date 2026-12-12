@@ -1,6 +1,10 @@
-/* Topology → Map: every node with a known position on a Leaflet canvas map,
+/* Topology → Map: the nodes with a known position on a Leaflet canvas map,
  * grid-clustered at low zoom, with volume-weighted links between repeaters and
  * live packet trails from the event stream.
+ *
+ * A node not heard for as long as the node list leaves it out for (30 days
+ * unless the station says otherwise) is not drawn here either; this station's
+ * own radios always are.
  *
  * Hash params (all optional): ll=<lat>,<lon>  z=<zoom>  net=meshtastic|meshcore
  *                             age=1h|24h|7d   links=0   sel=<node id> */
@@ -30,7 +34,7 @@ let cleanups = [];
 let els = {};
 let dead = true;
 
-let allNodes = [];              // every node with a valid position
+let allNodes = [];              // every node drawn: a valid position, and heard within the period nodes are listed for
 let byId = new Map();
 let graph = { nodes: [], links: [] };
 let links = [];                 // drawable links: {a, b, count, km, trunk, norm, line}
@@ -509,27 +513,48 @@ function addTrail(evt) {
 
 /* ── data ──────────────────────────────────────────────────────────────── */
 
+let positioned = 0;             // nodes the server gave a position for, drawn or not
+
 function ingest(mapData, graphData) {
     const list = Array.isArray(mapData && mapData.nodes) ? mapData.nodes : [];
     allNodes = [];
     byId = new Map();
+    positioned = 0;
     for (const raw of list) {
         const lat = Number(raw.lat);
         const lon = Number(raw.lon);
         const id = raw.id === null || raw.id === undefined ? '' : String(raw.id);
         if (!id || !validCoord(lat, lon) || byId.has(id)) continue;
+        positioned++;
+        // When a node was last heard is the node list's answer, which counts every packet of
+        // its own; the time that came with the position stands where it is the newer.
+        const known = ctx.nodes.get(id);
+        const heard = known && tsMs(known.lastSeen) > tsMs(raw.last_seen) ? known.lastSeen : raw.last_seen || null;
+        const isLocal = !!raw.is_local;
+        if (!isLocal && !ctx.nodes.isListed(heard)) continue;
         const n = {
             id, lat, lon,
             name: String(raw.name || id),
             backend: raw.backend === 'meshcore' ? 'meshcore' : 'meshtastic',
-            lastSeen: raw.last_seen || null,
-            ts: tsMs(raw.last_seen),
-            isLocal: !!raw.is_local,
+            lastSeen: heard,
+            ts: tsMs(heard),
+            isLocal,
         };
         allNodes.push(n);
         byId.set(id, n);
     }
     if (graphData) graph = { nodes: graphData.nodes || [], links: graphData.links || [] };
+    syncAges();
+}
+
+/** "Any time" reaches as far back as nodes are drawn for, and says so; a choice no shorter than that adds nothing. */
+function syncAges() {
+    if (!els.age) return;
+    const days = ctx.nodes.hideAfterDays;
+    for (const opt of els.age.options) {
+        if (!opt.value) opt.textContent = days ? `Last ${days} day${days === 1 ? '' : 's'}` : 'Heard any time';
+        else opt.hidden = opt.disabled = !!days && AGES[opt.value] >= days * 86400e3 && opt.value !== filters.age;
+    }
 }
 
 function redraw() {
@@ -548,7 +573,11 @@ async function load({ initial = false } = {}) {
         // Nodes paint as soon as they arrive; the (slower) link query fills in afterwards.
         const linksReq = ctx.api.get('/mesh-graph', { params: { max_nodes: 200, min_count: 2 }, stream: 'topo-map-links' })
             .catch((e) => (ctx.api.isAbort(e) ? null : { nodes: [], links: [] }));
-        const mapData = await ctx.api.get('/network-map-data', { stream: 'topo-map' });
+        // The node list comes too: it says when each node was last heard, and how long a silent one is drawn for.
+        const [mapData] = await Promise.all([
+            ctx.api.get('/network-map-data', { stream: 'topo-map' }),
+            ctx.nodes.load().catch(() => []),
+        ]);
         const graphData = graph;
         linksReq.then((g) => {
             if (dead || !g || !map) return;
@@ -561,10 +590,12 @@ async function load({ initial = false } = {}) {
         if (selected && !byId.has(selected)) { selected = null; if (popup) { popup.off('remove'); map.closePopup(popup); popup = null; } }
         if (!allNodes.length) {
             redraw();
-            showOverlay(ctx.ui.emptyState({
-                icon: 'map-pin', title: 'No positions yet',
-                text: 'Nodes appear here once they report a location — Meshtastic position packets or MeshCore adverts with coordinates.',
-            }));
+            const days = ctx.nodes.hideAfterDays;
+            showOverlay(ctx.ui.emptyState(positioned && days
+                ? { icon: 'map-pin', title: `No node with a position heard in the last ${days} day${days === 1 ? '' : 's'}`,
+                    text: 'A node is drawn again as soon as a radio hears it.' }
+                : { icon: 'map-pin', title: 'No positions yet',
+                    text: 'Nodes appear here once they report a location — Meshtastic position packets or MeshCore adverts with coordinates.' }));
             return;
         }
         showOverlay(null);

@@ -409,6 +409,21 @@ class DatabaseHandler:
             ''')
             self.cursor.execute('DROP TABLE IF EXISTS path_links')
 
+            # When each repeater was last seen passing a packet on: named on
+            # a path by two or three bytes that no other known node shares
+            # (see path_solver).  ``before`` is the newest sighting on an
+            # earlier day than ``last_seen``; ``wide`` the newest by three
+            # bytes.  A repeater at work is seen this way far more often than
+            # its own announcements are heard.
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS relay_seen (
+                    key TEXT PRIMARY KEY,
+                    last_seen TEXT,
+                    before TEXT,
+                    wide TEXT
+                )
+            ''')
+
             # What nearby repeaters answered when asked which regions they
             # pass on (see meshconsole.regions), one row for each repeater and
             # station radio that asked; and when each radio last asked.
@@ -1923,6 +1938,19 @@ class DatabaseHandler:
             except sqlite3.Error as e:
                 logger.error(f"Failed to upsert route adjacency: {e}")
 
+    def load_adjacency_since(self, since: str) -> list[tuple[str, str, int]]:
+        """``(node hash, neighbour hash, times seen)`` for every pair of hop
+        hashes seen next to each other since ``since``."""
+        try:
+            with self._reader() as cur:
+                cur.execute(
+                    'SELECT node_hash, neighbor_hash, SUM(count) FROM route_adjacency '
+                    'WHERE last_seen >= ? GROUP BY node_hash, neighbor_hash', (since,))
+                return cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load recent route adjacency: {e}")
+            return []
+
     def load_adjacency_all(self) -> list[tuple[str, str, str, int]]:
         """Load all adjacency records for building the in-memory cache.
 
@@ -2007,6 +2035,34 @@ class DatabaseHandler:
                 self.conn.commit()
             except sqlite3.Error as e:
                 logger.error(f"Failed to save path steps: {e}")
+
+    # ── When a repeater was last seen relaying ───────────────
+
+    def load_relay_seen(self) -> list[tuple[str, str, str, str]]:
+        """``(key, last seen, before, wide)`` for every repeater seen passing
+        a packet on."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT key, last_seen, before, wide FROM relay_seen')
+                return cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load relay sightings: {e}")
+            return []
+
+    def batch_upsert_relay_seen(self, rows: list[tuple[str, str, str, str]]) -> None:
+        """Store sightings as they now stand: rows of ``(key, last seen,
+        before, wide)``."""
+        if not rows:
+            return
+        with self.lock:
+            try:
+                self.cursor.executemany(
+                    'INSERT OR REPLACE INTO relay_seen (key, last_seen, before, wide) VALUES (?, ?, ?, ?)',
+                    rows,
+                )
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to save relay sightings: {e}")
 
     def iter_recent_meshcore_raw(self, max_rows: int = 300000, chunk: int = 2000):
         """Raw packets of the newest ``max_rows`` rows that came from MeshCore,

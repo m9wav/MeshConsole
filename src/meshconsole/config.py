@@ -21,6 +21,9 @@ DEFAULT_CONFIG_FILE = 'config.ini'
 ENV_CONFIG_FILE = 'MESHCONSOLE_CONFIG'
 # How often a station asks nearby MeshCore repeaters for their regions unless told otherwise.
 REGION_ASK_HOURS = 24.0
+# A node neither heard nor seen relaying for this many days is left out of the
+# site: its lists, its maps and the names given to the hops of a route.
+NODE_LIST_DAYS = 30
 
 
 def resolve_config_path(config_file=None) -> tuple[str, str | None]:
@@ -60,6 +63,19 @@ def resolve_data_path(path: str, base_dir: str | None) -> str:
 def _split_list(value: str) -> list[str]:
     return [v.strip() for v in (value or '').split(',') if v.strip()]
 
+
+
+def node_list_days(value) -> int:
+    """``[Web] hide_nodes_after_days`` as a number of days: the default when
+    it is not set or not a number, never less than 0."""
+    text = str(value if value is not None else '').strip()
+    if not text:
+        return NODE_LIST_DAYS
+    try:
+        return max(0, int(text))
+    except ValueError:
+        logger.warning(f"[Web] hide_nodes_after_days is not a whole number; using {NODE_LIST_DAYS}")
+        return NODE_LIST_DAYS
 
 class MeshConsoleConfig:
     """Configuration manager for MeshConsole.
@@ -288,6 +304,13 @@ class MeshConsoleConfig:
             logger.warning(f"[Regions] ask_every_hours is not a number; asking every {REGION_ASK_HOURS:g} hours")
             return REGION_ASK_HOURS
         return max(1.0, hours) if hours > 0 else 0.0
+
+    @property
+    def hide_nodes_after_days(self) -> int:
+        """A node neither heard nor seen relaying for this many days is left
+        out of the site: its lists and maps, and the names given to the hops
+        of a route.  Nothing is deleted.  0 keeps every node ever heard."""
+        return node_list_days(self._parser.get('Web', 'hide_nodes_after_days', fallback=''))
 
     # ── Alerts ────────────────────────────────────────────────────
 

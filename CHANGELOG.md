@@ -1,5 +1,33 @@
 # Changelog
 
+## 4.15.0 (2026-12-12)
+
+### Nodes that have gone are left out of the site
+
+- **The site shows the nodes heard, or seen relaying, in the last 30 days.** A station that has run for a year knows thousands of nodes that have gone: one knew 7,870, of which 1,186 were still about. The Nodes page, the Topology map and graph, search, the node pickers, the counts on Stats and the names given to the hops of a route now all leave the others out. The Nodes page says so beside its count, and a search that only silent nodes fit says that they are known and why they are not listed.
+- **Nothing is deleted.** Every packet stays in the database. A node is back within a minute or so of being heard. One that is left out keeps its name wherever it appears, still opens from a packet or a message of its own, and still counts when the sender of a channel message is matched to a node.
+- **`hide_nodes_after_days` under `[Web]` sets the period.** `0` keeps every node the station has ever heard, as before.
+- **A repeater that is passing packets on has been heard.** Many repeaters' own announcements reach a station rarely or never, while routes run through them all day. A repeater named on a path by three bytes, or by two bytes on two different days, now counts as seen then, and its "last heard" says so. On the station above that was some 400 of the 1,186. Two bytes on one day are not enough to go by: a repeater the station has never heard announce itself shares its two bytes with some known node one time in ten, and four in five of those chance matches are seen on one day only.
+- **"Last heard" counts every packet for as long as a node is listed.** It counted a node's announcements, and its other packets for the last day only. A node that sent telemetry or a message a fortnight ago and last announced itself six weeks ago read as heard six weeks ago, and would have been left out. On the same station that was 34 nodes.
+- **A hop is named only from the nodes still about.** A hop given by one byte was shared by 20 to 35 known nodes, most of them long gone, and is now shared by about three. Measured on that station's own traffic, from paths that name their hops in full cut down to one byte: the names Live gives its hops, which the Topology graph also uses, were right 55 times in 100 where it was sure of them and are now right 74 times in 100. Route trails, Backbone and Cinema were right 99.8 times in 100 and still are, and name as many hops (88.6 in 100 against 88.7). Leaving out every repeater whose own announcement had not been heard would have named 78 hops in 100 where 91 were named, which is why relaying counts.
+- **The Topology graph draws the links seen within the period**, between the nodes still about: it had 8,120 nodes to place on that station and has 1,449.
+- **On the map, the "Heard any time" choice is now "Last 30 days"**, and a link is drawn between two nodes that are both drawn.
+- **Stats counts the same nodes.** "Active nodes" added how many senders the station had ever logged, which counted the names on channel messages as well as nodes. It now gives the nodes still about, the figure the Nodes page gives, and so do the rows for the two networks.
+
+### Not changed
+
+- A hop that a packet names outright, by two or three bytes that one node alone has, keeps its name however long ago that node was heard.
+- The sender of a channel message is matched against every node the station knows, as before. Somebody who chats every day may not have announced their radio for months, so a name two nodes share stays undecided.
+- A film in Cinema shows who was sending in the hour it covers. Its hops are named from the nodes still about today, so in a film or a packet older than the period a one-byte hop through a repeater that has since gone is left without a name.
+
+### Under the bonnet
+
+- `GET /nodes` gains `hide_after_days`, and still returns every node: the page leaves the others out of its lists.
+- A new table, `relay_seen`, keeps when each repeater was last seen passing a packet on. At the first start the stored traffic of the last 90 days (or of the period, if that is longer) is read once in the background to fill it. Until that has finished, hops are named from every node as before.
+- `python -m meshconsole.path_benchmark` now scores a station's traffic both ways, with every node offered and with only the nodes still about (`--days`, 30 unless given), so the effect of the period can be measured on any station before or after changing it.
+- `PathSolver` takes `keep_days` and answers `is_current(key)` and `relayed()`; `RouteDecoder` takes `current`; the graph is built from `load_adjacency_since`.
+- The page's own list of nodes gains `listed`, `isListed(lastSeen)` and `hideAfterDays`; `search` looks through the listed nodes only.
+
 ## 4.14.0 (2026-12-11)
 
 ### Regions: found without being asked, and shown with what was heard in them

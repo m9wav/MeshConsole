@@ -75,9 +75,23 @@ function kpiTile({ label, value, unit = '', sub = '', spark = '' }) {
     </div>`;
 }
 
+/** How many nodes the node list shows, in all or on one network: null until the list has arrived.
+ *  The same nodes as the Nodes page, so the two agree: those heard within the period it lists them for. */
+function listedNodes(backend = '') {
+    if (!ctx.nodes.loaded) return null;
+    const list = ctx.nodes.listed;
+    return backend ? list.reduce((n, x) => n + (x.backend === backend ? 1 : 0), 0) : list.length;
+}
+
+const listedKey = () => `${listedNodes()}:${listedNodes('meshtastic')}:${ctx.nodes.hideAfterDays}`;
+let drawnKey = '';
+
 function renderKpis() {
     const { html, setHTML } = ctx;
     const s = data.stats;
+    const known = listedNodes(net);
+    const period = ctx.nodes.hideAfterDays;
+    drawnKey = listedKey();
     const h = s.networkHealth || {};
     const pts = series(s);
     const complete = pts.filter((p) => !p.partial);
@@ -88,7 +102,8 @@ function renderKpis() {
         ? ctx.packets.nodeRef(h.busiest_node, h.busiest_node_name)
         : html`<span class="faint">—</span>`;
     setHTML(els.kpis, html`
-        ${kpiTile({ label: 'Active nodes', value: fmtInt(h.nodes_last_hour), sub: html`heard in the last hour · ${fmtInt(s.totalNodes)} known` })}
+        ${kpiTile({ label: 'Active nodes', value: fmtInt(h.nodes_last_hour), sub: known === null ? 'heard in the last hour'
+            : html`heard in the last hour · ${fmtInt(known)} ${period ? `in the last ${period} day${period === 1 ? '' : 's'}` : 'known'}` })}
         ${kpiTile({ label: 'Packet rate', value: num(h.packet_rate) === null ? '—' : h.packet_rate.toFixed(1), unit: '/min',
             sub: html`${fmtInt(h.packets_last_hour)} last hour · 24 h avg ${fmtInt(avg)}/h`, spark: 'packets' })}
         ${kpiTile({ label: 'Packets logged', value: fmtInt(s.totalPackets), sub: html`${fmtInt(day)} in the last 24 h` })}
@@ -105,9 +120,9 @@ function splitRows() {
     const mc = data.split.meshcore;
     if (!mt || !mc) return null;
     return [
-        { id: 'meshtastic', label: 'Meshtastic', cls: 'mt', packets: +mt.totalPackets || 0, nodes: +mt.totalNodes || 0,
+        { id: 'meshtastic', label: 'Meshtastic', cls: 'mt', packets: +mt.totalPackets || 0, nodes: listedNodes('meshtastic'),
             rate: num((mt.networkHealth || {}).packet_rate) },
-        { id: 'meshcore', label: 'MeshCore', cls: 'mc', packets: +mc.totalPackets || 0, nodes: +mc.totalNodes || 0,
+        { id: 'meshcore', label: 'MeshCore', cls: 'mc', packets: +mc.totalPackets || 0, nodes: listedNodes('meshcore'),
             rate: num((mc.networkHealth || {}).packet_rate) },
     ];
 }
@@ -120,6 +135,11 @@ function renderSplit() {
         return;
     }
     const total = rows[0].packets + rows[1].packets;
+    const period = ctx.nodes.hideAfterDays;
+    const meta = (r) => [
+        r.nodes === null ? '' : `${fmtInt(r.nodes)} node${r.nodes === 1 ? '' : 's'}${period ? ` in ${period} day${period === 1 ? '' : 's'}` : ''}`,
+        r.rate === null ? '' : `${r.rate.toFixed(1)} pkt/min now`,
+    ].filter(Boolean).join(' · ');
     setHTML(els.split, html`
         <div class="sx-splitbar" data-splitbar role="img"
             aria-label="Packets by network: Meshtastic ${fmtInt(rows[0].packets)}, MeshCore ${fmtInt(rows[1].packets)}"></div>
@@ -129,7 +149,7 @@ function renderSplit() {
                 <span class="sx-split-name">${r.label}</span>
                 <span class="sx-split-pct num">${total ? ((r.packets / total) * 100).toFixed(1) : '0.0'}%</span>
                 <span class="sx-split-val num">${fmtInt(r.packets)}<small> packets</small></span>
-                <span class="sx-split-meta num">${fmtInt(r.nodes)} nodes${r.rate === null ? '' : html` · ${r.rate.toFixed(1)} pkt/min now`}</span>
+                <span class="sx-split-meta num">${meta(r)}</span>
             </div>`)}
         </div>`);
 }
@@ -398,6 +418,10 @@ export default {
             ctx.on(el, 'click', '[data-refresh]', () => load({ force: true })),
             ctx.on(el, 'click', '[data-retry]', () => load({ force: true })),
             ctx.bus.on('theme', () => drawCharts()),
+            // The node counts are the node list's, which arrives by itself and is read again every minute.
+            ctx.store.subscribe('nodesVersion', () => {
+                if (data && !els.body.hidden && listedKey() !== drawnKey) { renderKpis(); renderSplit(); drawCharts(); }
+            }),
             () => redraw.cancel && redraw.cancel(),
             () => clearInterval(stampTimer),
             () => clearInterval(pollTimer),

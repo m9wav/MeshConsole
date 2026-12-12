@@ -1,17 +1,31 @@
 /* Node directory: one shared, periodically refreshed copy of /nodes with O(1)
- * lookups by id and by name. Everything that shows a node name goes through here. */
+ * lookups by id and by name. Everything that shows a node name goes through here.
+ *
+ * It holds every node the station has heard, because a name or a sender is
+ * matched against all of them. What a page lists is narrower: a node not heard
+ * for the number of days the server gives (hide_after_days) is left out of
+ * lists and searches. Nothing is forgotten: such a node still has its name,
+ * still opens from a packet or message of its own, and is listed again once heard. */
 import { api } from './api.js';
 import { store } from './state.js';
 import { ageSeconds, parseTs } from './time.js';
 
 let list = [];
+let listed = [];          // the nodes a list shows: those heard within hideAfterDays
+let hideAfterDays = 0;    // 0: every node is listed
 const byId = new Map();
 const byName = new Map(); // lower-cased name -> [node]
 let loadedAt = 0;
 let inflight = null;
 
+/** Whether something last heard then is recent enough to be listed. */
+function isListed(lastSeen) {
+    return !hideAfterDays || ageSeconds(lastSeen) < hideAfterDays * 86400;
+}
+
 function index(nodes) {
     list = nodes;
+    listed = hideAfterDays ? nodes.filter((n) => isListed(n.lastSeen)) : nodes;
     byId.clear();
     byName.clear();
     for (const n of nodes) {
@@ -86,6 +100,8 @@ export const nodes = {
         if (inflight) return inflight;
         inflight = api.get('/nodes')
             .then((data) => {
+                const days = Number(data && data.hide_after_days);
+                hideAfterDays = Number.isFinite(days) && days > 0 ? days : 0;
                 index(((data && data.nodes) || []).map(normalise));
                 loadedAt = Date.now();
                 store.set('nodesVersion', (store.get('nodesVersion') || 0) + 1);
@@ -94,7 +110,13 @@ export const nodes = {
             .finally(() => { inflight = null; });
         return inflight;
     },
+    /** Every node known, however long ago it was heard: for names and for matching, not for lists. */
     get all() { return list; },
+    /** The nodes a list shows: those heard within hideAfterDays. */
+    get listed() { return listed; },
+    /** Nodes not heard for this many days are left out of lists; 0 when every node is listed. */
+    get hideAfterDays() { return hideAfterDays; },
+    isListed,
     get loaded() { return loadedAt > 0; },
     get(id) { return byId.get(id) || null; },
     /** Display name for an id; falls back to the supplied name, then the id. */
@@ -119,13 +141,13 @@ export const nodes = {
         const exact = str(name).toLowerCase();
         return list.filter((n) => n.name.toLowerCase() !== exact && plain(n.name) === want).sort(newestFirst).slice(0, limit);
     },
-    /** Case-insensitive search over name, short name and id. */
+    /** Case-insensitive search over the name, short name and id of the nodes that are listed. */
     search(query, limit = 8) {
         const q = String(query || '').trim().toLowerCase();
         if (!q) return [];
         const starts = [];
         const contains = [];
-        for (const n of list) {
+        for (const n of listed) {
             const name = n.name.toLowerCase();
             const id = n.id.toLowerCase();
             const sn = n.shortName.toLowerCase();

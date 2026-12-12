@@ -1,5 +1,7 @@
 """Naming the repeaters on a MeshCore path from steps counted on fully named paths."""
 
+from datetime import datetime, timedelta
+
 from meshconsole.path_solver import (
     STATION, SURE, LinkBook, PathSolver, is_travelled, path_hash_size, split_path)
 
@@ -256,3 +258,117 @@ class TestRememberedAnswers:
                  _node('cc33', 'Quay Node', 50.7, -3.6)]
         s = PathSolver(nodes=lambda: nodes)
         assert s.position(A) is None and s.position(B) is None and s.position(C) == (50.7, -3.6)
+
+
+NOW = datetime(2026, 12, 12, 12, 0)
+TWIN = 'bb5500000000'
+
+
+def _ago(days=0.0):
+    return (NOW - timedelta(days=days)).isoformat()
+
+
+def _two_moors(twin_heard_days, keep_days=30, db=None):
+    """Moor Top and Other Moor share a byte and have carried the same route
+    as often as each other.  Every node but Other Moor was heard yesterday."""
+    nodes = [dict(n, last_seen=_ago(1)) for n in NODES]
+    nodes.append(dict(_node('bb55', 'Other Moor', 50.61, -3.81), last_seen=_ago(twin_heard_days)))
+    s = PathSolver(db, nodes=lambda: nodes, clock=NOW.timestamp, keep_days=keep_days)
+    for _ in range(6):
+        s.book.learn([A, B, C])
+        s.book.learn([A, TWIN, C])
+    return s
+
+
+class TestWhoIsStillThere:
+    def test_a_node_not_heard_for_the_period_is_not_offered_as_a_hop(self):
+        both = _two_moors(twin_heard_days=1).solve('aabbcc', 1)[1]
+        assert (both['how'], both['candidates']) == ('unknown', 3)
+        hop = _two_moors(twin_heard_days=200).solve('aabbcc', 1)[1]
+        assert (hop['how'], hop['name'], hop['candidates']) == ('linked', 'Moor Top', 2)
+        assert hop['candidate_names'] == ['Moor Top']
+
+    def test_with_no_period_every_node_is_offered(self):
+        s = _two_moors(twin_heard_days=200, keep_days=0)
+        assert s.solve('aabbcc', 1)[1]['how'] == 'unknown'
+        assert s.is_current(TWIN) and s.floor == ''
+
+    def test_a_hop_the_packet_names_outright_keeps_its_name_however_long_ago_it_was_heard(self):
+        hop = _two_moors(twin_heard_days=200).solve('aa11bb55cc33', 2)[1]
+        assert (hop['how'], hop['name']) == ('certain', 'Other Moor')
+
+    def test_who_is_current(self):
+        s = _two_moors(twin_heard_days=200)
+        assert s.is_current(B) and s.is_current(B + 'ffff') and not s.is_current(TWIN)
+        assert s.floor == _ago(30)
+        assert s.is_current('ee0000000000')              # not a node this solver knows: not for it to say
+
+    def test_three_bytes_on_a_path_are_a_sighting_at_once(self):
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(2))
+        assert s.is_current(TWIN) and s.relayed()[TWIN] == _ago(2)
+        assert s.solve('aabbcc', 1)[1]['candidates'] == 3
+
+    def test_two_bytes_count_once_seen_on_two_different_days(self):
+        # A repeater never heard announcing itself shares two bytes with some
+        # known node one time in ten: once is not enough to go by.
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa11bb55cc33', 2, when=_ago(2))
+        s.learn('aa11bb55cc33', 2, when=_ago(2 - 0.01))                      # later the same day
+        assert not s.is_current(TWIN) and TWIN not in s.relayed()
+        s.learn('aa11bb55cc33', 2, when=_ago(0.5))
+        assert s.is_current(TWIN) and s.relayed()[TWIN] == _ago(0.5)
+
+    def test_a_sighting_older_than_the_period_no_longer_counts(self):
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(40))
+        assert not s.is_current(TWIN) and TWIN not in s.relayed()
+        s.learn('aa11bb55cc33', 2, when=_ago(3))                             # the other day was 40 days ago
+        assert not s.is_current(TWIN)
+        s.learn('aa11bb55cc33', 2, when=_ago(1))
+        assert s.is_current(TWIN)
+
+    def test_stored_traffic_read_after_newer_has_arrived_counts_the_same(self):
+        s = _two_moors(twin_heard_days=200)
+        before = s.book.count(TWIN, C)
+        assert s.note_relays('aa11bb55cc33', 2, _ago(1)) == 3
+        assert s.note_relays('aa11bb55cc33', 2, _ago(9)) == 3                # older, read later
+        assert s.relayed()[TWIN] == _ago(1) and s.is_current(TWIN)
+        assert s.book.count(TWIN, C) == before                               # its steps were counted long ago
+        assert s.note_relays('aabbcc', 1, _ago(1)) == 0                      # one byte names nobody
+
+    def test_with_no_period_a_sighting_still_has_to_be_one_to_go_by(self):
+        s = _two_moors(twin_heard_days=200, keep_days=0)
+        s.learn('aa11bb55cc33', 2, when=_ago(2))
+        assert TWIN not in s.relayed()
+        s.learn('aa11bb55cc33', 2, when=_ago(1))
+        assert s.relayed()[TWIN] == _ago(1)
+
+    def test_every_node_is_offered_until_stored_traffic_has_been_read(self, tmp_db):
+        # Straight after an upgrade nothing is known of who has been relaying:
+        # leaving out everybody not heard announcing would un-name hops.
+        s = _two_moors(twin_heard_days=200, db=tmp_db)
+        assert s.relays_read is None
+        assert s.solve('aabbcc', 1)[1]['how'] == 'unknown' and s.is_current(TWIN)
+        assert s.named_keys('aabbcc', 1)[1] is None
+        s.flush_relays(read=90)
+        assert s.relays_read == 90
+        assert s.named_keys('aabbcc', 1)[1] == B                             # asked again, not remembered
+        assert not s.is_current(TWIN)
+
+    def test_sightings_survive_a_restart(self, tmp_db):
+        s = _two_moors(twin_heard_days=200, db=tmp_db)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(2))
+        s.learn('aa11bb22cc33', 2, when=_ago(4))
+        s.flush_relays(read=90)
+        again = _two_moors(twin_heard_days=200, db=tmp_db)
+        assert again.relays_read == 90
+        assert again.relayed() == {A: _ago(2), TWIN: _ago(2), C: _ago(2)}    # Moor Top: two bytes, one day
+        assert again.is_current(TWIN)
+        again.learn('aa11bb22cc33', 2, when=_ago(1))
+        again.flush_relays()
+        assert PathSolver(tmp_db, nodes=lambda: [], clock=NOW.timestamp).relayed()[B] == _ago(1)
+
+    def test_a_solver_with_nowhere_to_keep_sightings_has_nothing_to_read(self):
+        assert PathSolver(nodes=lambda: NODES, keep_days=30).relays_read == 0
+

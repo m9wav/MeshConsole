@@ -750,6 +750,17 @@ HILLTOP = 'c6a1b2c3d4e5' + '0' * 52
 VALLEY = 'c6ffeeddccbb' + '0' * 52
 
 
+def _last_heard(tool, full_key, days):
+    """Set when a node last announced itself, and have it read again."""
+    when = (datetime.now() - timedelta(days=days)).isoformat()
+    with tool.db_handler.lock:
+        tool.db_handler.cursor.execute("UPDATE nodes_live SET last_seen = ? WHERE full_key = ?", (when, full_key))
+        tool.db_handler.conn.commit()
+    tool.path_solver.refresh()
+    tool._decoder._gen = -1
+    return when
+
+
 class TestDecodeRouteNodeIds:
 
     @pytest.fixture(autouse=True)
@@ -769,6 +780,33 @@ class TestDecodeRouteNodeIds:
         assert hops[0]['name'] == 'Hilltop'
         assert hops[0]['node_id'] == 'mc:c6a1b2c3d4e5'
         assert hops[1]['name'] is None and hops[1]['node_id'] is None
+
+    def test_a_node_not_heard_for_the_stations_period_is_not_offered_as_a_hop(self, tool):
+        # Hilltop and Valley share a byte, and Valley has not been heard since the spring.
+        tool._history.join(timeout=10)                  # who has been relaying is known from here on
+        tool._decoder._nodeinfo_cache_ttl = 0
+        assert tool.decode_route('c6')[0]['candidates'] == 2
+        _last_heard(tool, VALLEY, days=200)
+        hop = tool.decode_route('c6')[0]
+        assert (hop['candidates'], hop['name'], hop['node_id']) == (1, 'Hilltop', 'mc:c6a1b2c3d4e5')
+        assert tool.is_current_key(HILLTOP) and not tool.is_current_key(VALLEY[:12])
+        # Two bytes that are Valley's alone name it outright, whenever it was last heard.
+        named = tool.decode_route(VALLEY[:4], 2)[0]
+        assert (named['name'], named['node_id']) == ('Valley', 'mc:c6ffeeddccbb')
+        # Gone altogether, a byte that only it had names nobody.
+        _last_heard(tool, HILLTOP, days=200)
+        assert tool.decode_route('c6')[0]['candidates'] == 0
+        assert tool.current_floor() < datetime.now().isoformat()
+
+    def test_a_node_only_the_radio_knows_is_still_offered(self, tool):
+        tool._history.join(timeout=10)
+        stranger = 'c6' + '9' * 62
+        tool.backends.append(ContactBackend({stranger[:12]: {'adv_name': 'Radio Only', '_full_pub_key': stranger}}))
+        tool.db_handler.upsert_node(stranger, 'meshcore', name='Radio Only', path_len=1)
+        with tool.db_handler.lock:
+            tool.db_handler.cursor.execute("DELETE FROM nodes_live WHERE full_key IN (?, ?)", (HILLTOP, VALLEY))
+            tool.db_handler.conn.commit()
+        assert tool.decode_route('c6')[0]['node_id'] == f'mc:{stranger[:12]}'
 
     def test_ambiguous_hop_has_no_node_id(self, tool):
         tool.backends.append(ContactBackend({
@@ -904,3 +942,108 @@ class TestStopSignals:
         tool.start_listening()
         assert calls == ['cleanup']
         assert 'terminated by user' in capsys.readouterr().out
+
+
+# ── Who is still about ────────────────────────────────────────────
+
+def _mc_packet(path, size, days_ago, n=0, route='FLOOD'):
+    when = (datetime.now() - timedelta(days=days_ago, seconds=n)).isoformat()
+    return {'timestamp': when, 'from_id': 'mc:feed00000000', 'to_id': 'broadcast', 'from_name': '', 'to_name': '',
+            'port_name': 'TEXT_MESSAGE', 'payload': '', 'message': '', 'backend': 'meshcore', 'device_id': 'mc:dev',
+            'raw_packet': {'path': path, 'path_hash_size': size, 'route_typename': route}}
+
+
+class TestWhoIsStillAbout:
+    """A node neither heard nor seen relaying for the station's period is left
+    out of the names given to hops and of the graph."""
+
+    TOR, MOOR, QUAY = 'aa11' + '0' * 60, 'bb22' + '0' * 60, 'cc33' + '0' * 60
+
+    def _tool(self, tmp_path, extra='', before=None):
+        config = write_config(tmp_path, AUTO_CONFIG.replace('port = 5999', 'port = 5999\n' + extra))
+        if before:
+            db = DatabaseHandler(db_file=str(tmp_path / 'etc' / 'data' / 'mesh.db'))
+            before(db)
+            db.close()
+        t = MeshtasticTool(config_file=config, web_enabled=True)
+        t._hotplug = HotplugScanner(list_ports=lambda: [], probe=lambda port: None)
+        t.alerts._webhook_url = ''
+        t._history.join(timeout=10)
+        return t
+
+    def test_the_period_is_thirty_days_unless_the_station_says(self, tmp_path):
+        t = self._tool(tmp_path)
+        try:
+            assert t.settings.hide_nodes_after_days == 30 and t.path_solver.keep_days == 30
+        finally:
+            t.cleanup()
+
+    def test_the_station_can_choose_another_or_none(self, tmp_path):
+        t = self._tool(tmp_path, 'hide_nodes_after_days = 0')
+        try:
+            assert t.path_solver.keep_days == 0 and t.current_floor() == ''
+            assert t.is_current_key(self.TOR)
+        finally:
+            t.cleanup()
+
+    def test_stored_traffic_is_read_once_for_who_has_been_relaying(self, tmp_path):
+        def stored(db):
+            for key, name in ((self.TOR, 'Tor Relay'), (self.MOOR, 'Moor Top'), (self.QUAY, 'Quay Node')):
+                db.upsert_node(key, 'meshcore', name=name, path_len=1,
+                               timestamp=(datetime.now() - timedelta(days=200)).isoformat())
+            db.log_packet(_mc_packet('aa1100bb2200', 3, days_ago=3))                # three bytes: seen at once
+            db.log_packet(_mc_packet('cc33', 2, days_ago=3))                        # two bytes, one day: not yet
+            db.log_packet(_mc_packet('aa1100cc3300', 3, days_ago=2, route='DIRECT'))  # still ahead of it: not seen
+            db.log_packet(_mc_packet('cc33', 2, days_ago=120))                      # further back than is read
+        t = self._tool(tmp_path, before=stored)
+        try:
+            assert t.path_solver.relays_read == 90
+            assert sorted(t.path_solver.relayed()) == [self.TOR[:12], self.MOOR[:12]]
+            assert t.is_current_key(self.TOR) and not t.is_current_key(self.QUAY)
+            stored_rows = {row[0] for row in t.db_handler.load_relay_seen()}
+            assert {self.TOR[:12], self.MOOR[:12], self.QUAY[:12], '@read'} <= stored_rows
+            # A packet arriving now counts too: Quay Node has been seen on a second day.
+            t._handle_backend_packet(UnifiedPacket(**{**_mc_packet('cc33', 2, days_ago=0), 'backend': BackendType.MESHCORE}))
+            assert t.is_current_key(self.QUAY)
+        finally:
+            t.cleanup()
+        again = self._tool(tmp_path)
+        try:
+            assert again.path_solver.relays_read == 90 and again.is_current_key(self.QUAY)
+        finally:
+            again.cleanup()
+
+    def test_a_longer_period_reads_further_back(self, tmp_path):
+        def stored(db):
+            db.upsert_node(self.TOR, 'meshcore', name='Tor Relay', path_len=1,
+                           timestamp=(datetime.now() - timedelta(days=300)).isoformat())
+            db.log_packet(_mc_packet('aa1100', 3, days_ago=120))
+        t = self._tool(tmp_path, before=stored)
+        try:
+            assert not t.is_current_key(self.TOR)
+        finally:
+            t.cleanup()
+        t = self._tool(tmp_path, 'hide_nodes_after_days = 180')
+        try:
+            assert t.path_solver.relays_read == 180 and t.is_current_key(self.TOR)
+        finally:
+            t.cleanup()
+
+    def test_the_graph_draws_who_is_still_about_and_the_links_seen_lately(self, tmp_path):
+        t = self._tool(tmp_path)
+        try:
+            old = (datetime.now() - timedelta(days=200)).isoformat()
+            for key, name in ((self.TOR, 'Tor Relay'), (self.MOOR, 'Moor Top'), (self.QUAY, 'Quay Node'),
+                              ('aa99' + '0' * 60, 'Long Gone')):
+                t.db_handler.upsert_node(key, 'meshcore', name=name, path_len=1)
+            now = datetime.now().isoformat()
+            t.db_handler.batch_upsert_adjacency(
+                [('aa', 'bb', 'Tor Relay', now), ('bb', 'aa', 'Moor Top', now)] * 3
+                + [('bb', 'cc', 'Moor Top', old), ('cc', 'bb', 'Quay Node', old)] * 3)
+            _last_heard(t, 'aa99' + '0' * 60, days=200)
+            graph = t.get_mesh_graph_data()
+            assert sorted(n['name'] for n in graph['nodes']) == ['Moor Top', 'Tor Relay']
+            assert len(graph['links']) == 1
+        finally:
+            t.cleanup()
+

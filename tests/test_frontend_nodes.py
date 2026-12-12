@@ -1,4 +1,5 @@
-"""What a node's panel counts as the node being heard, exercised in Node.js.
+"""What a node's panel counts as the node being heard, and which nodes a list
+shows, exercised in Node.js.
 
 Skipped where Node.js is not installed; CI has it.
 """
@@ -100,3 +101,86 @@ def test_a_sender_opens_its_node_as_the_list_of_nodes_stands_at_the_click():
     assert 'if (nodes.loaded) open();' in opener and 'Promise.race([nodes.load(),' in opener and '.then(open, open)' in opener
     # The name's own panel no longer says a node was never heard when one goes by the name.
     assert "'A channel message gives a name and no key. One known node goes by this name.'" in js
+
+
+LISTED = r"""
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const el = () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {}, append() {}, classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] });
+globalThis.document = { createElement: el, documentElement: el(), body: el(), addEventListener() {}, querySelector: () => null,
+    querySelectorAll: () => [], createDocumentFragment: el, createTextNode: () => ({}) };
+globalThis.window = globalThis;
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.location = { hash: '', origin: 'http://x', href: 'http://x/' };
+
+const days = (n) => new Date(Date.now() - n * 86400000).toISOString();    // with its zone, so any machine reads it alike
+const heard = [
+    { id: 'mc:1111aaaa2222', longName: 'Hill Top', lastSeen: days(0.01), backend: 'meshcore' },
+    { id: 'mc:3333bbbb4444', longName: 'Quay Node', lastSeen: days(29), backend: 'meshcore' },
+    { id: 'mc:5555cccc6666', longName: 'Hill Top', lastSeen: days(31), backend: 'meshcore' },   // an older key under the same name
+    { id: '!0a0b0c0d', longName: 'Old Mill', shortName: 'MILL', lastSeen: days(200), backend: 'meshtastic' },
+    { id: '!99990000', longName: 'Never Timed', lastSeen: '', backend: 'meshtastic' },
+];
+let answer = { nodes: heard, hide_after_days: 30 };
+globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => answer });
+
+const { nodes } = await import(pathToFileURL(process.argv[2]).href);
+const ids = (list) => list.map((n) => n.id).sort();
+
+// 1. a list shows the nodes heard within the period the server gives
+await nodes.load({ force: true });
+assert.equal(nodes.hideAfterDays, 30);
+assert.deepEqual(ids(nodes.listed), ['mc:1111aaaa2222', 'mc:3333bbbb4444']);
+assert.equal(nodes.isListed(days(29.9)), true);
+assert.equal(nodes.isListed(days(30.1)), false);
+assert.equal(nodes.isListed(null), false);            // never heard, as far as anything says
+
+// 2. the others are still known: a name, a node to open, and a part in who a name belongs to
+assert.equal(nodes.all.length, 5);
+assert.equal(nodes.name('!0a0b0c0d'), 'Old Mill');
+assert.equal(nodes.get('!0a0b0c0d').backend, 'meshtastic');
+assert.equal(nodes.idForName('Old Mill'), '!0a0b0c0d');
+assert.equal(nodes.idForName('Hill Top'), null);       // two keys go by it, as before: one being silent settles nothing
+assert.equal(nodes.named('Hill Top').length, 2);
+
+// 3. a search finds only what a list shows
+assert.deepEqual(ids(nodes.search('hill')), ['mc:1111aaaa2222']);
+assert.deepEqual(nodes.search('mill'), []);
+assert.deepEqual(nodes.search('!0a0b'), []);
+assert.deepEqual(ids(nodes.search('quay')), ['mc:3333bbbb4444']);
+
+// 4. the station may list every node, or say nothing (a server from before this)
+answer = { nodes: heard, hide_after_days: 0 };
+await nodes.load({ force: true });
+assert.equal(nodes.hideAfterDays, 0);
+assert.equal(nodes.listed.length, 5);
+assert.equal(nodes.isListed(null), true);
+assert.deepEqual(ids(nodes.search('mill')), ['!0a0b0c0d']);
+answer = { nodes: heard };
+await nodes.load({ force: true });
+assert.equal(nodes.listed.length, 5);
+answer = { nodes: heard, hide_after_days: 'soon' };
+await nodes.load({ force: true });
+assert.equal(nodes.hideAfterDays, 0);
+
+// 5. a shorter period, and a node heard again is listed again
+answer = { nodes: heard, hide_after_days: 7 };
+await nodes.load({ force: true });
+assert.deepEqual(ids(nodes.listed), ['mc:1111aaaa2222']);
+answer = { nodes: heard.map((n) => (n.id === '!0a0b0c0d' ? { ...n, lastSeen: days(0) } : n)), hide_after_days: 7 };
+await nodes.load({ force: true });
+assert.deepEqual(ids(nodes.listed), ['!0a0b0c0d', 'mc:1111aaaa2222']);
+console.log('ok');
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason='Node.js is not installed')
+def test_a_list_shows_the_nodes_heard_lately_and_forgets_none(tmp_path):
+    harness = tmp_path / 'listed.mjs'
+    harness.write_text(LISTED)
+    done = subprocess.run([NODE, str(harness), NODES], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr or done.stdout
+    assert done.stdout.strip().endswith('ok')

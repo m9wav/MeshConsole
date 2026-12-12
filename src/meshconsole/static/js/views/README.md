@@ -56,7 +56,7 @@ calls `onRoute({ tool: 'traceroute' })`. Use `{ replace: true }` for filter twea
 | `bus.on(type, fn)` | `packet`, `refresh`, `theme`. |
 | `router.go(path, params, {replace})`, `router.update(partial)`, `router.route` | Hash routing. |
 | `time.*` | `parseTs`, `fmtClock`, `fmtDateTime`, `fmtSmart`, `fmtList`, `ago`, `agoLong`, `fmtDuration`, `toLocalInput`, `toServerNaive`. Always parse server timestamps with `parseTs`. |
-| `nodes` | Directory: `load()`, `all`, `get(id)`, `name(id, fallback)`, `idForName(name)`, `search(q, limit)`. |
+| `nodes` | Directory: `load()`, `all`, `get(id)`, `name(id, fallback)`, `idForName(name)`, `search(q, limit)`. `all` is every node known, for names and matching. A list shows `listed`: the nodes heard (or, for a repeater, seen relaying: the server folds that into `lastSeen`) within `hideAfterDays` (0: all of them); `isListed(lastSeen)` answers for one time, and `search` looks through `listed`. |
 | `html`, `raw`, `esc`, `setHTML`, `node`, `icon(name)`, `on`, `linkify`, `debounce`, `throttleMax`, `copyText`, `jsonHTML`, `safeUrl`, `cssVar` | DOM + escaping helpers. |
 | `toast.info/ok/warn/error(message, {title})` | aria-live toasts (deduplicated). |
 | `ui.openModal`, `ui.confirm`, `ui.openDrawer`, `ui.closeDrawer`, `ui.openPopover`, `ui.closePopover`, `ui.emptyState`, `ui.errorState`, `ui.skeletonRows` | Overlays and state blocks. |

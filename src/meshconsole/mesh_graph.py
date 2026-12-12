@@ -74,6 +74,22 @@ def build_device_edge_counts(host, device_ids: list[str], days: int = 30) -> tup
     return edge_counts, node_hashes
 
 
+def recent_edge_counts(host, since: str) -> tuple[dict, set]:
+    """Like the RouteAnalyzer's own edge counts, from the pairs of hop hashes
+    seen next to each other since ``since`` only."""
+    edge_counts: dict[tuple[str, str], int] = {}
+    for node_hash, neighbor_hash, total in host.db_handler.load_adjacency_since(since):
+        if not total or total < 2:
+            continue
+        edge_key = tuple(sorted([node_hash, neighbor_hash]))
+        edge_counts[edge_key] = edge_counts.get(edge_key, 0) + total
+    node_hashes = set()
+    for a, b in edge_counts:
+        node_hashes.add(a)
+        node_hashes.add(b)
+    return edge_counts, node_hashes
+
+
 def build_mesh_graph(host, max_nodes: int = 0, device_ids: list[str] | None = None,
                      focus_node: str | None = None, max_hops: int = 2) -> dict:
     """Return graph data for D3.js force-directed visualization.
@@ -83,6 +99,10 @@ def build_mesh_graph(host, max_nodes: int = 0, device_ids: list[str] | None = No
 
     Only includes nodes/edges with observation count >= 2 to reduce noise.
 
+    Where the host keeps a period (``current_floor`` and ``is_current_key``),
+    a node neither heard nor seen relaying within it is not a candidate for
+    any hash, and a link not seen within it is not drawn.
+
     Returns:
         {
             "nodes": [{"id": "c6", "name": "...", "connections": N, "confidence": F}],
@@ -90,6 +110,11 @@ def build_mesh_graph(host, max_nodes: int = 0, device_ids: list[str] | None = No
         }
     """
     analyzer = host.route_analyzer
+    floor_of = getattr(host, 'current_floor', None)
+    floor = floor_of() if callable(floor_of) else ''
+    is_current = getattr(host, 'is_current_key', None) if floor else None
+    if not callable(is_current):
+        is_current = lambda key: True
 
     # Build hash-to-name and hash-to-pubkey lookups from live contacts + DB
     hash_to_names: dict[str, list[str]] = {}
@@ -104,11 +129,13 @@ def build_mesh_graph(host, max_nodes: int = 0, device_ids: list[str] | None = No
             for prefix, contact in contacts_snapshot(backend):
                 full_key = contact.get('_full_pub_key', '') or contact.get('public_key', '')
                 if full_key and len(full_key) >= 2:
+                    seen_keys.add(full_key.lower())
+                    if not is_current(full_key[:12].lower()):
+                        continue
                     h = full_key[:2].lower()
                     name = contact.get('adv_name', '') or prefix
                     hash_to_names.setdefault(h, []).append(name)
                     hash_to_pubkeys.setdefault(h, []).append(full_key[:12])
-                    seen_keys.add(full_key.lower())
 
     # Source 2: historical NODEINFO packets (fills gaps after restart) — pre-parsed cache
     for entry in host._get_nodeinfo_entries():
@@ -116,14 +143,18 @@ def build_mesh_graph(host, max_nodes: int = 0, device_ids: list[str] | None = No
         if full_key.lower() in seen_keys:
             continue
         if len(full_key) >= 2:
+            seen_keys.add(full_key.lower())
+            if not is_current(full_key[:12].lower()):
+                continue
             h = full_key[:2].lower()
             hash_to_names.setdefault(h, []).append(entry['name'])
             hash_to_pubkeys.setdefault(h, []).append(full_key[:12])
-            seen_keys.add(full_key.lower())
 
     # Use device-specific edge counts when filtering, otherwise shared data
     if device_ids:
         edge_counts, node_hashes = build_device_edge_counts(host, device_ids)
+    elif floor:
+        edge_counts, node_hashes = recent_edge_counts(host, floor)
     else:
         with analyzer._lock:
             edge_counts = dict(analyzer._graph_edge_counts)
