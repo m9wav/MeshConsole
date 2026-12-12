@@ -339,8 +339,10 @@ class PathSolver:
         self.flush_relays()
 
     def refresh(self) -> None:
-        """Read the known nodes again on the next use."""
-        self._built = 0.0
+        """Read the known nodes again on the next use.  Waits for a reading
+        in progress, which would otherwise pass for one made after this."""
+        with self._lock:
+            self._built = 0.0
 
     @property
     def floor(self) -> str:

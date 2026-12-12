@@ -253,6 +253,29 @@ class TestRememberedAnswers:
         assert s.named_keys('aabbcc', 1) == (A, B, C)
         assert s.node(A)['name'] == 'Tor Relay (moved)' and s.position(A) == (50.9, -4.0)
 
+    def test_a_refresh_asked_for_while_the_nodes_are_being_read_is_not_lost(self):
+        # The reading in progress began before the new node was stored: finishing it must not pass for a fresh one.
+        import threading
+        reading, finish, nodes = threading.Event(), threading.Event(), []
+
+        def read():
+            snapshot = list(nodes)
+            reading.set()
+            finish.wait(2)
+            return snapshot
+
+        s = PathSolver(nodes=read)
+        first = threading.Thread(target=s._index)
+        first.start()
+        assert reading.wait(2)
+        nodes.extend(NODES)
+        asked = threading.Thread(target=s.refresh)
+        asked.start()
+        finish.set()
+        first.join(2)
+        asked.join(2)
+        assert s.node(A)['name'] == 'Tor Relay'
+
     def test_a_position_that_is_not_one_is_no_position(self):
         nodes = [_node('aa11', 'Tor Relay', 959.7, -4.0), _node('bb22', 'Moor Top', 0.0, 0.0),
                  _node('cc33', 'Quay Node', 50.7, -3.6)]

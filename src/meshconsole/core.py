@@ -1650,8 +1650,9 @@ class MeshtasticTool:
         except Exception as e:
             logger.warning(f"Reading relay sightings from history stopped: {e}")
             return
-        logger.info(f"Relays: {len(self.path_solver.relayed())} repeaters seen passing packets on "
-                    f"in the last {days:g} days ({time.time() - started:.1f}s)")
+        if named:
+            logger.info(f"Relays: {len(self.path_solver.relayed())} repeaters seen passing packets on "
+                        f"in the last {days:g} days ({time.time() - started:.1f}s)")
 
     def _backfill_path_steps(self, max_rows: int = 600000) -> None:
         """Count the steps that traffic already in the database shows.

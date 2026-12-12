@@ -26,6 +26,7 @@
 - A new table, `relay_seen`, keeps when each repeater was last seen passing a packet on. At the first start the stored traffic of the last 90 days (or of the period, if that is longer) is read once in the background to fill it. Until that has finished, hops are named from every node as before.
 - `python -m meshconsole.path_benchmark` now scores a station's traffic both ways, with every node offered and with only the nodes still about (`--days`, 30 unless given), so the effect of the period can be measured on any station before or after changing it.
 - `PathSolver` takes `keep_days` and answers `is_current(key)` and `relayed()`; `RouteDecoder` takes `current`; the graph is built from `load_adjacency_since`.
+- `PathSolver.refresh()` waits for a reading of the nodes that is under way. Asked for during one, it was lost, and a node stored in that moment stayed unknown to the solver for five minutes.
 - The page's own list of nodes gains `listed`, `isListed(lastSeen)` and `hideAfterDays`; `search` looks through the listed nodes only.
 
 ## 4.14.0 (2026-12-11)
