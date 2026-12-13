@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.15.1 (2026-12-13)
+
+### Regions: asking now works on the radios stations have
+
+- **A repeater the radio does not hold as a contact can now be asked.** MeshCore companion firmware 1.14 and older sends such a request only to a node among the radio's contacts, and refused it: the round found the repeater and then said "the radio would not send the request". The repeater is now lent to the radio as a contact for as long as it is being asked, and taken out again afterwards, so the radio's contacts are left as they were. Newer firmware is asked straight away, as before.
+- **The station listens for 20 seconds after its call, not 8.** A repeater waits a random time before it answers. Answers to other people's calls were heard up to 7.6 seconds after the call, so an answer could arrive after the station had stopped listening.
+- **A call nobody answered is made again half an hour later, up to three times**, before the station goes back to asking once a day. A round that failed for a reason is not tried again early: the reason will not have changed.
+- **A radio that is not transmitting says so.** A MeshCore radio that has sent nothing for about 25 days can stop transmitting until it is restarted (a fault in the firmware's send timer, seen on 1.14.1). Such a radio took the call, never sent it, and the page read "No repeater answered the call". The station now reads from the radio how many packets it has sent and how many are waiting, says "The radio took the call but did not transmit it", and does not hand the radio another call while earlier ones are still waiting.
+- **The Regions page says why a radio's last round failed**, in place of the line about nobody answering. The reason was shown only until the station was next restarted.
+
+### Under the bonnet
+
+- A radio whose contact list is full is not lent a contact (it could make room by dropping its oldest); the page says the list is full.
+- What the radio answered when it refused a call or a request is written to the log, and so, at each connect, are its firmware version, model and room for contacts.
+- `REGION_LISTEN` is 20 seconds; `REGION_RETRY_MINUTES` and `REGION_RETRIES` in `core.py` set the early tries.
+- A station that asks once a day also transmits once a day, which keeps its radio from reaching the 25 days.
+
 ## 4.15.0 (2026-12-12)
 
 ### Nodes that have gone are left out of the site

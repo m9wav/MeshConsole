@@ -159,12 +159,40 @@ class Radio:
     for a node it does not hold, along the route it holds, as a flood (which a
     repeater does not answer) for one it holds without a route."""
 
-    def __init__(self, repeaters, contacts=None, refuses_call=False, old_firmware=False):
+    def __init__(self, repeaters, contacts=None, refuses_call=False, old_firmware=False,
+                 needs_contact=False, full=False, counts=None, mute=False):
         self.repeaters = repeaters
         self.contacts = contacts or {}
         self.refuses_call, self.old_firmware = refuses_call, old_firmware
+        # needs_contact: firmware that sends a request only to a node among
+        # its contacts.  full: no room for another contact.  counts: what the
+        # radio says it has sent and has waiting, [sent, waiting].  mute: it
+        # takes a call and never transmits it.
+        self.needs_contact, self.full, self.mute = needs_contact, full, mute
+        self.counts = counts
         self.handlers, self.frames, self.log, self.tasks = {}, [], [], []
         self.commands = self
+        if counts is not None:
+            self.get_stats_packets = self._stats_packets
+            self.get_stats_core = self._stats_core
+
+    async def _stats_packets(self):
+        return Event('STATS_PACKETS', {'recv': 10, 'sent': self.counts[0]})
+
+    async def _stats_core(self):
+        return Event('STATS_CORE', {'uptime_secs': 99, 'queue_len': self.counts[1]})
+
+    async def add_contact(self, contact):
+        self.log.append(('lend', contact['public_key'], contact['out_path_len'], contact['type']))
+        if self.full:
+            return Event('ERROR', {'error_code': 3})
+        self.contacts[contact['public_key']] = dict(contact)
+        return Event('OK', {})
+
+    async def remove_contact(self, key):
+        self.log.append(('take back', key))
+        self.contacts.pop(key, None)
+        return Event('OK', {})
 
     def subscribe(self, kind, fn):
         token = object()
@@ -196,6 +224,11 @@ class Radio:
         self.log.append(('call', filter, prefix_only))
         if self.refuses_call:
             return Event('ERROR', {})
+        if self.mute:
+            self.counts[1] += 1                        # one more waiting, none sent
+            return Event('OK', {'tag': tag})
+        if self.counts is not None:
+            self.counts[0] += 1
         tag_hex = tag.to_bytes(4, 'little').hex()
 
         async def answers():
@@ -212,8 +245,8 @@ class Radio:
         key = bytes(frame[1:33]).hex()
         held = self.contacts.get(key)
         self.log.append(('ask', key, held['out_path_len'] if held else None))
-        if self.old_firmware:
-            return Event('ERROR', {})
+        if self.old_firmware or (self.needs_contact and not held):
+            return Event('ERROR', {'error_code': 2})
         tag = len(self.frames).to_bytes(4, 'little')
         flood = bool(held) and held['out_path_len'] == -1
         said = self.repeaters.get(key, {}).get('regions')
@@ -252,6 +285,7 @@ def mc(monkeypatch):
         import meshconsole.backend.meshcore as module
         monkeypatch.setattr(module, 'REGION_ANSWER_MIN', 0.1)
         monkeypatch.setattr(module, 'REGION_ANSWER_WAIT', 0.3)
+        monkeypatch.setattr(module, 'REGION_QUEUE_WAIT', 0.05)
         yield module
     finally:
         sys.modules.pop('meshconsole.backend.meshcore', None)
@@ -335,10 +369,94 @@ class TestAsking:
         assert time.monotonic() - began < 0.25
 
     def test_a_radio_too_old_to_ask(self, mc):
-        found = ask(mc, Radio({KEY_A: {'regions': 'ex'}}, old_firmware=True))
+        radio = Radio({KEY_A: {'regions': 'ex'}}, old_firmware=True)
+        found = ask(mc, radio)
         assert found[0]['answered'] is False and 'firmware' in found[0]['note']
+        assert radio.contacts == {}                                   # and nothing is left in its contacts
         with pytest.raises(RuntimeError, match='firmware'):
             ask(mc, Radio({KEY_A: {'regions': 'ex'}}, refuses_call=True))
+
+    def test_older_firmware_is_lent_the_repeater_as_a_contact_for_the_question(self, mc):
+        # Firmware 1.14 sends such a request only to a node among its
+        # contacts, and needs it there to read the answer.
+        radio = Radio({KEY_A: {'regions': '*,ex'}}, needs_contact=True)
+        found = ask(mc, radio)
+        assert found[0]['answered'] and found[0]['regions'] == ['ex'] and found[0]['unscoped'] is True
+        steps = [s for s in radio.log if s[0] in ('ask', 'lend', 'take back')]
+        # Refused, lent as a repeater with a route straight to it, asked, taken back.
+        assert steps == [('ask', KEY_A, None), ('lend', KEY_A, 0, 2), ('ask', KEY_A, 0), ('take back', KEY_A)]
+        assert radio.contacts == {} and radio.listeners() == 0
+
+    def test_a_lent_contact_is_taken_back_when_the_repeater_stays_silent(self, mc):
+        radio = Radio({KEY_A: {'regions': None}}, needs_contact=True)
+        found = ask(mc, radio)
+        assert found[0]['answered'] is False and found[0]['note'] == 'it did not answer'
+        assert radio.log[-1] == ('take back', KEY_A) and radio.contacts == {}
+
+    def test_a_lent_contact_is_taken_back_when_the_second_try_breaks(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, needs_contact=True)
+        sent = radio.send
+
+        async def breaks_once_lent(frame, expected=None):
+            if radio.contacts:
+                raise OSError('serial port went away')
+            return await sent(frame, expected)
+        radio.send = breaks_once_lent
+        found = ask(mc, radio)
+        assert found[0]['note'] == 'the request could not be sent' and radio.contacts == {}
+
+    def test_a_radio_with_no_room_for_another_contact_says_so(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, needs_contact=True, full=True)
+        found = ask(mc, radio)
+        assert found[0]['answered'] is False and 'list may be full' in found[0]['note']
+        assert len(radio.frames) == 1 and ('take back', KEY_A) not in radio.log
+
+    def test_a_radio_whose_contact_list_is_full_is_not_made_to_drop_one(self, mc):
+        others = {f'{n:02x}' * 32: held(f'{n:02x}' * 32, hops=0) for n in range(4)}
+        radio = Radio({KEY_A: {'regions': 'ex'}}, contacts=others, needs_contact=True)
+        b = station(mc, radio)
+        b._radio_info = {'max_contacts': 4}
+        found = asyncio.run(b._discover_regions(0.05, None))
+        assert found[0]['answered'] is False and 'list is full' in found[0]['note']
+        assert not [s for s in radio.log if s[0] == 'lend'] and len(radio.contacts) == 4
+
+    def test_a_repeater_the_radio_holds_is_not_lent(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, contacts={KEY_A: held(KEY_A, hops=0)}, needs_contact=True)
+        found = ask(mc, radio)
+        assert found[0]['regions'] == ['ex'] and KEY_A in radio.contacts
+        assert not [s for s in radio.log if s[0] in ('lend', 'take back')]
+
+    def test_a_call_the_radio_never_transmitted_is_not_nobody_in_reach(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, counts=[0, 0], mute=True)
+        with pytest.raises(RuntimeError, match='did not transmit'):
+            ask(mc, radio)
+        assert radio.listeners() == 0
+
+    def test_a_radio_that_is_not_sending_is_not_given_another_call(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, counts=[0, 2], mute=True)
+        with pytest.raises(RuntimeError, match='did not transmit'):
+            ask(mc, radio)
+        assert not [s for s in radio.log if s[0] == 'call']           # two are waiting already
+        assert radio.counts == [0, 2]
+
+    def test_a_radio_busy_sending_is_still_asked(self, mc):
+        radio = Radio({KEY_A: {'regions': 'ex'}}, counts=[40, 1])
+        ticks = radio._stats_packets
+
+        async def sending():
+            radio.counts[0] += 1                                      # it is getting packets out
+            return await ticks()
+        radio.get_stats_packets = sending
+        assert ask(mc, radio)[0]['regions'] == ['ex']
+
+    def test_nobody_in_reach_of_a_radio_that_did_send(self, mc):
+        radio = Radio({}, counts=[7, 0])
+        assert ask(mc, radio) == [] and radio.counts[0] == 8
+
+    def test_a_radio_that_cannot_say_what_it_sent_is_asked_as_before(self, mc):
+        radio = Radio({}, counts=[0, 5], mute=True)
+        radio.get_stats_core = None                                   # no such question in this library
+        assert ask(mc, radio) == [] and ('call', 4, False) in radio.log
 
     def test_a_library_too_old_to_ask_says_so(self, mc):
         radio = Radio({})
@@ -739,6 +857,65 @@ class TestRound:
         b._connect_time = time.time() - 30
         t._ask_regions_when_due()
         assert b.rounds == 0 and not t.region_job().get('running')
+
+    def _half_an_hour_on(self, t, minutes=31):
+        """As if the last round had been that long ago."""
+        asked = t.db_handler.load_region_asks()['mc-1']
+        back = (datetime.fromisoformat(asked['asked_at']) - timedelta(minutes=minutes)).isoformat()
+        if asked['found']:
+            t.db_handler.store_region_answers('mc-1', [said(KEY_A, ['ex'])], back)
+        else:
+            t.db_handler.note_region_ask('mc-1', back, asked['note'])
+        t._region_tried['mc-1'] -= minutes * 60
+        t._region_next_check = 0
+        t._ask_regions_when_due()
+        _finish(t)
+
+    def test_a_call_nobody_answered_is_made_again_sooner_a_few_times(self, tool):
+        t = tool()
+        b = _radio(t, answers=[])
+        t._ask_regions_when_due()
+        _finish(t)
+        assert b.rounds == 1
+        t._region_next_check = 0
+        t._ask_regions_when_due()                                     # a minute later: too soon
+        _finish(t)
+        assert b.rounds == 1
+        for expected in (2, 3, 4):
+            self._half_an_hour_on(t)
+            assert b.rounds == expected
+        self._half_an_hour_on(t)                                      # three early tries, then the usual day
+        assert b.rounds == 4
+        self._half_an_hour_on(t, minutes=25 * 60)
+        assert b.rounds == 5
+        self._half_an_hour_on(t)                                      # and no early tries after that
+        assert b.rounds == 5
+
+    def test_a_call_that_was_answered_waits_out_the_interval(self, tool):
+        t = tool()
+        b = _radio(t)
+        t._ask_regions_when_due()
+        _finish(t)
+        self._half_an_hour_on(t)
+        assert b.rounds == 1
+
+    def test_early_tries_start_again_once_a_repeater_has_answered(self, tool):
+        t = tool()
+        answers = []
+        b = _radio(t, answers=answers)
+        t._ask_regions_when_due()
+        _finish(t)
+        for _ in range(3):
+            self._half_an_hour_on(t)
+        assert b.rounds == 4 and t._region_retries['mc-1'] == 3
+        answers.append(said(KEY_A, ['ex']))
+        self._half_an_hour_on(t, minutes=25 * 60)                     # the daily round finds one
+        assert b.rounds == 5
+        del answers[:]
+        self._half_an_hour_on(t, minutes=25 * 60)                     # the next finds none...
+        assert b.rounds == 6 and t._region_retries['mc-1'] == 0
+        self._half_an_hour_on(t)                                      # ...and is tried again early
+        assert b.rounds == 7
 
     def test_a_failed_round_is_not_tried_again_until_the_next_is_due(self, tool):
         t = tool('[Regions]\nask_every_hours = 6\n')

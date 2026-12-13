@@ -100,7 +100,11 @@ export function createRegions(ctx) {
                 </li>`;
             })}</ul>`;
         } else if (asked.length) {
-            body = html`<p class="tl-foot">No repeater answered the call. A repeater answers only when it hears this station's radio directly.</p>`;
+            // A round that failed says why; that is not "nobody answered".
+            const failed = asked.filter((a) => a.note);
+            body = failed.length
+                ? html`${failed.map((a) => html`<p class="tl-foot">${a.device_name ? html`<b>${a.device_name}</b>: ` : ''}${a.note}.</p>`)}`
+                : html`<p class="tl-foot">No repeater answered the call. A repeater answers only when it hears this station's radio directly.</p>`;
         } else {
             body = html`<p class="tl-foot">Nothing has been asked yet.</p>`;
         }

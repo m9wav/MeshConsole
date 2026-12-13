@@ -68,6 +68,10 @@ from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash
 # Stored traffic is gone through this far back for repeaters seen relaying,
 # or as far as the station's period if that is longer.
 RELAY_HISTORY_DAYS = 90
+# A call for repeaters that nobody answered is made again this many minutes
+# later, this many times, before the station goes back to its usual interval.
+REGION_RETRY_MINUTES = 30
+REGION_RETRIES = 3
 from meshconsole.regions import RegionBook
 from meshconsole.route_analyzer import RouteAnalyzer
 from meshconsole.route_decoder import RouteDecoder
@@ -184,6 +188,7 @@ class MeshtasticTool:
         self._region_ask_hours = self.settings.region_ask_hours
         self._region_next_check = 0.0
         self._region_tried: dict[str, float] = {}       # when each radio last asked on its own
+        self._region_retries: dict[str, int] = {}       # rounds since, each asked early after an empty one
         self._load_regions()
 
         # Called with each packet as it arrives, after it is stored.
@@ -1233,16 +1238,26 @@ class MeshtasticTool:
                 continue
             if now - (getattr(b, '_connect_time', 0.0) or 0.0) < 120:
                 continue                                      # just connected: let it settle first
-            last = (asks.get(b.device_id) or {}).get('asked_at')
+            asked = asks.get(b.device_id) or {}
+            last = asked.get('asked_at')
             try:
                 age = (datetime.now() - datetime.fromisoformat(last)).total_seconds() if last else None
             except ValueError:
                 age = None
+            wait = hours * 3600
+            # A call nobody answered may only have been unlucky (an answer is
+            # one short packet, sent once): ask again sooner, a few times.
+            # A round that failed is not, the reason will not have changed.
+            empty = bool(last) and not asked.get('found') and not asked.get('note')
+            early = self._region_retries.get(b.device_id, 0)
+            if empty and early < REGION_RETRIES:
+                wait = min(wait, REGION_RETRY_MINUTES * 60)
             # Whatever the database says, a radio asks on its own once per
-            # interval at most while this process runs.
-            if now - self._region_tried.get(b.device_id, 0.0) < hours * 3600:
+            # wait at most while this process runs.
+            if now - self._region_tried.get(b.device_id, 0.0) < wait:
                 continue
-            if age is None or age >= hours * 3600:
+            if age is None or age >= wait:
+                self._region_retries[b.device_id] = early + 1 if empty else 0
                 self._region_tried[b.device_id] = now
                 self.start_region_discovery(b.device_id)
                 return
