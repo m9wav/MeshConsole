@@ -1,4 +1,4 @@
-/* Stats: the "Gone quiet" panel.
+/* Nodes: the "Gone quiet" list.
  *
  *   /api/quiet[?backend=]   nodes silent for longer than is normal for them, the ones the
  *                           station heard most first; the ones lately heard again; and the
@@ -51,7 +51,7 @@ function span(ctx, from, to) {
 }
 
 function who(ctx, node, showNet) {
-    return ctx.html`<span class="sx-q-who">${ctx.packets.nodeRef(node.id, node.name || '')}${showNet ? ctx.packets.backendBadge(node.network) : ''}</span>`;
+    return ctx.html`<span class="nq-who">${ctx.packets.nodeRef(node.id, node.name || '')}${showNet ? ctx.packets.backendBadge(node.network) : ''}</span>`;
 }
 
 /** Render the panel into `el`. `quiet` is the /api/quiet answer; `opts.all` shows every row. */
@@ -59,7 +59,7 @@ export function renderQuiet(el, quiet, ctx, opts = {}) {
     const { html, setHTML, icon } = ctx;
     const showNet = !opts.net;
     if (quiet.reading) {
-        setHTML(el, html`<p class="faint sx-note">Stored traffic is being read to learn what is normal for each node.
+        setHTML(el, html`<p class="faint nq-note">Stored traffic is being read to learn what is normal for each node.
             That takes a few minutes the first time; nothing is called quiet until it is done.</p>`);
         return;
     }
@@ -67,43 +67,43 @@ export function renderQuiet(el, quiet, ctx, opts = {}) {
     const back = Array.isArray(quiet.back) ? quiet.back : [];
     const days = +quiet.days || 30;
     if (!quiet.judged) {
-        setHTML(el, html`<p class="faint sx-note">No node has a pattern to be held to yet. A node needs to have been heard
+        setHTML(el, html`<p class="faint nq-note">No node has a pattern to be held to yet. A node needs to have been heard
             on at least 7 days of a month before a silence can be called unusual for it.</p>`);
         return;
     }
     const shown = opts.all ? rows : rows.slice(0, SHOWN);
     const together = (Array.isArray(quiet.together) ? quiet.together : []).map((t) => html`
-        <p class="sx-q-together">${icon('triangle-alert')}<span><b>${t.count} of these were last heard ${span(ctx, t.from, t.to)}.</b>
+        <p class="nq-together">${icon('triangle-alert')}<span><b>${t.count} of these were last heard ${span(ctx, t.from, t.to)}.</b>
             That many going quiet together usually has one cause: a repeater this station hears them through has stopped
             passing packets on, or the station's own radio is hearing less than it did.</span></p>`);
     const list = rows.length
-        ? html`<div class="sx-q-scroll"><table class="table sx-q-table">
-            <thead><tr><th>Node</th><th class="sx-q-num">Silent for</th><th class="sx-q-num">Longest silence before</th><th>Usually heard</th><th>Last heard</th></tr></thead>
+        ? html`<div class="nq-scroll"><table class="table nq-table">
+            <thead><tr><th>Node</th><th class="nq-num">Silent for</th><th class="nq-num">Longest silence before</th><th>Usually heard</th><th>Last heard</th></tr></thead>
             <tbody>${shown.map((n) => {
                 const u = usually(n);
                 const away = +n.unheard_hours - +n.silent_hours;
                 return html`<tr>
                     <td>${who(ctx, n, showNet)}</td>
-                    <td class="sx-q-num num"><b>${fmtHours(n.silent_hours)}</b>${away >= 2
+                    <td class="nq-num num"><b>${fmtHours(n.silent_hours)}</b>${away >= 2
                         ? html` <span class="faint" data-tip="The station itself was not listening for ${fmtHours(away)} of the time since, which is not counted.">*</span>` : ''}</td>
-                    <td class="sx-q-num num">${fmtHours(n.longest_hours)}</td>
+                    <td class="nq-num num">${fmtHours(n.longest_hours)}</td>
                     <td><span class="num">${u.often}</span> <span class="faint">${u.how}</span></td>
                     <td>${when(ctx, n.last_heard)}</td>
                 </tr>`;
             })}</tbody></table></div>
-            ${rows.length > SHOWN ? html`<p class="sx-q-more"><button type="button" class="btn-link" data-quiet-all>${opts.all
+            ${rows.length > SHOWN ? html`<p class="nq-more"><button type="button" class="btn-link" data-quiet-all>${opts.all
                 ? `Show the ${SHOWN} heard most` : `Show all ${rows.length}`}</button></p>` : ''}`
-        : html`<p class="faint sx-note">Nothing has gone quiet. Every node with a pattern has been heard within its usual gaps.</p>`;
+        : html`<p class="faint nq-note">Nothing has gone quiet. Every node with a pattern has been heard within its usual gaps.</p>`;
     const less = Array.isArray(quiet.passing_less) ? quiet.passing_less : [];
     const fewer = less.length
-        ? html`<div class="sx-q-less">
+        ? html`<div class="nq-less">
             <h3>Still heard, but passing far fewer packets on</h3>
             <ul>${less.map((n) => html`<li>${who(ctx, n, showNet)} <span class="faint">passed packets on in
                 <b class="num">${+n.passed_hours || 0}</b> of the last 24 hours; before, ${passedBefore(n.passed_before)}${+n.days > 1
                     ? html`. <span class="num">${+n.days}</span> days now` : ''}. Its own packets still arrive, the last ${when(ctx, n.last_own)}.</span></li>`)}</ul>
         </div>` : '';
     const returned = back.length
-        ? html`<div class="sx-q-back">
+        ? html`<div class="nq-back">
             <h3>Heard again <span class="faint">in the last two days, after a silence beyond their normal</span></h3>
             <ul>${back.map((n) => html`<li>${who(ctx, n, showNet)} <span class="faint">back ${when(ctx, n.back_at)}, after
                 <span class="num">${fmtHours(n.away_hours)}</span> of silence</span></li>`)}</ul>
@@ -113,7 +113,7 @@ export function renderQuiet(el, quiet, ctx, opts = {}) {
         ${fewer}
         ${list}
         ${returned}
-        <p class="faint sx-q-foot">${rows.length} of the ${quiet.judged} nodes with a pattern. A node is listed when it has been silent for more
+        <p class="faint nq-foot">${rows.length} of the ${quiet.judged} nodes with a pattern. A node is listed when it has been silent for more
             than twice its longest silence of the month before, and for 12 hours at least. Hearing a node means a packet of its
             own or a packet it passed on, so a repeater that is relaying is not quiet however rarely it announces itself.
             A node silent for more than ${days} days has gone and is left out, as on the rest of the site.${less.length

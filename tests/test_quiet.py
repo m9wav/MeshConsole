@@ -741,8 +741,10 @@ class TestOverTheWeb:
 
 NODE = shutil.which('node')
 JS = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'src', 'meshconsole', 'static', 'js'))
-PANEL = os.path.join(JS, 'views', 'stats', 'quiet.js')
+PANEL = os.path.join(JS, 'views', 'nodes', 'quiet.js')
+NODES_VIEW = os.path.join(JS, 'views', 'nodes.js')
 STATS = os.path.join(JS, 'views', 'stats.js')
+CSS = os.path.normpath(os.path.join(JS, '..', 'css', 'views'))
 
 HARNESS = r"""
 import assert from 'node:assert/strict';
@@ -812,14 +814,14 @@ assert.match(drawn.markup, /<node mc:5555aaaa0001 Dark Tor>/);
 assert.match(drawn.markup, /<b class="num">1<\/b> of the last 24 hours; before, in every hour of a day/);
 assert.match(drawn.markup, /<span class="num">2<\/span> days now/);
 assert.match(drawn.markup, /Its own packets still arrive, the last <span data-tip="at 2026-12-13T09:00:00">/);
-assert.ok(drawn.markup.indexOf('sx-q-less') < drawn.markup.indexOf('sx-q-table'));
+assert.ok(drawn.markup.indexOf('nq-less') < drawn.markup.indexOf('nq-table'));
 assert.match(drawn.markup, /A repeater is listed as passing fewer packets on when/);
 m.renderQuiet(drawn, answer({ passing_less: [{ ...star, days: 1, passed_before: 19 }] }), ctx);
 assert.match(drawn.markup, /before, in at least 19 hours of a day\. Its own packets/);
 assert.doesNotMatch(drawn.markup, /days now/);
 assert.match(drawn.markup, /Nothing has gone quiet/);
 m.renderQuiet(drawn, answer({ quiet: many }), ctx);
-assert.doesNotMatch(drawn.markup, /sx-q-less|passing fewer packets on when/);
+assert.doesNotMatch(drawn.markup, /nq-less|passing fewer packets on when/);
 
 m.renderQuiet(drawn, answer({ back: [node(2, { back_at: '2026-12-13T02:00:00', away_hours: 36 })] }), ctx);
 assert.match(drawn.markup, /Heard again/);
@@ -837,12 +839,30 @@ def test_the_panel(tmp_path):
     assert done.stdout.strip().endswith('ok')
 
 
-def test_the_stats_page_reads_it_apart_from_the_rest():
-    with open(STATS, encoding='utf-8') as f:
+def test_the_list_is_on_the_nodes_page_behind_a_switch_that_says_how_many():
+    with open(NODES_VIEW, encoding='utf-8') as f:
         js = f.read()
-    assert "import { renderQuiet } from './stats/quiet.js';" in js
-    # Not among the requests the page waits for: working out every node's normal must not hold it up.
-    together = js[js.index('await Promise.all(['):js.index(']);', js.index('await Promise.all(['))]
-    assert '/api/quiet' not in together
-    assert "ctx.api.get('/api/quiet', { params: { backend: reqNet }, stream: 'stats-quiet' })" in js
-    assert 'data-quiet-section hidden' in js and "'stats-quiet'].forEach((s) => ctx.api.cancel(s))" in js
+    assert "import { renderQuiet } from './nodes/quiet.js';" in js
+    # The switch, with the count on it and a mark when something wants looking at.
+    assert 'data-nv-mode="quiet"' in js and 'data-quiet-count' in js and 'data-quiet-mark' in js
+    assert "show: p.show === 'quiet' ? 'quiet' : ''" in js
+    # Asked for apart from the node list, for the network chosen, and no more often than the server works it out.
+    assert "ctx.api.get('/api/quiet', { params: { backend: net }, stream: 'nodes-quiet' })" in js
+    assert 'const QUIET_FRESH = 120000;' in js and "ctx.api.cancel('nodes-quiet');" in js
+    # The node list changes with every packet: the quiet list is not drawn again each time it does.
+    assert 'if (quietDrawn && from.every((v, i) => v === quietDrawn[i])) return;' in js
+
+
+def test_it_is_no_longer_on_the_stats_page():
+    with open(STATS, encoding='utf-8') as f:
+        assert 'quiet' not in f.read().lower()
+    with open(os.path.join(CSS, 'stats.css'), encoding='utf-8') as f:
+        assert 'quiet' not in f.read().lower()
+    with open(os.path.join(CSS, 'nodes.css'), encoding='utf-8') as f:
+        css = f.read()
+    with open(PANEL, encoding='utf-8') as f:
+        panel = f.read()
+    import re
+    used = set(re.findall(r'\bnq-[a-z]+', panel))
+    assert used and 'sx-' not in panel
+    assert not [name for name in used if f'.{name}' not in css]        # every class the list uses has its rule

@@ -1,5 +1,18 @@
 # Changelog
 
+## 4.18.0 (2026-12-13)
+
+### Gone quiet is on the Nodes page
+
+- **The nodes that have gone quiet are now listed on the Nodes page, not at the foot of Stats.** They are nodes, and on Stats the list sat below the charts and the radios where it had to be scrolled to. A switch at the head of Nodes, "All nodes | Gone quiet", turns the page from one list to the other.
+- **The switch says how many have gone quiet**, so the number is in view whenever Nodes is open, and it carries an amber mark when the list has something that wants looking at: many nodes that went quiet together, or a repeater that is still heard but has all but stopped passing packets on.
+- **The page's choice of network applies to both lists**, and the count on the switch follows it. The list has its own address (`#/nodes?show=quiet`), and Back returns to the list you came from.
+- What is listed, and the rules for it, are as in 4.16.0 and 4.17.0. Nothing changes on the server.
+
+### Under the bonnet
+
+- `static/js/views/stats/quiet.js` is now `static/js/views/nodes/quiet.js`, and its styles moved from `stats.css` to `nodes.css` (classes `nq-…`). The Stats page no longer asks for `/api/quiet`. The Nodes page asks for it apart from the node list, at most once in two minutes, and draws the list again only when the answer or the choice of network changes, since the node list itself changes with every packet.
+
 ## 4.17.0 (2026-12-13)
 
 ### Gone quiet: the repeater that is still there but has stopped passing packets on

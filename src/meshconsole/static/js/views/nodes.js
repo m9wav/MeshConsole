@@ -2,12 +2,18 @@
  *
  * It lists the nodes heard within the period the server sets (30 days unless the
  * station says otherwise). The others are still known and still open from a packet
- * or message of their own; a search that only they match says so. */
+ * or message of their own; a search that only they match says so.
+ *
+ * A switch at the head turns the page to the nodes that have gone quiet
+ * (#/nodes?show=quiet): silent for longer than is normal for them, as the server
+ * works it out (/api/quiet, laid out by nodes/quiet.js). The switch carries how
+ * many there are, so the list does not have to be opened to know. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { backendBadge } from '../lib/packets.js';
 import { ago, fmtDateTime, parseTs } from '../lib/time.js';
 import { nodeState } from '../lib/nodes.js';
+import { renderQuiet } from './nodes/quiet.js';
 
 const COLS = [
     { id: 'name', label: 'Node' },
@@ -18,14 +24,23 @@ const COLS = [
 ];
 const STATE_TEXT = { online: 'Online', stale: 'Quiet', offline: 'Offline' };
 const STATE_DOT = { online: 'dot-ok', stale: 'dot-warn', offline: '' };
+const QUIET_FRESH = 120000; // the server works the answer out at most this often
 
 let ctx;
 let vlist;
 let cleanups = [];
 let mobileMq;
-let params = { q: '', net: '', state: '', sort: 'seen', dir: 'desc' };
+let params = { q: '', net: '', state: '', sort: 'seen', dir: 'desc', show: '' };
 let view = [];
 let loadError = null;
+let root = null;
+let quietSupported = true;
+let quiet = null;         // the /api/quiet answer for the network chosen, or null
+let quietNet = null;      // the network that answer (or the request for it) is for
+let quietAt = 0;          // when it was last asked for
+let quietError = null;
+let quietAll = false;     // every quiet node listed, not only the ones heard most
+let quietDrawn = null;    // what the quiet list was last drawn from, so that it is not drawn again for nothing
 const els = {};
 
 function rowHeight() {
@@ -79,7 +94,67 @@ function compute() {
     return counts;
 }
 
+const showingQuiet = () => params.show === 'quiet' && quietSupported;
+
+/** The switch between the two lists, and the quiet one when it is the one shown. */
+function renderMode() {
+    if (!root) return;
+    const on = showingQuiet();
+    root.classList.toggle('nv-is-quiet', on);
+    els.mode.hidden = !quietSupported;
+    els.mode.querySelectorAll('button').forEach((b) => {
+        const mine = (b.dataset.nvMode === 'quiet') === on;
+        b.setAttribute('aria-checked', mine ? 'true' : 'false');
+        b.tabIndex = mine ? 0 : -1;
+    });
+    const known = quiet && !quiet.reading;
+    els.quietCount.hidden = !known;
+    els.quietCount.textContent = known ? quiet.quiet.length.toLocaleString() : '';
+    // Many gone at once, or a repeater no longer passing packets on: worth a look without being asked.
+    const event = known && ((quiet.together || []).length || (quiet.passing_less || []).length);
+    els.quietMark.hidden = !event;
+    els.quietPane.hidden = !on;
+    if (!on) { quietDrawn = null; return; }
+    els.count.textContent = 'silent for longer than is normal for them';
+    // The node list changes with every packet; this list only when it is asked for again.
+    const from = [quiet, quietError, quietAll, params.net];
+    if (quietDrawn && from.every((v, i) => v === quietDrawn[i])) return;
+    quietDrawn = from;
+    if (quiet) renderQuiet(els.quiet, quiet, ctx, { all: quietAll, net: params.net });
+    else if (quietError) setHTML(els.quiet, ctx.ui.errorState({ title: 'Could not work out which nodes have gone quiet', text: quietError, retry: false }));
+    else setHTML(els.quiet, ctx.ui.skeletonRows(8));
+}
+
+/** Asked for apart from the node list: working out every node's normal must not hold the page up. */
+async function loadQuiet(force = false) {
+    if (!quietSupported || !root) return;
+    const net = params.net;
+    const reading = quiet && quiet.reading;
+    if (!force && quietNet === net && Date.now() - quietAt < (reading ? 30000 : QUIET_FRESH)) return;
+    if (quietNet !== net) { quiet = null; quietAll = false; }
+    quietNet = net;
+    quietAt = Date.now();
+    renderMode();
+    try {
+        const found = await ctx.api.get('/api/quiet', { params: { backend: net }, stream: 'nodes-quiet' });
+        if (net !== params.net || !root) return;
+        if (found && found.supported === false) quietSupported = false;
+        quiet = found && found.supported !== false && Array.isArray(found.quiet) ? found : null;
+        quietError = null;
+    } catch (e) {
+        if (ctx.api.isAbort(e) || !root) return;
+        if (e.status === 404 || e.status === 405) quietSupported = false;
+        if (net !== params.net) return;
+        if (!quietSupported) quiet = null;
+        else if (!quiet) quietError = e.message;      // otherwise keep showing the last answer
+    }
+    if (!quietSupported && params.show === 'quiet') { render(); return; }
+    renderMode();
+}
+
 function render() {
+    renderMode();
+    if (showingQuiet()) return;
     if (!ctx.nodes.loaded) {
         if (loadError) {
             els.state.hidden = false;
@@ -156,7 +231,7 @@ async function load(force = false) {
 function setParams(partial, replace = true) {
     const next = { ...params, ...partial };
     ctx.router.go('nodes', {
-        q: next.q, net: next.net, state: next.state,
+        show: next.show, q: next.q, net: next.net, state: next.state,
         sort: next.sort === 'seen' ? '' : next.sort,
         dir: next.sort === 'seen' && next.dir === 'desc' ? '' : next.dir,
     }, { replace });
@@ -166,13 +241,20 @@ export default {
     id: 'nodes',
     title: 'Nodes',
     icon: 'users',
-    keywords: 'devices stations repeaters directory',
+    keywords: 'devices stations repeaters directory quiet silent gone missing',
 
     mount(el, context) {
         ctx = context;
+        root = el;
         mobileMq = window.matchMedia('(max-width: 860px)');
         setHTML(el, html`
             <div class="pane-head nv-head">
+                <div class="seg nv-mode" role="radiogroup" aria-label="Which nodes to list" hidden>
+                    <button type="button" role="radio" data-nv-mode="" aria-checked="true">All nodes</button>
+                    <button type="button" role="radio" data-nv-mode="quiet" aria-checked="false">Gone quiet
+                        <b data-quiet-count hidden></b><span class="dot dot-warn" data-quiet-mark hidden
+                            data-tip="Many went quiet together, or a repeater has stopped passing packets on"></span></button>
+                </div>
                 <span class="input-wrap nv-search">${icon('search')}
                     <input class="input" type="search" placeholder="Search name, id or hardware…" aria-label="Search nodes">
                     <button type="button" class="input-clear" aria-label="Clear search" hidden>${icon('x')}</button></span>
@@ -191,11 +273,14 @@ export default {
             <div class="nv-body">
                 <div class="nv-grid pane-scroll" role="grid" aria-label="Nodes" tabindex="-1"></div>
                 <div class="nv-state pane-scroll" hidden></div>
+                <div class="nv-quiet pane-scroll" hidden><div class="card" data-quiet></div></div>
             </div>`);
         Object.assign(els, {
             search: el.querySelector('.nv-search input'), searchClear: el.querySelector('.nv-search .input-clear'),
             net: el.querySelector('.nv-net'), states: el.querySelector('.nv-states'), count: el.querySelector('.nv-count'),
             cols: el.querySelector('.nv-cols'), grid: el.querySelector('.nv-grid'), state: el.querySelector('.nv-state'),
+            mode: el.querySelector('.nv-mode'), quietCount: el.querySelector('[data-quiet-count]'), quietMark: el.querySelector('[data-quiet-mark]'),
+            quietPane: el.querySelector('.nv-quiet'), quiet: el.querySelector('[data-quiet]'),
         });
         vlist = new VirtualList(els.grid, { rowHeight, key: (n) => n.id, create: createRow });
 
@@ -213,6 +298,16 @@ export default {
             () => onSearch.cancel(),
             () => mobileMq.removeEventListener('change', onMq),
             on(el, 'click', '[data-net]', (e, b) => setParams({ net: b.dataset.net })),
+            // Turning to the other list is a step Back undoes; each list keeps the network chosen.
+            on(el, 'click', '[data-nv-mode]', (e, b) => { if (b.dataset.nvMode !== params.show) setParams({ show: b.dataset.nvMode }, false); }),
+            on(els.mode, 'keydown', '[data-nv-mode]', (e, b) => {
+                if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
+                e.preventDefault();
+                const next = b.dataset.nvMode === 'quiet' ? '' : 'quiet';
+                setParams({ show: next }, false);
+                requestAnimationFrame(() => { const t = els.mode && els.mode.querySelector(`[data-nv-mode="${next}"]`); if (t) t.focus(); });
+            }),
+            on(el, 'click', '[data-quiet-all]', () => { quietAll = !quietAll; renderMode(); }),
             on(el, 'click', '[data-state-filter]', (e, b) => setParams({ state: params.state === b.dataset.stateFilter ? '' : b.dataset.stateFilter })),
             on(el, 'click', '[data-sort]', (e, b) => {
                 const id = b.dataset.sort;
@@ -229,7 +324,7 @@ export default {
             ctx.store.subscribe('nodesVersion', () => render()),
             ctx.store.subscribe('prefs', () => vlist.invalidate()),
         ];
-        const tick = setInterval(() => { if (!document.hidden) render(); }, 60000); // keep "last heard" honest
+        const tick = setInterval(() => { if (!document.hidden) { render(); loadQuiet(); } }, 60000); // keep "last heard" honest
         cleanups.push(() => clearInterval(tick));
     },
 
@@ -239,9 +334,16 @@ export default {
             state: STATE_TEXT[p.state] ? p.state : '',
             sort: COLS.some((c) => c.id === p.sort) ? p.sort : 'seen',
             dir: p.dir === 'asc' || p.dir === 'desc' ? p.dir : (COLS.some((c) => c.id === p.sort) && p.sort !== 'seen' ? 'asc' : 'desc'),
+            show: p.show === 'quiet' ? 'quiet' : '',
         };
         if (ctx.nodes.loaded) render();
+        else renderMode();
         load();
+        loadQuiet();
+    },
+
+    onRefresh() {
+        loadQuiet(); // no more often than the server works it out
     },
 
     unmount() {
@@ -249,5 +351,13 @@ export default {
         cleanups = [];
         if (vlist) vlist.destroy();
         vlist = null;
+        ctx.api.cancel('nodes-quiet');
+        root = null;
+        quiet = null;
+        quietNet = null;
+        quietAt = 0;
+        quietError = null;
+        quietAll = false;
+        quietDrawn = null;
     },
 };
