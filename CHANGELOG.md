@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.16.1 (2026-12-13)
+
+### The first reading of stored traffic no longer slows the site
+
+- **The site stays quick while the Gone quiet panel reads the station's stored traffic.** 4.16.0 reads it once, in the background, at the first start. On a station with 294,358 packets from 60 days that took 220 seconds, and for those 220 seconds the node list took 3 to 4.5 seconds to answer where it takes 0.3. The reading worked without a break, and a thread that does so makes every request beside it wait its turn at each read of the database. It now works in bursts of 25 packets and stops after each for as long as the burst took. In a test with a request as heavy as the node list, the request took 1.7 times as long beside the reading where it had taken 11 times. The reading itself takes about twice as long, and the panel says it is under way until it is done.
+- **`GET /api/quiet` answers at once while that reading is under way.** It took 5 seconds on the same station, working through half a history from which nothing can be judged.
+
 ## 4.16.0 (2026-12-13)
 
 ### Gone quiet: the nodes that have fallen silent

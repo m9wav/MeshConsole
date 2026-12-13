@@ -69,6 +69,8 @@ from meshconsole.quiet import Sightings, days_kept, survey
 # Stored traffic is gone through this far back for repeaters seen relaying,
 # or as far as the station's period if that is longer.
 RELAY_HISTORY_DAYS = 90
+# Stored packets read for sightings between two pauses (see _backfill_sightings).
+SIGHTINGS_BURST = 25
 # A call for repeaters that nobody answered is made again this many minutes
 # later, this many times, before the station goes back to its usual interval.
 REGION_RETRY_MINUTES = 30
@@ -817,10 +819,13 @@ class MeshtasticTool:
         ``{node id: hour}`` heard by something the sightings do not hold.
         ``reading`` is true until stored traffic has been read for them."""
         keep = self._quiet_days()
+        read = self.sightings.read
+        if read is None or read < days_kept(keep):
+            # Nothing can be judged from half a history, so nothing is worked out.
+            return {'days': keep, 'judged': {}, 'quiet': [], 'back': [], 'together': [], 'reading': True}
         found = survey(self.sightings.rows(keep), keep_days=keep,
                        skip=self.get_local_node_ids(), also=also)
-        read = self.sightings.read
-        found['reading'] = read is None or read < days_kept(keep)
+        found['reading'] = False
         return found
 
     def _on_backend_state(self, backend: MeshBackend, up: bool) -> None:
@@ -1676,6 +1681,7 @@ class MeshtasticTool:
         started = time.time()
         since = (datetime.now() - timedelta(days=days)).isoformat()
         packets = 0
+        burst = time.perf_counter()
         for stamp, _, sender, raw in self.db_handler.iter_packets_since(since, upto):
             if self._closing.is_set():
                 self.sightings.flush()
@@ -1684,11 +1690,15 @@ class MeshtasticTool:
             self.sightings.note_packet(sender, stamp)
             if raw is not None and raw.get('path') and is_travelled(raw):
                 self.sightings.note_relays(self.path_solver.passed_on(raw['path'], path_hash_size(raw)), stamp)
-            if packets % 500 == 0:
-                # Naming hops is work; leave the processor to the live traffic between batches.
-                time.sleep(0.01)
+            if packets % SIGHTINGS_BURST == 0:
+                # Naming hops is work, and a thread that works without a
+                # break makes every request beside it wait its turn at each
+                # read of the database.  So it works in short bursts and
+                # stops after each for as long as the burst took.
+                self._closing.wait(max(0.002, time.perf_counter() - burst))
                 if packets % 20000 == 0:
                     self.sightings.flush()
+                burst = time.perf_counter()
         self.sightings.mark_read(days)
         if packets:
             logger.info(f"Sightings: read {packets} stored packets of the last {days:g} days "

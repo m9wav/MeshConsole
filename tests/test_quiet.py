@@ -426,6 +426,54 @@ class TestInTheStation:
         finally:
             longer.cleanup()
 
+    def test_until_stored_traffic_has_been_read_nothing_is_worked_out(self, tmp_path):
+        t = _tool(tmp_path)
+        try:
+            now = hour_of(datetime.now().timestamp())
+            for hour in hourly(now - 40):
+                t.sightings.note('!a1b2c3d4', hour * 3600)
+            for hour in range(now - 70 * 24, now + 1):
+                t.sightings.listening('meshtastic', hour * 3600)
+            assert [e['id'] for e in t.quiet_nodes()['quiet']] == ['!a1b2c3d4']
+            t.sightings.read = None                                     # as at the first start, the reading under way
+            found = t.quiet_nodes()
+            assert found['reading'] is True and found['quiet'] == [] and found['judged'] == {} and found['days'] == 30
+            t.sightings.read = 30                                       # read once, for a shorter period than now
+            assert t.quiet_nodes()['reading'] is True
+        finally:
+            t.cleanup()
+
+    def test_a_reading_cut_short_is_done_again_at_the_next_start(self, tmp_path):
+        def stored(db):
+            _known(db)
+            for i in range(60):
+                db.log_packet(_mc('aa1100bb2200', 3, hours_ago=72 + i))
+        t = _tool(tmp_path, before=stored)
+        try:
+            assert t.sightings.read == 60
+            t.sightings.read = None
+            t._closing.set()                                            # the station is stopping
+            t._backfill_sightings(t.db_handler.last_packet_rowid())
+            assert t.sightings.read is None and t.db_handler.node_hours_read() == 60    # (the mark of the first reading)
+        finally:
+            t.cleanup()
+
+    def test_the_reading_stops_for_breath(self, tmp_path, monkeypatch):
+        def stored(db):
+            _known(db)
+            for i in range(60):
+                db.log_packet(_mc('aa1100bb2200', 3, hours_ago=72 + i))
+        t = _tool(tmp_path, before=stored)
+        try:
+            waits = []
+            monkeypatch.setattr(t._closing, 'wait', lambda timeout=None: waits.append(timeout) or False)
+            t.sightings.read = None
+            t._backfill_sightings(t.db_handler.last_packet_rowid())
+            assert t.sightings.read == 60
+            assert len(waits) == 2 and all(w >= 0.002 for w in waits)   # sixty packets, a pause after every twenty-five
+        finally:
+            t.cleanup()
+
     def test_the_station_marks_the_hours_it_listens_to_each_network(self, tmp_path):
         t = _tool(tmp_path)
         try:
@@ -515,10 +563,13 @@ class TestOverTheWeb:
     def test_while_stored_traffic_is_being_read_the_answer_is_not_kept(self, tmp_db):
         orch, _, client = make(tmp_db, security={})
         asked = []
-        orch.quiet_nodes = lambda also=None: asked.append(1) or _answer(reading=True, quiet=[], together=[])
-        assert client.get('/api/quiet').get_json()['reading'] is True
+        reading = {'days': 30, 'judged': {}, 'quiet': [], 'back': [], 'together': [], 'reading': True}
+        orch.quiet_nodes = lambda also=None: asked.append(1) or dict(reading)
+        body = client.get('/api/quiet').get_json()
+        assert body['reading'] is True and body['judged'] == 0 and body['quiet'] == [] and body['days'] == 30
+        assert client.get('/api/quiet?backend=meshcore').get_json()['reading'] is True
         client.get('/api/quiet')
-        assert len(asked) == 2
+        assert len(asked) == 3
 
     def test_a_channel_message_under_a_name_one_node_alone_has_is_that_node_heard(self, tmp_db):
         key = '1111aaaa2222' + '0' * 52
