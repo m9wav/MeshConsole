@@ -1,5 +1,26 @@
 # Changelog
 
+## 4.17.0 (2026-12-13)
+
+### Gone quiet: the repeater that is still there but has stopped passing packets on
+
+- **The panel now names a repeater that is still heard while far fewer packets come through it than did.** The first version could not show this. A repeater that announces itself twice a day has been heard, so it is not quiet, even when it has all but stopped passing other nodes' packets on; only the nodes behind it were listed. That is what happened on one of the two stations this was measured on: 76 nodes went quiet within five hours of each other, and the repeater they had all come through was missing from the list because its own announcements still arrived.
+- **It is listed above the table, under "Still heard, but passing far fewer packets on"**, with the hours of the last 24 in which it passed a packet on, what it did before, how many days it has been so, and when a packet of its own was last heard.
+- **The rule.** A repeater has a normal of this kind when it was heard passing packets on in at least 18 hours of a day, on every day but one of the 30 before the fall began. It is listed when each day since has come to under a third of that, a packet of its own has been heard within the last day, and it is neither quiet nor just heard again. A fall that began longer ago than `[Web] hide_nodes_after_days` is what is normal for it now, and it is left out. Days are 24 hours of the station's listening, as elsewhere in the panel.
+
+### Measured before it was built
+
+On the same two stations' traffic as 4.16.0, hour by hour over seven weeks.
+
+- **The rule as shipped lists a repeater three times on each station in seven weeks.** On one: the repeater whose fault is described above, from 18 hours after it began and still listed; one repeater for an hour; and one for 8 hours in its third week of passing nothing on. On the other: the station's own nearest repeater for 5 hours on the day it was being worked on, and another repeater twice (13 hours and 3).
+- **Requiring a packet of the repeater's own within the day is what makes the rule usable.** Without it the same figures list 99 and 40 episodes: repeaters on their way to going quiet, which the panel shows soon enough as quiet, and every repeater behind a failed one.
+- **Looser rules were tried and dropped.** "Heard in far fewer hours of a day than ever in the month before", for any node and counting its own packets too, lists little (none or one node on a typical day), but in most settings 70% to 95% of what it lists is back to normal a day later. For repeaters, lowering the floor from 18 hours to 12 roughly trebles the episodes, and forgiving seven bad days in place of one while asking only for a fall to under half lists some sixty on each station; neither finds another real fault.
+- **What it costs in time.** A repeater heard in every hour is listed 17 hours after it stops, the time it takes its last 24 hours to fall under a third. The cluster of quiet nodes behind it shows after 12.
+
+### Under the bonnet
+
+- `meshconsole.quiet.passing_less(relayed, now, tick, most_days)` holds the rule; `survey()` returns the repeaters under `passing_less`, and `GET /api/quiet` passes them on with their names (`passed_hours`, `passed_before`, `days`, `last_own`, `last_passed`). Nothing new is stored: the hours a repeater was heard passing packets on are already in `node_hours`.
+
 ## 4.16.1 (2026-12-13)
 
 ### The first reading of stored traffic no longer slows the site

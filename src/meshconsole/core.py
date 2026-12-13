@@ -822,7 +822,7 @@ class MeshtasticTool:
         read = self.sightings.read
         if read is None or read < days_kept(keep):
             # Nothing can be judged from half a history, so nothing is worked out.
-            return {'days': keep, 'judged': {}, 'quiet': [], 'back': [], 'together': [], 'reading': True}
+            return {'days': keep, 'judged': {}, 'quiet': [], 'back': [], 'passing_less': [], 'together': [], 'reading': True}
         found = survey(self.sightings.rows(keep), keep_days=keep,
                        skip=self.get_local_node_ids(), also=also)
         found['reading'] = False

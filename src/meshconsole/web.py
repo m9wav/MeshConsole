@@ -2176,7 +2176,9 @@ def create_app(orchestrator):
         """The nodes that have gone quiet: silent for longer than is normal
         for them (see meshconsole.quiet), the ones the station heard most
         first; and the ones heard again in the last two days after such a
-        silence.  A repeater that is passing packets on has been heard."""
+        silence.  A repeater that is passing packets on has been heard; one
+        whose own packets still arrive while far fewer come through it than
+        did is listed apart (``passing_less``)."""
         backend_filter = backend_arg()
         cache_key = f"quiet:{backend_filter or ''}"
         cached = cache.get(cache_key, ttl=120)
@@ -2188,7 +2190,7 @@ def create_app(orchestrator):
         try:
             found = survey(also=_said_hours())
             wanted = [backend_filter] if backend_filter else list(found['judged'])
-            listed = {key: [e for e in found[key] if e['network'] in wanted] for key in ('quiet', 'back')}
+            listed = {key: [e for e in found.get(key) or [] if e['network'] in wanted] for key in ('quiet', 'back', 'passing_less')}
             ids = [e['id'] for key in listed for e in listed[key]]
             names = orchestrator.resolve_node_names_bulk(ids) if ids else {}
             for key in listed:
@@ -2202,6 +2204,7 @@ def create_app(orchestrator):
                 'judged': sum(found['judged'].get(net, 0) for net in wanted),
                 'quiet': listed['quiet'],
                 'back': listed['back'],
+                'passing_less': listed['passing_less'],
                 'together': [t for t in found['together'] if t['network'] in wanted],
             })
         except Exception as e:

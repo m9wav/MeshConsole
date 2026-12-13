@@ -1,7 +1,8 @@
 /* Stats: the "Gone quiet" panel.
  *
  *   /api/quiet[?backend=]   nodes silent for longer than is normal for them, the ones the
- *                           station heard most first, and the ones lately heard again
+ *                           station heard most first; the ones lately heard again; and the
+ *                           repeaters still heard that pass far fewer packets on than they did
  *
  * What makes a node quiet is decided by the server (meshconsole.quiet); this only lays it out.
  * Lengths of time are in hours the station was listening. */
@@ -26,6 +27,12 @@ export function usually(node) {
     if (relay && own * 4 <= relay) how = 'passing packets on';
     else if (relay) how = 'its own packets and passing others on';
     return { often, how };
+}
+
+/** What a repeater passed on before: 24 -> "in every hour of a day", 19 -> "in at least 19 hours of a day" */
+export function passedBefore(hours) {
+    const h = Math.round(+hours) || 0;
+    return h >= 24 ? 'in every hour of a day' : `in at least ${h} hours of a day`;
 }
 
 function when(ctx, stamp) {
@@ -87,6 +94,14 @@ export function renderQuiet(el, quiet, ctx, opts = {}) {
             ${rows.length > SHOWN ? html`<p class="sx-q-more"><button type="button" class="btn-link" data-quiet-all>${opts.all
                 ? `Show the ${SHOWN} heard most` : `Show all ${rows.length}`}</button></p>` : ''}`
         : html`<p class="faint sx-note">Nothing has gone quiet. Every node with a pattern has been heard within its usual gaps.</p>`;
+    const less = Array.isArray(quiet.passing_less) ? quiet.passing_less : [];
+    const fewer = less.length
+        ? html`<div class="sx-q-less">
+            <h3>Still heard, but passing far fewer packets on</h3>
+            <ul>${less.map((n) => html`<li>${who(ctx, n, showNet)} <span class="faint">passed packets on in
+                <b class="num">${+n.passed_hours || 0}</b> of the last 24 hours; before, ${passedBefore(n.passed_before)}${+n.days > 1
+                    ? html`. <span class="num">${+n.days}</span> days now` : ''}. Its own packets still arrive, the last ${when(ctx, n.last_own)}.</span></li>`)}</ul>
+        </div>` : '';
     const returned = back.length
         ? html`<div class="sx-q-back">
             <h3>Heard again <span class="faint">in the last two days, after a silence beyond their normal</span></h3>
@@ -95,10 +110,12 @@ export function renderQuiet(el, quiet, ctx, opts = {}) {
         </div>` : '';
     setHTML(el, html`
         ${together}
+        ${fewer}
         ${list}
         ${returned}
         <p class="faint sx-q-foot">${rows.length} of the ${quiet.judged} nodes with a pattern. A node is listed when it has been silent for more
             than twice its longest silence of the month before, and for 12 hours at least. Hearing a node means a packet of its
             own or a packet it passed on, so a repeater that is relaying is not quiet however rarely it announces itself.
-            A node silent for more than ${days} days has gone and is left out, as on the rest of the site.</p>`);
+            A node silent for more than ${days} days has gone and is left out, as on the rest of the site.${less.length
+                ? ` A repeater is listed as passing fewer packets on when it did so in at least 18 hours of a day through the month before and now does in under a third as many, while packets of its own still arrive.` : ''}</p>`);
 }

@@ -13,7 +13,7 @@ from meshconsole.core import MeshtasticTool
 from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.quiet import (
     BACK_HOURS, FLOOR_HOURS, LISTENING, NAMED, OWN, SOLVED, Sightings, clock_of, days_kept, hour_of, is_node,
-    judge, listening, normal_at, stamp_of, survey)
+    judge, listening, normal_at, passing_less, stamp_of, survey)
 from tests.test_orchestrator import AUTO_CONFIG, add_fake, clean_env, write_config  # noqa: F401  (clean_env is a fixture)
 from tests.test_path_solver import A, B, C, solver
 from tests.test_web import _packet, _ts, make
@@ -230,6 +230,123 @@ class TestSurvey:
         assert survey(mesh, now=NOW * 3600)['together'] == []
 
 
+# ── Still heard, but passing far fewer packets on ─────────────────
+
+def passing(last_day, days=40, hours=range(24)):
+    """Heard passing packets on in ``hours`` of each of ``days`` days, the last of them ``last_day`` days before NOW."""
+    return sorted(NOW - (last_day + d) * 24 - h for d in range(days) for h in hours)
+
+
+class TestPassingLess:
+    def test_a_repeater_that_passes_packets_on_as_ever(self):
+        assert passing_less(passing(0), NOW, always) is None
+
+    def test_one_that_has_all_but_stopped(self):
+        relayed = sorted(passing(1) + [NOW - 5])                     # every hour for forty days, then one hour in the last day
+        assert passing_less(relayed, NOW, always) == {'days': 1, 'hours': 1, 'before': 24}
+
+    def test_it_is_under_a_third_of_what_it_did_or_it_is_not_said(self):
+        seven = sorted(passing(1) + [NOW - h for h in range(7)])
+        eight = sorted(passing(1) + [NOW - h for h in range(8)])
+        assert passing_less(seven, NOW, always)['hours'] == 7
+        assert passing_less(eight, NOW, always) is None
+
+    def test_how_many_days_it_has_been_so(self):
+        relayed = sorted(passing(4) + [NOW - 30, NOW - 60, NOW - 80])
+        assert passing_less(relayed, NOW, always) == {'days': 4, 'hours': 0, 'before': 24}
+
+    def test_its_normal_is_the_month_before_the_fall_not_the_fall_itself(self):
+        # Ten days on, the days of the fall are a third of its month; it is still held to the month before them.
+        relayed = sorted(passing(10) + [NOW - d * 24 - 3 for d in range(10)])
+        assert passing_less(relayed, NOW, always) == {'days': 10, 'hours': 1, 'before': 24}
+
+    def test_after_the_stations_period_that_is_what_is_normal_for_it_now(self):
+        relayed = passing(10)
+        assert passing_less(relayed, NOW, always, most_days=30)['days'] == 10
+        assert passing_less(relayed, NOW, always, most_days=9) is None
+
+    def test_one_bad_day_before_is_forgiven_and_two_are_its_pattern(self):
+        one = sorted(set(passing(1)) - {NOW - 10 * 24 - h for h in range(24)})
+        two = sorted(set(one) - {NOW - 20 * 24 - h for h in range(24)})
+        assert passing_less(one, NOW, always) == {'days': 1, 'hours': 0, 'before': 24}
+        assert passing_less(two, NOW, always) is None
+
+    def test_a_repeater_that_never_passed_much_on_has_no_such_normal(self):
+        relayed = passing(1, hours=range(17))                        # seventeen hours of every day
+        assert passing_less(relayed, NOW, always) is None
+        assert passing_less(passing(1, hours=range(18)), NOW, always) == {'days': 1, 'hours': 0, 'before': 18}
+
+    def test_a_repeater_not_there_through_the_month_before_has_no_normal(self):
+        assert passing_less(passing(1, days=28), NOW, always) is None
+        assert passing_less(passing(1, days=29), NOW, always)['before'] == 24      # the one day forgiven
+
+    def test_a_new_station_goes_by_the_days_it_has(self):
+        fortnight = clock_of(list(range(NOW - 14 * 24 + 1, NOW + 1)))
+        longer = clock_of(list(range(NOW - 16 * 24 + 1, NOW + 1)))
+        assert passing_less(passing(1), NOW, fortnight) is None
+        assert passing_less(passing(1), NOW, longer) == {'days': 1, 'hours': 0, 'before': 24}
+
+    def test_days_are_days_of_listening(self):
+        # The station was off for the last two days by the clock: nothing has been heard to fall.
+        off = clock_of(list(range(NOW - 100 * 24, NOW - 47)))
+        assert passing_less(passing(2), NOW, off) is None
+        assert passing_less(passing(2), NOW, always)['days'] == 2
+
+    def test_what_is_yet_to_come_is_not_counted(self):
+        assert passing_less(passing(0), NOW - 30 * 24, always) is None
+
+
+class TestSurveyOfPassingLess:
+    STAR, GONE, LOCAL = 'mc:5555aaaa0001', 'mc:5555aaaa0002', 'mc:5555aaaa0009'
+
+    def _mesh(self, own_ago=2):
+        """A repeater that relayed in every hour and announced itself twice a day; the relaying stopped a day and a half ago."""
+        mesh = marks('meshcore', range(NOW - 70 * 24, NOW + 1))
+        for node in (self.STAR, self.LOCAL):
+            mesh += rows(node, hourly(NOW - 36, days=40), SOLVED)
+            mesh += rows(node, [NOW - own_ago - 12 * i for i in range(80)])
+        mesh += rows(self.STAR, [NOW - 20], NAMED)                   # one packet came through it since
+        mesh += rows(self.LOCAL, [NOW - 20], NAMED)
+        return mesh
+
+    def test_a_repeater_still_heard_that_has_stopped_passing_packets_on(self):
+        found = survey(self._mesh(), now=NOW * 3600, skip=[self.LOCAL])
+        assert found['quiet'] == [] and found['back'] == []
+        assert found['passing_less'] == [{
+            'id': self.STAR, 'network': 'meshcore', 'passed_hours': 1, 'passed_before': 24, 'days': 1,
+            'last_own': stamp_of(NOW - 2), 'last_passed': stamp_of(NOW - 20)}]
+
+    def test_with_none_of_its_own_packets_in_the_day_it_is_not_known_to_be_there(self):
+        # Silent for 26 hours but for one packet passed on: not yet quiet (its own packets were 12 hours apart), and not this either.
+        found = survey(self._mesh(own_ago=26), now=NOW * 3600, skip=[self.LOCAL])
+        assert found['passing_less'] == [] and found['quiet'] == []
+
+    def test_one_that_is_quiet_is_listed_as_quiet_and_only_there(self):
+        mesh = marks('meshcore', range(NOW - 70 * 24, NOW + 1)) + rows(self.GONE, hourly(NOW - 36, days=40), SOLVED | OWN)
+        found = survey(mesh, now=NOW * 3600)
+        assert [e['id'] for e in found['quiet']] == [self.GONE] and found['passing_less'] == []
+
+    def test_one_just_heard_again_is_listed_as_back_and_only_there(self):
+        mesh = marks('meshcore', range(NOW - 70 * 24, NOW + 1)) + rows(self.GONE, hourly(NOW - 36, days=40) + [NOW - 1], SOLVED | OWN)
+        found = survey(mesh, now=NOW * 3600)
+        assert [e['id'] for e in found['back']] == [self.GONE] and found['passing_less'] == []
+
+    def test_the_one_that_passed_most_on_comes_first(self):
+        lesser = 'mc:5555aaaa0003'
+        mesh = self._mesh()
+        mesh += rows(lesser, [h for h in hourly(NOW - 36, days=40) if h % 24 < 20], SOLVED)
+        mesh += rows(lesser, [NOW - 3 - 12 * i for i in range(80)])
+        found = survey(mesh, now=NOW * 3600, skip=[self.LOCAL])
+        assert [(e['id'], e['passed_before']) for e in found['passing_less']] == [(self.STAR, 24), (lesser, 20)]
+
+    def test_it_stays_listed_for_the_stations_period_and_no_longer(self):
+        mesh = marks('meshcore', range(NOW - 100 * 24, NOW + 1))
+        mesh += rows(self.STAR, hourly(NOW - 12 * 24, days=45), SOLVED)
+        mesh += rows(self.STAR, [NOW - 2 - 12 * i for i in range(120)])
+        assert survey(mesh, now=NOW * 3600, keep_days=30)['passing_less'][0]['days'] == 12
+        assert survey(mesh, now=NOW * 3600, keep_days=10)['passing_less'] == []
+
+
 class TestIds:
     def test_which_senders_are_nodes(self):
         assert is_node('mc:4404e7979448') and is_node('!a1b2c3d4')
@@ -438,6 +555,7 @@ class TestInTheStation:
             t.sightings.read = None                                     # as at the first start, the reading under way
             found = t.quiet_nodes()
             assert found['reading'] is True and found['quiet'] == [] and found['judged'] == {} and found['days'] == 30
+            assert found['passing_less'] == []
             t.sightings.read = 30                                       # read once, for a shorter period than now
             assert t.quiet_nodes()['reading'] is True
         finally:
@@ -524,7 +642,10 @@ def _answer(**extra):
              'longest_hours': 2, 'limit_hours': 12.0, 'days_heard': 30, 'hours_heard': 700, 'hours_a_day': 23.4,
              'own_hours': 20, 'relay_hours': 690, 'unheard_hours': 40}
     other = dict(entry, id='!a1b2c3d4', network='meshtastic', hours_a_day=6.0)
+    star = {'id': 'mc:5555aaaa0001', 'network': 'meshcore', 'passed_hours': 1, 'passed_before': 24, 'days': 2,
+            'last_own': _ts(60), 'last_passed': _ts(20 * 60)}
     found = {'now': _ts(), 'days': 30, 'judged': {'meshcore': 12, 'meshtastic': 5}, 'quiet': [entry, other], 'back': [],
+             'passing_less': [star],
              'together': [{'count': 9, 'from': _ts(42 * 60), 'to': _ts(39 * 60), 'network': 'meshcore'}], 'reading': False}
     found.update(extra)
     return found
@@ -545,11 +666,29 @@ class TestOverTheWeb:
         assert [(e['id'], e['name']) for e in body['quiet']] == [('mc:1111aaaa2222', 'Hill Top'), ('!a1b2c3d4', '')]
         assert body['together'][0]['count'] == 9 and body['back'] == []
 
+    def test_the_repeaters_passing_fewer_packets_on_with_their_names(self, tmp_db):
+        orch, _, client = make(tmp_db, security={})
+        orch.quiet_nodes = lambda also=None: _answer()
+        orch.resolve_node_names_bulk = lambda ids, db_fallback=True: {'mc:5555aaaa0001': 'Dark Tor'}
+        body = client.get('/api/quiet').get_json()
+        assert [(e['id'], e['name'], e['passed_hours'], e['passed_before'], e['days']) for e in body['passing_less']] == [
+            ('mc:5555aaaa0001', 'Dark Tor', 1, 24, 2)]
+        assert client.get('/api/quiet?backend=meshcore').get_json()['passing_less'][0]['name'] == 'Dark Tor'
+
+    def test_an_answer_without_them_is_an_answer_with_none(self, tmp_db):
+        orch, _, client = make(tmp_db, security={})
+        answer = _answer()
+        del answer['passing_less']
+        orch.quiet_nodes = lambda also=None: answer
+        body = client.get('/api/quiet').get_json()
+        assert body['passing_less'] == [] and len(body['quiet']) == 2
+
     def test_one_network_at_a_time(self, tmp_db):
         orch, _, client = make(tmp_db, security={})
         orch.quiet_nodes = lambda also=None: _answer()
         body = client.get('/api/quiet?backend=meshtastic').get_json()
         assert [e['id'] for e in body['quiet']] == ['!a1b2c3d4'] and body['judged'] == 5 and body['together'] == []
+        assert body['passing_less'] == []
         assert client.get('/api/quiet?backend=nonsense').status_code == 400
 
     def test_it_is_worked_out_once_for_everybody_asking(self, tmp_db):
@@ -661,6 +800,26 @@ assert.doesNotMatch(drawn.markup, /<net meshcore>/);
 // the station was off for part of the silence: said, and not counted
 m.renderQuiet(drawn, answer({ quiet: [node(1, { silent_hours: 15, unheard_hours: 40 })] }), ctx);
 assert.match(drawn.markup, /was not listening for 25 h of the time since/);
+
+// a repeater still heard that has all but stopped passing packets on: above the table, and in the footer's account of the rules
+assert.equal(m.passedBefore(24), 'in every hour of a day');
+assert.equal(m.passedBefore(19), 'in at least 19 hours of a day');
+const star = { id: 'mc:5555aaaa0001', name: 'Dark Tor', network: 'meshcore', passed_hours: 1, passed_before: 24, days: 2,
+    last_own: '2026-12-13T09:00:00', last_passed: '2026-12-12T14:00:00' };
+m.renderQuiet(drawn, answer({ quiet: many, passing_less: [star] }), ctx);
+assert.match(drawn.markup, /Still heard, but passing far fewer packets on/);
+assert.match(drawn.markup, /<node mc:5555aaaa0001 Dark Tor>/);
+assert.match(drawn.markup, /<b class="num">1<\/b> of the last 24 hours; before, in every hour of a day/);
+assert.match(drawn.markup, /<span class="num">2<\/span> days now/);
+assert.match(drawn.markup, /Its own packets still arrive, the last <span data-tip="at 2026-12-13T09:00:00">/);
+assert.ok(drawn.markup.indexOf('sx-q-less') < drawn.markup.indexOf('sx-q-table'));
+assert.match(drawn.markup, /A repeater is listed as passing fewer packets on when/);
+m.renderQuiet(drawn, answer({ passing_less: [{ ...star, days: 1, passed_before: 19 }] }), ctx);
+assert.match(drawn.markup, /before, in at least 19 hours of a day\. Its own packets/);
+assert.doesNotMatch(drawn.markup, /days now/);
+assert.match(drawn.markup, /Nothing has gone quiet/);
+m.renderQuiet(drawn, answer({ quiet: many }), ctx);
+assert.doesNotMatch(drawn.markup, /sx-q-less|passing fewer packets on when/);
 
 m.renderQuiet(drawn, answer({ back: [node(2, { back_at: '2026-12-13T02:00:00', away_hours: 36 })] }), ctx);
 assert.match(drawn.markup, /Heard again/);

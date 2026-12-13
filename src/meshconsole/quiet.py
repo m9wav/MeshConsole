@@ -34,8 +34,17 @@ it did, because a repeater it depends on has stopped passing traffic on,
 does see the nodes behind that repeater go quiet together, which is what
 happened.
 
+**Still heard, but passing far fewer packets on.**  A repeater whose own
+announcements still arrive is not quiet, though it may have all but stopped
+passing other nodes' packets on, and then it is the nodes behind it that go
+quiet.  So a repeater that was heard passing packets on in at least
+:data:`RELAY_FLOOR` hours of a day, on every day but one of the 30 before,
+is listed apart when its days since have come to under :data:`RELAY_SHARE`
+of that and a packet of its own has been heard within the day
+(:func:`passing_less`).
+
 The figures were chosen on two stations' own traffic (80 days each); see
-``CHANGELOG.md`` for 4.16.0.
+``CHANGELOG.md`` for 4.16.0 and 4.17.0.
 """
 
 from __future__ import annotations
@@ -58,6 +67,9 @@ TOGETHER_HOURS = 6      # nodes last heard within this long of each other went q
 TOGETHER_LEAST = 8      # when there are at least this many of them
 TOGETHER_SHARE = 0.25   # and they are at least this share of the quiet nodes
 SPARE_DAYS = 10         # sightings are kept this much longer than they are needed
+RELAY_FLOOR = 18        # a repeater that passed packets on in at least this many hours of a day,
+RELAY_LEAST = 14        # on every day but one of the month before (of this many days at least, on a new station),
+RELAY_SHARE = 1 / 3     # is passing fewer on when its days since come to under this share of that
 
 OWN, NAMED, SOLVED = 1, 2, 4            # how a node was heard in an hour: its own packet; named on a
 RELAYED = NAMED | SOLVED                # path outright; given its name on a path by the solver
@@ -179,6 +191,47 @@ def judge(hours: list[int], now: int, tick) -> dict | None:
     return found
 
 
+def passing_less(relayed: list[int], now: int, tick, most_days: int = BASE_DAYS) -> dict | None:
+    """A repeater heard passing on far fewer packets than it did, at ``now``.
+
+    ``relayed``: the hours it was heard passing a packet on, sorted.  Days
+    are counted back from ``now`` in 24 hours of listening.  Its normal is
+    the fewest hours of a day it was heard passing packets on in the
+    ``BASE_DAYS`` days before the fall began, one bad day forgiven; a
+    repeater not heard doing so through all of those days has none.  It is
+    passing fewer on when that is ``RELAY_FLOOR`` or more and every day
+    since has come to under ``RELAY_SHARE`` of it.  A fall that began more
+    than ``most_days`` ago is what is normal for the repeater now.
+
+    This is for the repeater whose own packets still arrive, so that it is
+    not quiet, while what came through it has all but stopped: the caller
+    checks that they do.  Returns ``days`` (how many it has been so),
+    ``hours`` (in the last of them) and ``before``, or None."""
+    top = tick(now)
+    days = min(top // 24, most_days + BASE_DAYS)        # whole days of listening there are to count
+    if days <= RELAY_LEAST:
+        return None
+    counts = [0] * days
+    for hour in reversed(relayed[:bisect_right(relayed, now)]):
+        day = (top - tick(hour)) // 24
+        if day >= days:
+            break
+        if day and counts[0] >= RELAY_SHARE * 24:
+            return None                                 # nearly every repeater, on nearly every day
+        counts[day] += 1
+    for run in range(1, most_days + 1):
+        before = sorted(counts[run:run + BASE_DAYS])
+        if len(before) < RELAY_LEAST:
+            break
+        floor = before[1]
+        if floor >= RELAY_FLOOR and all(c < RELAY_SHARE * floor for c in counts[:run]):
+            # The one bad day forgiven may be the first day of the fall itself.
+            while run < days and counts[run] < RELAY_SHARE * floor:
+                run += 1
+            return {'days': run, 'hours': counts[0], 'before': floor} if run <= most_days else None
+    return None
+
+
 def is_node(node_id) -> bool:
     """Whether an id a packet came from is a node's: a MeshCore key, or a
     Meshtastic number.  Channel messages and the like come from neither."""
@@ -222,10 +275,12 @@ def survey(rows, now=None, keep_days: float = BASE_DAYS, skip=(), also=None) -> 
 
     Returns ``quiet`` and ``back`` (lists of dicts, the nodes the station
     heard most first), ``judged`` (how many nodes of each network had a
-    normal to be held to), and ``together``: for a network many of whose
+    normal to be held to), ``together``: for a network many of whose
     quiet nodes were last heard within a few hours of each other, how many
-    and when.  Times are as stored timestamps are written; lengths of time
-    are in hours the station was listening."""
+    and when; and ``passing_less``: the repeaters whose own packets still
+    arrive while far fewer come through them than did (``passing_less``).
+    Times are as stored timestamps are written; lengths of time are in
+    hours the station was listening."""
     at = hour_of(time.time() if now is None else now)
     skip = set(skip or ())
     seen: dict[str, dict[int, int]] = {}
@@ -248,7 +303,8 @@ def survey(rows, now=None, keep_days: float = BASE_DAYS, skip=(), also=None) -> 
             seen[node_id].setdefault(hour, OWN)
     ticks = {net: clock_of(listening(marks[net], heard[net])) for net in heard}
     gone = float(keep_days or BASE_DAYS) * 24
-    quiet, back, judged = [], [], dict.fromkeys(heard, 0)
+    quiet, back, less, judged = [], [], [], dict.fromkeys(heard, 0)
+    run = max(1, int(keep_days or BASE_DAYS))
     for node_id, by_hour in seen.items():
         if node_id in skip or not is_node(node_id):
             continue
@@ -262,6 +318,22 @@ def survey(rows, now=None, keep_days: float = BASE_DAYS, skip=(), also=None) -> 
         judged[network] += 1
         returned = 'back' in found
         if not found['quiet'] and not returned:
+            relayed = [h for h in hours if by_hour[h] & RELAYED]
+            if len(relayed) >= RELAY_FLOOR * (RELAY_LEAST - 1):
+                tick = ticks[network]
+                fewer = passing_less(relayed, at, tick, run)
+                own = next((h for h in reversed(hours) if by_hour[h] & OWN), None)
+                # Its own packets within the day: it is there, and it is not passing others' on.
+                if fewer and own is not None and tick(at) - tick(own) < 24:
+                    less.append({
+                        'id': node_id,
+                        'network': network,
+                        'passed_hours': fewer['hours'],
+                        'passed_before': fewer['before'],
+                        'days': fewer['days'],
+                        'last_own': stamp_of(own),
+                        'last_passed': stamp_of(relayed[-1]),
+                    })
             continue
         # Its normal is the month before the silence in question began.
         end = found['since'] if returned else found['last']
@@ -287,12 +359,14 @@ def survey(rows, now=None, keep_days: float = BASE_DAYS, skip=(), also=None) -> 
             quiet.append(entry)
     quiet.sort(key=lambda e: (-e['hours_a_day'], e['silent_hours'], e['id']))
     back.sort(key=lambda e: (e['back_at'], e['hours_a_day']), reverse=True)
+    less.sort(key=lambda e: (-e['passed_before'], e['passed_hours'], e['id']))
     return {
         'now': stamp_of(at),
         'days': keep_days or BASE_DAYS,
         'judged': judged,
         'quiet': quiet,
         'back': back,
+        'passing_less': less,
         'together': [dict(found, network=network) for network in heard
                      for found in [_together([hour_of(e['last_heard']) for e in quiet if e['network'] == network])]
                      if found],
