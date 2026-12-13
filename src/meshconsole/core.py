@@ -43,7 +43,7 @@ from datetime import datetime, timedelta, timezone
 from meshconsole import memory
 from meshconsole.alerts import AlertManager
 from meshconsole.backend.base import MeshBackend, contacts_snapshot
-from meshconsole.config import DEFAULT_CONFIG_FILE, MeshConsoleConfig
+from meshconsole.config import DEFAULT_CONFIG_FILE, NODE_LIST_DAYS, MeshConsoleConfig
 from meshconsole.database import PLACEHOLDER_NODE_IDS, DatabaseHandler, decode_raw_packet
 from meshconsole.devices import (
     HotplugScanner,
@@ -64,6 +64,7 @@ from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
 from meshconsole.backbone import BUCKET, KEEP, Backbone
 from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash_size
+from meshconsole.quiet import Sightings, days_kept, survey
 
 # Stored traffic is gone through this far back for repeaters seen relaying,
 # or as far as the station's period if that is longer.
@@ -200,6 +201,9 @@ class MeshtasticTool:
         self.path_solver = PathSolver(self.db_handler, keep_days=self.settings.hide_nodes_after_days)
         # Counts the packets each trunk between repeaters carries.
         self.backbone = Backbone(self.path_solver)
+        # Notes the hours each node is heard in, which is what a node's
+        # normal is read from when it goes quiet (see meshconsole.quiet).
+        self.sightings = Sightings(self.db_handler)
         # Set when shutting down: whatever is reading stored history stops.
         self._closing = threading.Event()
         self._history = threading.Thread(target=self._read_history, args=(self.db_handler.last_packet_rowid(),),
@@ -517,6 +521,12 @@ class MeshtasticTool:
         except Exception as e:
             logger.error(f"Failed to store packet: {e}")
 
+        # A packet of a node's own is that node heard.
+        try:
+            self.sightings.note_packet(packet_dict.get('from_id'), packet.timestamp or time.time())
+        except Exception as e:
+            logger.debug(f"Sighting not noted: {e}")
+
         if packet.port_name in _TEXT_PORTS and packet.message:
             try:
                 self.db_handler.log_message(
@@ -551,6 +561,13 @@ class MeshtasticTool:
                     steps = self.backbone.record(raw)
                 except Exception as e:
                     logger.debug(f"Backbone count failed: {e}")
+                # A repeater that passed this packet on has been heard.
+                try:
+                    if is_travelled(raw):
+                        self.sightings.note_relays(
+                            self.path_solver.passed_on(path_hex, path_hash_size(raw)), packet.timestamp)
+                except Exception as e:
+                    logger.debug(f"Relay sightings not noted: {e}")
 
         # 3. Materialise NODEINFO observations into nodes_live
         if packet.port_name in _NODEINFO_PORTS:
@@ -768,6 +785,10 @@ class MeshtasticTool:
     def _on_supervisor_tick(self) -> None:
         self.alerts.tick()
         try:
+            self._note_listening()
+        except Exception as e:
+            logger.debug(f"Listening not noted: {e}")
+        try:
             self._ask_regions_when_due()
         except Exception as e:
             logger.debug(f"Region check skipped: {e}")
@@ -775,6 +796,32 @@ class MeshtasticTool:
             # Probing can take many seconds per port; keep it off the
             # supervisor thread so health checks stay on schedule.
             threading.Thread(target=self._hotplug_scan, name="hotplug-scan", daemon=True).start()
+
+    def _quiet_days(self) -> int:
+        """How long a node may be silent before it has gone and is no longer
+        called quiet: the station's period, or a month when it has none."""
+        return self.settings.hide_nodes_after_days or NODE_LIST_DAYS
+
+    def _note_listening(self) -> None:
+        """Note that the station is up and listening to each network it has
+        a radio connected for, and write the sightings a minute's worth at a
+        time.  A node's silence is measured only while the station listened."""
+        for network in {b.backend_type.value for b in self.backends if b.is_connected}:
+            self.sightings.listening(network)
+        self.sightings.flush(force=False)
+        self.sightings.prune(self._quiet_days())
+
+    def quiet_nodes(self, also=None) -> dict:
+        """The nodes silent for longer than is normal for them, and the ones
+        lately back (see :func:`meshconsole.quiet.survey`).  ``also``:
+        ``{node id: hour}`` heard by something the sightings do not hold.
+        ``reading`` is true until stored traffic has been read for them."""
+        keep = self._quiet_days()
+        found = survey(self.sightings.rows(keep), keep_days=keep,
+                       skip=self.get_local_node_ids(), also=also)
+        read = self.sightings.read
+        found['reading'] = read is None or read < days_kept(keep)
+        return found
 
     def _on_backend_state(self, backend: MeshBackend, up: bool) -> None:
         if up and not self.connection_start_time:
@@ -1606,6 +1653,46 @@ class MeshtasticTool:
                         logger.info(f"Regions: {found} stored packet(s) were sent to a region")
                 except Exception as e:
                     logger.warning(f"Could not go through stored packets for regions: {e}")
+            if not self._closing.is_set():
+                try:
+                    self._backfill_sightings(upto)
+                except Exception as e:
+                    logger.warning(f"Reading sightings from history stopped: {e}")
+
+    def _backfill_sightings(self, upto: int) -> None:
+        """Note the hours each node was heard in, from traffic already in
+        the database: its own packets, and the packets the path solver shows
+        it passing on.
+
+        Runs once in the background, after the solver has what it reads
+        from history, and again only if the station's period is made longer
+        than what was read.  Until it has finished nothing is called quiet.
+        A reading cut short is done again at the next start; what it had
+        noted by then is kept, and noting it twice changes nothing."""
+        days = days_kept(self._quiet_days())
+        read = self.sightings.read
+        if read is not None and read >= days:
+            return
+        started = time.time()
+        since = (datetime.now() - timedelta(days=days)).isoformat()
+        packets = 0
+        for stamp, _, sender, raw in self.db_handler.iter_packets_since(since, upto):
+            if self._closing.is_set():
+                self.sightings.flush()
+                return
+            packets += 1
+            self.sightings.note_packet(sender, stamp)
+            if raw is not None and raw.get('path') and is_travelled(raw):
+                self.sightings.note_relays(self.path_solver.passed_on(raw['path'], path_hash_size(raw)), stamp)
+            if packets % 500 == 0:
+                # Naming hops is work; leave the processor to the live traffic between batches.
+                time.sleep(0.01)
+                if packets % 20000 == 0:
+                    self.sightings.flush()
+        self.sightings.mark_read(days)
+        if packets:
+            logger.info(f"Sightings: read {packets} stored packets of the last {days:g} days "
+                        f"({time.time() - started:.1f}s)")
 
     def _read_path_history(self, upto: int) -> None:
         """What stored traffic can tell, read in the background at start-up:
@@ -1827,6 +1914,11 @@ class MeshtasticTool:
             self.path_solver.flush_relays()
         except Exception as e:
             logger.error(f"Error saving path links: {e}")
+
+        try:
+            self.sightings.flush()
+        except Exception as e:
+            logger.error(f"Error saving sightings: {e}")
 
         try:
             stop_prune = getattr(self.db_handler, 'stop_prune_thread', None)

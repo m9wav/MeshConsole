@@ -1,5 +1,36 @@
 # Changelog
 
+## 4.16.0 (2026-12-13)
+
+### Gone quiet: the nodes that have fallen silent
+
+- **Stats has a new panel, "Gone quiet": the nodes silent for longer than is normal for them.** Every node has its own normal. One repeater announces itself twice a day; another once in three days while routes run through it every hour; a handheld is heard when its owner is out with it. So a node is not listed for having been silent a day, but for having been silent much longer than it ever was in the month before.
+- **A repeater that is passing packets on is not quiet.** Hearing a node means a packet of its own (an announcement, telemetry, a message) or a packet it passed on: a hop of a MeshCore path that names it outright, or that the path solver gives its name. A channel message under a name one node alone goes by counts too, as it does on the Nodes page. A repeater whose own announcement was last heard three weeks ago and which relayed a packet an hour ago is not on the list.
+- **The rule.** A node's normal is the 30 days before it was last heard. It is listed when it has been silent for more than twice its longest silence in those days, and never sooner than 12 hours. A node heard on fewer than 7 of those days, or in fewer than 12 hours, has no pattern to depart from and is never listed.
+- **A node that has gone is left out, as on the rest of the site**: silent for longer than `[Web] hide_nodes_after_days` (30 days unless the station says otherwise; a station that keeps every node uses 30 days here).
+- **The nodes the station heard most come first**, ten of them, with the rest behind "Show all". Each row gives how long the node has been silent, its longest silence in the month before, how it was usually heard (how many hours of a day, and whether by its own packets or by passing others on) and when it was last heard. The page's choice of network applies.
+- **Many going quiet together is said.** When eight or more of the quiet nodes, and at least a quarter of them, were last heard within the same six hours, the panel says how many and when. That usually has one cause: a repeater the station hears them through has stopped passing packets on, or the station's own radio is hearing less than it did.
+- **Heard again.** A node heard in the last two days after such a silence is listed beneath, with how long it was away.
+- **The station's own silences are not the nodes'.** Time is counted only while MeshConsole was running with a radio of that network connected. A station switched off for three days does not come back to find every node quiet. For the days before this version, when that was not noted, an hour counts if the network was heard in it at all, with gaps of up to 12 hours between such hours filled in. Where the station was not listening for part of a silence, the row says for how long.
+
+### Measured before it was built
+
+On two stations' own traffic, 80 days each, the last 50 scored with the month before each day to learn from.
+
+- **What the panel would have shown.** On one station a median of 36 nodes a day (60 at most) out of some 660 with a pattern; on the other 63 (93 at most) out of some 480. Of the nodes listed on any one day, 8% and 7% were heard again within a day, 16% within three days and 31% within ten: what is listed mostly stays silent.
+- **A fault it would have caught.** On the second station a repeater it depends on stopped passing traffic on at about 14:50 one afternoon, and nothing on the site said so. The panel would have listed 48 nodes that evening, as on the days before. At 03:00 the next morning, twelve hours on, it would have listed 72, with the note that 25 of them were all last heard in the same hour; by noon 84, and 37. At the top were repeaters heard in every hour of the day for a month with no silence longer than an hour or two. (As a station running this version records it, marking the hours it listened. Read back from traffic stored before then, where the station's listening has to be judged from what it heard, the same fault shows some hours later.)
+- **Twice the longest silence, not one and a half times or three.** At one and a half times the panel is half as long again (medians of 52 and 72) and 11% and 9% of what it lists is back within a day. At three times it is shorter (22 and 51) and 5% is back within a day, but a busy repeater that falls silent is listed no sooner, since the 12 hours decide that, and a node with a night's silence in its normal waits a day and a half instead of a day.
+- **What counts as passing a packet on was left where the path solver has it**, at 90% sure. Counting a hop from 50% sure names 84.9% of hops instead of 81.1%, and is right 98.9% of the time instead of 99.9% (96.0% instead of 99.3% when a third of the repeaters are hidden from it). The few more sightings were not worth names that are wrong ten times as often.
+- **A clock that counted only the hours in which the station heard anything was tried and dropped.** It hid the fault above: after the repeater stopped, the station heard so little that its clock all but stopped too, and nothing was listed.
+
+### Under the bonnet
+
+- A new table, `node_hours`, keeps the hours each node was heard in and how (its own packet, named on a path outright, named by the solver), and the hours the station was listening to each network. At the first start the stored traffic of the station's period and the 30 days before it (60 days unless the period was changed) is read once in the background to fill it, after the solver has what it reads from history; the panel says so until that is done, and nothing is called quiet before. It is read again only if the period is made longer. Sightings no longer needed are dropped once a day.
+- `GET /api/quiet` (`backend` optional) answers `quiet` and `back` (each with `id`, `name`, `network`, `last_heard`, `silent_hours`, `longest_hours`, `limit_hours`, `days_heard`, `hours_heard`, `hours_a_day`, `own_hours`, `relay_hours`), `judged` (how many nodes had a pattern), `together`, `days` and `reading`. Lengths of time are in hours the station was listening; `unheard_hours` is the time by the clock. The answer is worked out at most once in two minutes.
+- `meshconsole.quiet` holds the rule (`normal_at`, `judge`, `survey`) and `Sightings`, which notes the hours as packets arrive and writes them a minute at a time. Its figures are constants at the top of the module.
+- `PathSolver.passed_on(path, size)` gives the repeaters a travelled path shows passing a packet on, and whether the packet named each one itself.
+- The Stats page asks for the panel apart from its other figures, so working out every node's normal never holds the page up.
+
 ## 4.15.1 (2026-12-13)
 
 ### Regions: asking now works on the radios stations have

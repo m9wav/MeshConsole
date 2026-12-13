@@ -98,6 +98,26 @@
 .sx-metric dd small { font-size: var(--text-xs); color: var(--text-3); }
 .sx-device-foot { padding: var(--sp-2) var(--sp-4); border-top: 1px solid var(--border-faint); font-size: var(--text-xs); color: var(--text-3); }
 
+/* gone quiet */
+.sx-q { min-width: 0; }
+.sx-q-sub { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--text-3); }
+.sx-q-together { display: flex; align-items: flex-start; gap: var(--sp-2); margin: 0; padding: var(--sp-3) var(--sp-4); font-size: var(--text-sm); background: var(--warn-soft); border-bottom: 1px solid var(--border); border-radius: var(--radius-md) var(--radius-md) 0 0; }
+.sx-q-together .icon { flex: none; margin-top: 2px; color: var(--warn); }
+.sx-q-scroll { overflow-x: auto; }
+.sx-q-table th { position: static; }
+.sx-q-table td { height: auto; padding-top: 7px; padding-bottom: 7px; }
+.sx-q-table .sx-q-num { text-align: right; }
+.sx-q-table .num, .sx-q-back .num { font-family: inherit; font-variant-numeric: tabular-nums; }
+.sx-q-who { display: inline-flex; align-items: center; gap: var(--sp-2); min-width: 0; max-width: 34ch; }
+.sx-q-who .node-ref { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sx-q-more { margin: 0; padding: var(--sp-2) var(--sp-4); font-size: var(--text-sm); }
+.sx-q-back { padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border); }
+.sx-q-back h3 { font-size: var(--text-sm); font-weight: 600; margin: 0 0 var(--sp-2); }
+.sx-q-back h3 .faint { font-weight: 400; }
+.sx-q-back ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
+.sx-q-back li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--sp-2); min-width: 0; }
+.sx-q-foot { margin: 0; padding: var(--sp-3) var(--sp-4); border-top: 1px solid var(--border-faint); font-size: var(--text-xs); line-height: 1.5; }
+
 /* server + database */
 .sx-health { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--sp-4); padding: var(--sp-4); margin: 0; }
 .sx-health div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -118,5 +138,6 @@
     .sx-device-grid { grid-template-columns: 1fr; }
     .sx-type { grid-template-columns: minmax(84px, 110px) minmax(30px, 1fr) max-content 44px; gap: var(--sp-2); }
     .sx-stamp { display: none; }
+    .sx-q-sub { display: none; }
     .sx-activity, .sx-types, .sx-split { padding-left: var(--sp-3); padding-right: var(--sp-3); }
 }

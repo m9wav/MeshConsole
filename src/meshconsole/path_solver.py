@@ -555,6 +555,21 @@ class PathSolver:
                 self._named.popitem(last=False)
         return keys
 
+    def passed_on(self, path_hex, size: int = 1) -> list[tuple[str, bool]]:
+        """The repeaters a travelled path shows passing the packet on, as
+        ``(key, named outright)``: every hop :meth:`solve` gives a name,
+        and whether the packet itself named it (two or three bytes that one
+        known node alone has) or the name was worked out."""
+        keys = self.named_keys(path_hex, size)
+        if not any(keys):
+            return []
+        self._index()
+        found = []
+        for key, h in zip(keys, split_path(path_hex, size)):
+            if key:
+                found.append((key, len(h) > 2 and len(self._by_prefix.get(h, ())) == 1))
+        return found
+
     def solve(self, path_hex, size: int = 1, station=None) -> list[dict]:
         """One dict per hop, in travel order.
 

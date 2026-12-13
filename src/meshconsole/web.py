@@ -58,6 +58,7 @@ from meshconsole.models import BackendType
 from meshconsole.backbone import Backbone
 from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, is_travelled, path_hash_size, split_path
 from meshconsole.placement import place, usable
+from meshconsole.quiet import hour_of
 from meshconsole.regions import RegionBook, scope_of
 
 logger = logging.getLogger(__name__)
@@ -2141,6 +2142,73 @@ def create_app(orchestrator):
             return json_response(body)
         except Exception as e:
             return server_error('Reading nodes', e, nodes=[])
+
+    # ── Nodes gone quiet ──────────────────────────────────────
+
+    def _said_hours() -> dict:
+        """``{node id: hour}`` for the MeshCore nodes last heard through a
+        channel message under a name one node alone goes by: the Nodes page
+        counts that as hearing the node, and so does this."""
+        try:
+            said = _last_said()
+            if not said:
+                return {}
+            bearers = {}
+            for node in db.fetch_nodes_live(backend='meshcore'):
+                name = str(node.get('name') or '')
+                if name:
+                    bearers.setdefault(name.lower(), []).append(node)
+        except Exception as e:
+            logger.debug(f"Could not read who spoke on channels: {e}")
+            return {}
+        hours = {}
+        for group in bearers.values():
+            if len(group) != 1:
+                continue
+            when = said.get(group[0]['name'])
+            hour = hour_of(when) if when else None
+            if hour is not None:
+                hours[f"mc:{str(group[0]['full_key'])[:12].lower()}"] = hour
+        return hours
+
+    @app.route('/api/quiet')
+    def api_quiet():
+        """The nodes that have gone quiet: silent for longer than is normal
+        for them (see meshconsole.quiet), the ones the station heard most
+        first; and the ones heard again in the last two days after such a
+        silence.  A repeater that is passing packets on has been heard."""
+        backend_filter = backend_arg()
+        cache_key = f"quiet:{backend_filter or ''}"
+        cached = cache.get(cache_key, ttl=120)
+        if cached:
+            return json_response(cached)
+        survey = getattr(orchestrator, 'quiet_nodes', None)
+        if survey is None:
+            return json_response(dumps({'supported': False, 'quiet': [], 'back': []}))
+        try:
+            found = survey(also=_said_hours())
+            wanted = [backend_filter] if backend_filter else list(found['judged'])
+            listed = {key: [e for e in found[key] if e['network'] in wanted] for key in ('quiet', 'back')}
+            ids = [e['id'] for key in listed for e in listed[key]]
+            names = orchestrator.resolve_node_names_bulk(ids) if ids else {}
+            for key in listed:
+                for e in listed[key]:
+                    name = names.get(e['id'])
+                    e['name'] = name if name and name != e['id'] else ''
+            body = dumps({
+                'supported': True,
+                'reading': bool(found.get('reading')),
+                'days': found['days'],
+                'judged': sum(found['judged'].get(net, 0) for net in wanted),
+                'quiet': listed['quiet'],
+                'back': listed['back'],
+                'together': [t for t in found['together'] if t['network'] in wanted],
+            })
+        except Exception as e:
+            return server_error('Reading which nodes have gone quiet', e, quiet=[], back=[])
+        if not found.get('reading'):
+            cache.set(cache_key, body)
+        return json_response(body)
 
     def _local_ids():
         ids = []

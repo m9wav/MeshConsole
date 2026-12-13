@@ -424,6 +424,20 @@ class DatabaseHandler:
                 )
             ''')
 
+            # The hours each node was heard in (see meshconsole.quiet): a
+            # packet of its own, or a packet it passed on.  ``how`` says
+            # which.  Rows whose id starts with '@' are the station's own:
+            # the hours it was listening to a network, and how much stored
+            # traffic has been read into the table.
+            self.cursor.execute('''
+                CREATE TABLE IF NOT EXISTS node_hours (
+                    node_id TEXT NOT NULL,
+                    hour INTEGER NOT NULL,
+                    how INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (node_id, hour)
+                ) WITHOUT ROWID
+            ''')
+
             # What nearby repeaters answered when asked which regions they
             # pass on (see meshconsole.regions), one row for each repeater and
             # station radio that asked; and when each radio last asked.
@@ -2063,6 +2077,111 @@ class DatabaseHandler:
                 self.conn.commit()
             except sqlite3.Error as e:
                 logger.error(f"Failed to save relay sightings: {e}")
+
+    # ── the hours each node was heard in (meshconsole.quiet) ──────
+
+    NODE_HOURS_READ = '@read'
+
+    def add_node_hours(self, rows: list[tuple[str, int, int]]) -> None:
+        """Note sightings: rows of ``(node id, hour, how heard)``.  A node
+        heard in more than one way in an hour keeps every way."""
+        if not rows:
+            return
+        with self.lock:
+            try:
+                self.cursor.executemany(
+                    'INSERT INTO node_hours (node_id, hour, how) VALUES (?, ?, ?) '
+                    'ON CONFLICT(node_id, hour) DO UPDATE SET how = how | excluded.how',
+                    rows,
+                )
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to save sightings: {e}")
+
+    def load_node_hours(self, since: int = 0) -> list[tuple[str, int, int]]:
+        """``(node id, hour, how heard)`` for every sighting in or after the
+        hour ``since``, the station's own listening marks among them."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT node_id, hour, how FROM node_hours WHERE hour >= ? AND node_id != ?',
+                            (int(since), self.NODE_HOURS_READ))
+                return cur.fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to load sightings: {e}")
+            return []
+
+    def node_hours_read(self) -> float | None:
+        """How many days of stored traffic have been read into the
+        sightings; ``None`` when none has."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT how FROM node_hours WHERE node_id = ? AND hour = 0', (self.NODE_HOURS_READ,))
+                row = cur.fetchone()
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read the sightings mark: {e}")
+            return None
+        return float(row[0]) if row else None
+
+    def mark_node_hours_read(self, days: float) -> None:
+        with self.lock:
+            try:
+                self.cursor.execute('INSERT OR REPLACE INTO node_hours (node_id, hour, how) VALUES (?, 0, ?)',
+                                    (self.NODE_HOURS_READ, int(days)))
+                self.conn.commit()
+            except sqlite3.Error as e:
+                logger.error(f"Failed to save the sightings mark: {e}")
+
+    def prune_node_hours(self, before: int) -> int:
+        """Drop the sightings of hours before ``before``."""
+        with self.lock:
+            try:
+                self.cursor.execute('DELETE FROM node_hours WHERE hour < ? AND node_id != ?',
+                                    (int(before), self.NODE_HOURS_READ))
+                self.conn.commit()
+                return self.cursor.rowcount
+            except sqlite3.Error as e:
+                logger.error(f"Failed to drop old sightings: {e}")
+                return 0
+
+    def iter_packets_since(self, since: str, upto: int | None = None, chunk: int = 2000):
+        """``(timestamp, backend, sender, raw packet)`` of the rows stored
+        at or after ``since`` and no later than row ``upto``, oldest first.
+        The raw packet is decoded for MeshCore rows only (``None`` for the
+        rest, whose paths say nothing).  Read a chunk at a time so nothing
+        else waits on it."""
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT MIN(rowid), MAX(rowid) FROM packets WHERE timestamp >= ?', (since,))
+                low, top = cur.fetchone()
+        except sqlite3.Error as e:
+            logger.error(f"iter_packets_since failed: {e}")
+            return
+        if low is None:
+            return
+        low -= 1
+        if upto is not None:
+            top = min(top, int(upto))
+        while low < top:
+            high = min(top, low + chunk)
+            try:
+                with self._reader() as cur:
+                    cur.execute('SELECT timestamp, backend, from_id, raw_packet FROM packets '
+                                'WHERE rowid > ? AND rowid <= ? ORDER BY rowid', (low, high))
+                    rows = cur.fetchall()
+            except sqlite3.Error as e:
+                logger.error(f"iter_packets_since failed: {e}")
+                return
+            for stamp, backend, sender, stored in rows:
+                raw = None
+                if backend == 'meshcore':
+                    try:
+                        raw = decode_raw_packet(stored)
+                    except Exception:
+                        raw = None
+                    if not isinstance(raw, dict):
+                        raw = None
+                yield stamp, backend, sender, raw
+            low = high
 
     def iter_recent_meshcore_raw(self, max_rows: int = 300000, chunk: int = 2000):
         """Raw packets of the newest ``max_rows`` rows that came from MeshCore,

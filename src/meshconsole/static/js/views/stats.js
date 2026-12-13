@@ -2,12 +2,14 @@
  *
  *   /stats[?backend=]   totals, per-type counts, 24 hourly buckets, last-hour health
  *   /stats/devices      per-radio telemetry
+ *   /api/quiet          nodes gone quiet (hidden when the endpoint is absent; see stats/quiet.js)
  *   /api/health         server + database panel (hidden when the endpoint is absent)
  *
  * All charts are drawn with D3 from ctx.tokens() and redrawn on theme change and
  * resize. Values are always readable without hovering. */
 import { drawActivity } from './stats/activity.js';
 import { drawSpark, typeRows, splitBar } from './stats/charts.js';
+import { renderQuiet } from './stats/quiet.js';
 
 const NETS = [
     { id: '', label: 'All' },
@@ -24,6 +26,9 @@ let data = null;          // { stats, split:{meshtastic,meshcore}, devices, heal
 let loadedAt = 0;
 let loading = false;
 let healthSupported = true;
+let quietSupported = true;
+let quiet = null;         // the /api/quiet answer for the network shown, or null
+let quietAll = false;     // every quiet node listed, not only the ones heard most
 let d3 = null;
 let resizeObs = null;
 let activityCleanup = null;
@@ -244,6 +249,30 @@ function renderHealth() {
     </dl>`);
 }
 
+function renderQuietSection() {
+    if (!el) return;
+    els.quietSection.hidden = !quiet;
+    if (quiet) renderQuiet(els.quiet, quiet, ctx, { all: quietAll, net });
+}
+
+/** Read apart from the rest: working out every node's normal must not hold the page up. */
+async function loadQuiet() {
+    if (!quietSupported || !el) return;
+    const reqNet = net;
+    try {
+        const found = await ctx.api.get('/api/quiet', { params: { backend: reqNet }, stream: 'stats-quiet' });
+        if (reqNet !== net || !el) return;
+        if (found && found.supported === false) quietSupported = false;
+        quiet = found && found.supported !== false && Array.isArray(found.quiet) ? found : null;
+    } catch (e) {
+        if (ctx.api.isAbort(e) || !el) return;
+        if (e.status === 404 || e.status === 405) quietSupported = false;
+        if (reqNet !== net) return;
+        if (!quietSupported) quiet = null;      // otherwise keep showing the last answer
+    }
+    renderQuietSection();
+}
+
 function drawCharts() {
     if (!data || !el) return;
     const pts = series(data.stats);
@@ -279,6 +308,7 @@ function renderAll() {
     renderKpis();
     renderSplit();
     renderDevices();
+    renderQuietSection();
     renderHealth();
     drawCharts();
     renderStamp();
@@ -327,6 +357,7 @@ async function load({ force = false } = {}) {
         };
         loadedAt = Date.now();
         renderAll();
+        loadQuiet();
     } catch (e) {
         if (ctx.api.isAbort(e) || !el) return;
         if (data) {
@@ -390,6 +421,12 @@ export default {
                         <div data-devices></div>
                     </section>
 
+                    <section class="sx-q" aria-labelledby="sx-quiet-h" data-quiet-section hidden>
+                        <h2 class="section-title sx-section" id="sx-quiet-h">${icon('moon')} Gone quiet
+                            <span class="sx-q-sub">nodes silent for longer than is normal for them</span></h2>
+                        <div class="card sx-card" data-quiet></div>
+                    </section>
+
                     <section aria-labelledby="sx-health-h" data-health-section hidden>
                         <h2 class="section-title sx-section" id="sx-health-h">${icon('database')} Server &amp; database</h2>
                         <div class="card sx-card" data-health></div>
@@ -402,6 +439,7 @@ export default {
             body: q('[data-body]'), kpis: q('[data-kpis]'), activity: q('[data-activity]'), scope: q('[data-scope]'),
             types: q('[data-types]'), split: q('[data-split]'), devices: q('[data-devices]'),
             healthSection: q('[data-health-section]'), health: q('[data-health]'),
+            quietSection: q('[data-quiet-section]'), quiet: q('[data-quiet]'),
         });
 
         const redraw = ctx.debounce(() => drawCharts(), 120);
@@ -417,6 +455,7 @@ export default {
             ctx.on(el, 'click', '[data-net]', (e, b) => ctx.router.go('stats', { net: b.dataset.net }, { replace: true })),
             ctx.on(el, 'click', '[data-refresh]', () => load({ force: true })),
             ctx.on(el, 'click', '[data-retry]', () => load({ force: true })),
+            ctx.on(el, 'click', '[data-quiet-all]', () => { quietAll = !quietAll; renderQuietSection(); }),
             ctx.bus.on('theme', () => drawCharts()),
             // The node counts are the node list's, which arrives by itself and is read again every minute.
             ctx.store.subscribe('nodesVersion', () => {
@@ -432,6 +471,8 @@ export default {
         const next = p.net === 'meshtastic' || p.net === 'meshcore' ? p.net : '';
         if (next !== net) {
             net = next;
+            quiet = null;
+            quietAll = false;
             syncNets();
             load({ force: true });
         } else {
@@ -450,8 +491,10 @@ export default {
         resizeObs = null;
         if (activityCleanup) activityCleanup();
         activityCleanup = null;
-        ['stats', 'stats-mt', 'stats-mc', 'stats-devices', 'stats-health'].forEach((s) => ctx.api.cancel(s));
+        ['stats', 'stats-mt', 'stats-mc', 'stats-devices', 'stats-health', 'stats-quiet'].forEach((s) => ctx.api.cancel(s));
         data = null;
+        quiet = null;
+        quietAll = false;
         loadedAt = 0;
         loading = false;
         net = '';
