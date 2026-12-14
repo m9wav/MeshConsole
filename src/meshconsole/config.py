@@ -305,6 +305,50 @@ class MeshConsoleConfig:
             return REGION_ASK_HOURS
         return max(1.0, hours) if hours > 0 else 0.0
 
+    # ── MeshCore contacts ─────────────────────────────────────────
+
+    @property
+    def contacts_clear(self) -> str:
+        """Whether stale contacts are taken out of the MeshCore radios'
+        lists: ``'on'``, ``'report'`` (say in the log what would go, take
+        nothing) or ``'off'``, which it is unless set."""
+        value = str(self._parser.get('Contacts', 'clear_stale', fallback='')).strip().lower()
+        if value in ('report', 'dry-run', 'dry_run', 'dryrun'):
+            return 'report'
+        if value in ('1', 'true', 'yes', 'on'):
+            return 'on'
+        if value and value not in ('0', 'false', 'no', 'off'):
+            logger.warning("[Contacts] clear_stale is neither true, false nor report; contacts are left alone")
+        return 'off'
+
+    @property
+    def contacts_stale_days(self) -> float:
+        """Days of silence after which a contact is stale: the period after
+        which the site stops listing a node, or 30, unless set.  Never less
+        than a day."""
+        default = float(self.hide_nodes_after_days or NODE_LIST_DAYS)
+        value = str(self._parser.get('Contacts', 'stale_days', fallback='')).strip()
+        if not value:
+            return default
+        try:
+            return max(1.0, float(value))
+        except ValueError:
+            logger.warning(f"[Contacts] stale_days is not a number; using {default:g}")
+            return default
+
+    @property
+    def contacts_keep_free(self) -> int:
+        """Places kept free in a radio's list of contacts: 10 unless set.
+        0: only stale contacts are ever taken out."""
+        value = str(self._parser.get('Contacts', 'keep_free', fallback='')).strip()
+        if not value:
+            return 10
+        try:
+            return max(0, int(float(value)))
+        except ValueError:
+            logger.warning("[Contacts] keep_free is not a number; keeping 10 places free")
+            return 10
+
     @property
     def hide_nodes_after_days(self) -> int:
         """A node neither heard nor seen relaying for this many days is left

@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.18.0" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.18.0" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.19.0" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.19.0" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -150,6 +150,8 @@ auth_password = pick-something
 [Database]
 max_age_days = 30      # keep a month of packets (0 = forever, the default)
 ```
+
+A MeshCore radio's contact list fills up (350 nodes on most boards), and a full radio takes no new node, so that node cannot be messaged, nor a repeater asked for its regions. `[Contacts] clear_stale = true` has the station take out the contacts it has not heard for 30 days, a few times a day, keeping ten places free. Favourites and nodes you have exchanged direct messages with are never taken out. It is off unless you set it, and `clear_stale = report` only says in the log what would go.
 
 ### Naming radios explicitly
 

@@ -64,7 +64,8 @@ from meshconsole.models import BackendType, UnifiedPacket
 from meshconsole.packet_store import RecentPackets, is_dm_packet
 from meshconsole.backbone import BUCKET, KEEP, Backbone
 from meshconsole.path_solver import STATION, PathSolver, is_travelled, path_hash_size
-from meshconsole.quiet import Sightings, days_kept, survey
+from meshconsole import contacts as contact_rules
+from meshconsole.quiet import LISTENING, Sightings, days_kept, survey
 
 # Stored traffic is gone through this far back for repeaters seen relaying,
 # or as far as the station's period if that is longer.
@@ -193,6 +194,13 @@ class MeshtasticTool:
         self._region_tried: dict[str, float] = {}       # when each radio last asked on its own
         self._region_retries: dict[str, int] = {}       # rounds since, each asked early after an empty one
         self._load_regions()
+        # Stale contacts taken out of the MeshCore radios' lists, when the
+        # operator has asked for that (see meshconsole.contacts).
+        self._contacts_mode = self.settings.contacts_clear
+        self._contacts_next_check = 0.0
+        self._contacts_cleared: dict[str, float] = {}   # when each radio's list was last gone through
+        self._contacts_busy = threading.Lock()
+        self.contact_reports: dict[str, dict] = {}      # what was found on each, the last time
 
         # Called with each packet as it arrives, after it is stored.
         self.packet_listeners: list = []
@@ -794,6 +802,10 @@ class MeshtasticTool:
             self._ask_regions_when_due()
         except Exception as e:
             logger.debug(f"Region check skipped: {e}")
+        try:
+            self._clear_contacts_when_due()
+        except Exception as e:
+            logger.debug(f"Contact check skipped: {e}")
         if self._auto_mode and self._hotplug.due():
             # Probing can take many seconds per port; keep it off the
             # supervisor thread so health checks stay on schedule.
@@ -1313,6 +1325,64 @@ class MeshtasticTool:
                 self._region_tried[b.device_id] = now
                 self.start_region_discovery(b.device_id)
                 return
+
+    # ── Room in the radios' lists of contacts ──────────────────
+
+    def _clear_contacts_when_due(self) -> None:
+        """With ``[Contacts] clear_stale`` on: go through the list of a
+        MeshCore radio that has not been gone through for a while (or since
+        it connected).  Called on every supervisor tick; looks once a minute
+        and takes one radio at a time."""
+        now = time.time()
+        if self._contacts_mode == 'off' or now < self._contacts_next_check:
+            return
+        self._contacts_next_check = now + 60
+        if self._region_job.get('running') or self._contacts_busy.locked():
+            return
+        read = self.sightings.read
+        if read is None or read < days_kept(self._quiet_days()):
+            return                                  # who was heard when is not all read yet
+        for b in self.backends:
+            if b.backend_type != BackendType.MESHCORE or not b.is_connected or not hasattr(b, 'clear_contacts'):
+                continue
+            if now - (getattr(b, '_connect_time', 0.0) or 0.0) < 120:
+                continue                            # just connected: let it settle first
+            if now - self._contacts_cleared.get(b.device_id, 0.0) < contact_rules.CHECK_HOURS * 3600:
+                continue
+            self._contacts_cleared[b.device_id] = now
+            threading.Thread(target=self._clear_contacts, args=(b,), name='contact-clearing', daemon=True).start()
+            return
+
+    def _contact_rule(self) -> dict:
+        """What a radio is told when its contacts are gone through: when the
+        station last heard each MeshCore node, and which never to take out."""
+        self.sightings.flush()
+        hours, first = self.db_handler.last_node_hours('mc:', LISTENING + BackendType.MESHCORE.value)
+        now = time.time()
+        locals_ = self.get_local_node_ids()
+        return {
+            # heard some time in that hour: taken as its end
+            'heard': {node: min(now, (hour + 1) * 3600.0) for node, hour in hours.items()},
+            'since': first * 3600.0 if first is not None else None,
+            'keep': {c['node_id'] for c in self.db_handler.fetch_conversations(locals_)
+                     if str(c.get('node_id') or '').startswith('mc:')} | set(locals_),
+            'stale_days': self.settings.contacts_stale_days,
+            'keep_free': self.settings.contacts_keep_free,
+            'report_only': self._contacts_mode == 'report',
+        }
+
+    def _clear_contacts(self, backend) -> None:
+        name = self._device_name(backend) or backend.device_id
+        with self._contacts_busy:
+            try:
+                rule = self._contact_rule()
+                report = backend.clear_contacts(rule)
+            except Exception as e:
+                logger.warning(f"Contacts on {name} were not gone through: {e}")
+                return
+        report['at'] = datetime.now().isoformat()
+        self.contact_reports[backend.device_id] = report
+        logger.info(contact_rules.told(name, report, rule['stale_days'], rule['keep_free']))
 
     # ══════════════════════════════════════════════════════════════
     # Traceroute

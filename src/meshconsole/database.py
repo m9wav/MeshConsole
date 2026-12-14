@@ -2110,6 +2110,26 @@ class DatabaseHandler:
             logger.error(f"Failed to load sightings: {e}")
             return []
 
+    def last_node_hours(self, prefix: str, listening: str = '') -> tuple[dict[str, int], int | None]:
+        """The newest hour each node whose id begins with ``prefix`` was
+        heard or seen passing a packet on in, and the hour the record
+        begins: the oldest sighting of any of them, or the oldest hour the
+        station noted itself listening in (its mark is ``listening``) when
+        that is older.  ``({}, None)`` when there is no record."""
+        like = prefix.replace('%', '').replace('_', '') + '%'
+        try:
+            with self._reader() as cur:
+                cur.execute('SELECT node_id, MAX(hour) FROM node_hours WHERE hour > 0 AND node_id LIKE ? GROUP BY node_id',
+                            (like,))
+                latest = {row[0]: int(row[1]) for row in cur.fetchall() if row[1] is not None}
+                cur.execute('SELECT MIN(hour) FROM node_hours WHERE hour > 0 AND (node_id LIKE ? OR node_id = ?)',
+                            (like, listening or like))
+                first = cur.fetchone()[0]
+        except sqlite3.Error as e:
+            logger.error(f"Failed to read when nodes were last heard: {e}")
+            return {}, None
+        return latest, (int(first) if first is not None else None)
+
     def node_hours_read(self) -> float | None:
         """How many days of stored traffic have been read into the
         sightings; ``None`` when none has."""

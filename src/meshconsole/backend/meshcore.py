@@ -28,6 +28,7 @@ from meshconsole.errors import RecipientUnknownError
 from meshconsole.meshcore_rx import UNKNOWN_SENDER, sender_prefix
 from meshconsole.meshcore_channels import derive_hash, derive_secret, group_channel_hash, group_sender
 from meshconsole.regions import SCOPED_ROUTES, parse_names
+from meshconsole.contacts import choose as choose_contacts
 
 # How long RX_LOG_DATA signal/path data stays attributable to the event that
 # follows it.  The companion radio emits RX_LOG_DATA immediately before the
@@ -48,6 +49,8 @@ REGION_QUEUE_WAIT = 3.0      # a radio with something still waiting to go out af
 _A_REPEATER = 2              # the kind of contact a repeater is
 NOT_TRANSMITTED = ("The radio took the call but did not transmit it. A MeshCore radio that has sent "
                    "nothing for about 25 days can stay silent until it is restarted")
+CONTACT_REFUSALS = 3         # a radio that refuses this many removals running is left alone
+CONTACT_LIST_FULL = "the radio's contact list is full, so it could not be asked"
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +123,8 @@ class MeshCoreBackend(MeshBackend):
         self._last_rx_time: float = 0.0            # monotonic time of that RX_LOG_DATA
         self._last_rx_scope: dict | None = None    # the region code that frame carried, if any
         self._radio_info: dict = {}                # what the radio said of itself at connect: firmware, room for contacts
+        self._contact_rule: dict | None = None     # how stale contacts are cleared, once the station has said (clear_contacts)
+        self._contact_lock: asyncio.Lock | None = None  # one going-through of the list at a time
         self._scopes_by_msg: dict = {}             # the same, by the message a frame carried
         self._connect_time: float = 0.0            # wall time the current connect began
         self._pending_traceroute: tuple[str, float] | None = None  # (pubkey prefix, monotonic)
@@ -695,10 +700,12 @@ class MeshCoreBackend(MeshBackend):
         add = getattr(self._meshcore.commands, "add_contact", None)
         if add is None:
             return "the installed meshcore library cannot add a contact"
-        # A full radio may make room by dropping its oldest contact: do not cost it one.
-        room, held = self._radio_info.get("max_contacts"), getattr(self._meshcore, "contacts", None)
-        if isinstance(room, int) and room > 0 and isinstance(held, dict) and len(held) >= room:
-            return "the radio's contact list is full, so it could not be asked"
+        # A full radio may make room by dropping its oldest contact: do not
+        # cost it one.  A station that clears stale contacts does so now.
+        if self._list_is_full():
+            await self._radio_contacts()        # the library's copy of the list only ever grows: look again
+        if self._list_is_full() and not (await self._make_room()):
+            return CONTACT_LIST_FULL
         contact = {"public_key": key, "type": _A_REPEATER, "flags": 0, "out_path_len": 0, "out_path": "",
                    "out_path_hash_mode": 0, "adv_name": key[:12], "last_advert": int(time.time()),
                    "adv_lat": 0.0, "adv_lon": 0.0}
@@ -707,6 +714,136 @@ class MeshCoreBackend(MeshBackend):
             logger.info(f"The radio would not hold {key[:12]} as a contact: {self._said(added)}")
             return "the radio could not take it as a contact; its list may be full"
         return ""
+
+    # ── Room in the radio's list of contacts ───────────────────
+
+    def clear_contacts(self, rule: dict, timeout: float = 180.0) -> dict:
+        """Take the contacts that have gone out of the radio's list (see
+        :mod:`meshconsole.contacts`).  Blocks until it is done.
+
+        ``rule``: ``heard`` (``{node id: seconds}``, when the station last
+        heard each node), ``since`` (when that record begins), ``keep`` (ids
+        never to take out), ``stale_days``, ``keep_free`` and ``report_only``
+        (say what would go, take nothing).  It is kept, and used again when a
+        repeater has to be lent to a full radio.
+
+        Returns what :func:`meshconsole.contacts.choose` found, with
+        ``taken`` (how many the radio let go), ``free_now`` and
+        ``report_only``.  Raises ``ConnectionError`` when the radio is not
+        connected and ``RuntimeError`` when it would not give its list.
+        """
+        if not self.is_connected or not self._loop or not self._meshcore:
+            raise ConnectionError(f"MeshCore device {self.device_id} is not connected")
+        future = asyncio.run_coroutine_threadsafe(self._clear_contacts(rule), self._loop)
+        try:
+            return future.result(timeout=timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise RuntimeError("The radio took too long over its contacts") from None
+
+    async def _clear_contacts(self, rule: dict) -> dict:
+        # One at a time: a second going-through would ask the radio for
+        # contacts the first had just taken out, and count each as a refusal.
+        if self._contact_lock is None:
+            self._contact_lock = asyncio.Lock()
+        async with self._contact_lock:
+            return await self._clear_contacts_now(rule)
+
+    async def _clear_contacts_now(self, rule: dict) -> dict:
+        self._contact_rule = dict(rule)
+        held = await self._radio_contacts()
+        if held is None:
+            raise RuntimeError("The radio did not give its list of contacts")
+        room = self._radio_info.get("max_contacts")
+        report = choose_contacts(
+            held, rule.get("heard") or {}, time.time(), room if isinstance(room, int) else None,
+            stale_days=rule.get("stale_days", 30), keep_free=rule.get("keep_free", 0),
+            keep=rule.get("keep") or (), since=rule.get("since"))
+        report["report_only"] = bool(rule.get("report_only"))
+        report["taken"], report["free_now"] = 0, (room - len(held)) if isinstance(room, int) and room > 0 else None
+        if report["report_only"]:
+            return report
+        remove = getattr(self._meshcore.commands, "remove_contact", None)
+        if remove is None:
+            raise RuntimeError("The installed meshcore library cannot remove a contact")
+        refused = 0
+        for entry in report["stale"] + report["for_room"]:
+            try:
+                gone = await remove(entry["key"])
+            except Exception as e:
+                logger.info(f"Taking {entry['key'][:12]} out of the radio's contacts failed: {e}")
+                gone = None
+            if gone is None or self._is_error(gone):
+                refused += 1
+                if refused >= CONTACT_REFUSALS:
+                    logger.warning(f"{self._device_name}: the radio refused {refused} contacts running "
+                                   f"({self._said(gone)}); its list is left as it is")
+                    break
+                continue
+            refused = 0
+            report["taken"] += 1
+            self._off_the_radio(entry["key"])
+            await asyncio.sleep(0.02)           # the radio goes on receiving between two
+        if report["free_now"] is not None:
+            report["free_now"] += report["taken"]
+        return report
+
+    async def _radio_contacts(self) -> dict | None:
+        """The contacts the radio holds now, ``{public key: contact}``, read
+        afresh; ``None`` when it would not say.  The library adds to its own
+        copy of the list and never takes away, so its copy and ours are put
+        right by this one."""
+        try:
+            answer = await self._meshcore.commands.get_contacts(lastmod=0)
+        except Exception as e:
+            logger.info(f"The radio's contacts could not be read: {e}")
+            return None
+        listed = getattr(answer, "payload", None)
+        if answer is None or self._is_error(answer) or not isinstance(listed, dict):
+            return None
+        held = {str(c.get("public_key") or key).lower(): dict(c) for key, c in listed.items() if isinstance(c, dict)}
+        copy = getattr(self._meshcore, "contacts", None)
+        if isinstance(copy, dict):
+            for key in [k for k in copy if str(k).lower() not in held]:
+                copy.pop(key, None)
+        for prefix, ours in self.contacts_snapshot():
+            if "out_path_len" in ours and str(ours.get("_full_pub_key") or ours.get("public_key") or "").lower() not in held:
+                self._off_the_radio(str(ours.get("_full_pub_key") or ours.get("public_key") or prefix))
+        return held
+
+    def _off_the_radio(self, key: str) -> None:
+        """The radio no longer holds this node: say so in the library's copy
+        of its list and in ours, which keeps the node's name and position
+        but not the route only a contact has."""
+        key = str(key or "").lower()
+        copy = getattr(self._meshcore, "contacts", None)
+        if isinstance(copy, dict):
+            for held in [k for k in copy if str(k).lower() == key]:
+                copy.pop(held, None)
+        ours = self._contacts.get(key[:12])
+        if ours is not None and "out_path_len" in ours:
+            for part in ("out_path_len", "out_path", "out_path_hash_mode"):
+                ours.pop(part, None)
+            self._contacts_generation += 1
+
+    def _list_is_full(self) -> bool:
+        room, held = self._radio_info.get("max_contacts"), getattr(self._meshcore, "contacts", None)
+        return isinstance(room, int) and room > 0 and isinstance(held, dict) and len(held) >= room
+
+    async def _make_room(self) -> bool:
+        """Clear stale contacts now, when the station does that, because a
+        place is needed.  True when the list then has one."""
+        rule = self._contact_rule
+        if not rule or rule.get("report_only"):
+            return False
+        try:
+            report = await self._clear_contacts(rule)
+        except Exception as e:
+            logger.info(f"{self._device_name}: no room could be made among the radio's contacts: {e}")
+            return False
+        logger.info(f"{self._device_name}: made room among the radio's contacts for a repeater to be asked: "
+                    f"took out {report['taken']}")
+        return not self._list_is_full()
 
     def _radio_contact(self, key: str) -> dict | None:
         """The radio's own entry for a node, as the library holds it (with the
@@ -814,6 +951,8 @@ class MeshCoreBackend(MeshBackend):
                     gone = await cmds.remove_contact(key)
                     if gone is None or self._is_error(gone):
                         logger.warning(f"The radio kept {key[:12]} as a contact: {self._said(gone)}")
+                    else:
+                        self._off_the_radio(key)
                 except Exception as e:
                     logger.warning(f"Could not take {key[:12]} out of the radio's contacts again: {e}")
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.19.0 (2026-12-14)
+
+### A full MeshCore contact list can be kept clear
+
+- **A station can now take the contacts that have gone out of its MeshCore radios' lists.** A companion radio keeps a list of the nodes it has heard announce themselves, 350 on most boards. Once the list is full the radio takes no more, and a node that is not on the list cannot be sent a message, nor a repeater be asked which regions it passes on. That is what stopped the Regions page on one station: its nearest repeater answered the call for repeaters and could not then be asked, because all 350 places were taken.
+- **It is off unless you switch it on**, with `[Contacts] clear_stale = true`. `clear_stale = report` takes nothing out and says in the log what would go, which is the way to see what it would do to a radio first.
+- **What goes.** A contact neither heard nor seen passing a packet on for 30 days: the period after which the site stops listing a node (`[Web] hide_nodes_after_days`), or `[Contacts] stale_days` when set. The station's own record of who was heard decides, together with the time the radio last changed the contact, whichever is later. So a repeater that never announces itself but passes packets on every day stays, and so does a node the radio heard while the station was not running.
+- **Room.** When that leaves fewer than ten places free (`keep_free`), the contacts silent longest go as well until there are ten, but never one heard within the last day. `keep_free = 0` takes out stale contacts only.
+- **What never goes.** A contact marked as a favourite on the radio; a node the station has exchanged direct messages with; and a contact that nothing dates (the radio gave no time for it that can be, and the station's record is too short to say).
+- **When.** Two minutes after a radio connects and every six hours after that, one radio at a time, and not until the station has read its stored traffic for who was heard when. It is also done at once when a repeater has to be given a place for the regions question and the list is full. What was done is one line in the log for each radio, with the three contacts silent longest.
+- **A node taken out comes back by itself** the next time the radio hears it announce itself, if the radio adds what it hears. Here it keeps its name and its place on the map; only the route the radio held for it goes.
+
+### Fixed
+
+- **A radio with room in its list could be told it had none.** The radio library keeps its own copy of the list, adds to it and never takes away, so a repeater lent to the radio for the regions question stayed in the copy after it had been taken back, and so did every contact the radio had written over. The copy is now put right from the radio whenever the list looks full, and when a lent repeater is taken back.
+
+### Under the bonnet
+
+- `meshconsole/contacts.py` holds the rule (`choose()`, which talks to no radio, and `told()` for the log line). `MeshCoreBackend.clear_contacts(rule)` reads the radio's list afresh, takes out what the rule names and returns what it did; three refusals running and the radio is left alone. The station builds the rule in `MeshtasticTool._contact_rule()` from the `node_hours` table (`DatabaseHandler.last_node_hours()`), the conversations it holds and the settings `contacts_clear`, `contacts_stale_days` and `contacts_keep_free`.
+
 ## 4.18.0 (2026-12-13)
 
 ### Gone quiet is on the Nodes page
