@@ -45,6 +45,10 @@ class MeshBackend(ABC):
 
     def __init__(self):
         self._device_id: str = ""
+        #: What MeshConsole calls this radio on screen (``label`` in its
+        #: config entry).  Empty: the radio's own name is used.  It never
+        #: changes the name the radio has on the mesh.
+        self.label: str = ""
         self._traceroute_callback: Callable[[dict], None] | None = None
 
     # ── Supervision ───────────────────────────────────────────────

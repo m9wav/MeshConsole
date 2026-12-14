@@ -487,6 +487,7 @@ class MeshConsoleConfig:
                         'tcp_host': self._parser.get(section, 'tcp_host', fallback=''),
                         'tcp_port': self._parser.get(section, 'tcp_port', fallback=''),
                         'device_id': self._parser.get(section, 'device_id', fallback=''),
+                        'label': self._parser.get(section, 'label', fallback='').strip(),
                     }
                     configs.append(cfg)
                 return configs

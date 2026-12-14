@@ -6,7 +6,8 @@ radios in ``auto`` mode.
 
 A device config dict has the keys ``type`` (meshtastic|meshcore),
 ``connection_type`` (usb|tcp|ble), ``ip``, ``serial_port``, ``ble_address``,
-``ble_pin``, ``tcp_host``, ``tcp_port`` and ``device_id``.
+``ble_pin``, ``tcp_host``, ``tcp_port``, ``device_id`` and ``label`` (what the
+radio is called on screen; it does not rename the radio).
 
 Author: M9WAV
 License: MIT
@@ -73,9 +74,11 @@ def create_backend_from_config(cfg: dict, *, db_handler=None, sender_filter=None
     conn = cfg['connection_type'].lower()
     device_id = cfg.get('device_id', '') or ''
 
+    label = str(cfg.get('label') or '').strip()
+
     if btype == 'meshtastic':
         from meshconsole.backend.meshtastic import MeshtasticBackend
-        return MeshtasticBackend(
+        backend = MeshtasticBackend(
             device_ip=cfg.get('ip') or '127.0.0.1',
             serial_port=cfg.get('serial_port') or None,
             connection_type=conn,
@@ -84,6 +87,8 @@ def create_backend_from_config(cfg: dict, *, db_handler=None, sender_filter=None
             verbose=verbose,
             device_id=device_id,
         )
+        backend.label = label
+        return backend
 
     from meshconsole.backend import create_backend
     address, port, pin = '', None, None
@@ -95,7 +100,7 @@ def create_backend_from_config(cfg: dict, *, db_handler=None, sender_filter=None
     else:
         address = cfg.get('tcp_host', '')
         port = int(cfg['tcp_port']) if cfg.get('tcp_port') else 4000
-    return create_backend(
+    backend = create_backend(
         BackendType.MESHCORE,
         connection_type=conn,
         address=address,
@@ -104,6 +109,8 @@ def create_backend_from_config(cfg: dict, *, db_handler=None, sender_filter=None
         verbose=verbose,
         device_id=device_id,
     )
+    backend.label = label
+    return backend
 
 
 def build_backends(configs: list[dict], *, db_handler=None, sender_filter=None,

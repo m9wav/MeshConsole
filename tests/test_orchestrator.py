@@ -673,6 +673,75 @@ serial_port = /dev/serial/by-id/usb-test
         assert [c['type'] for c in configs] == ['meshtastic', 'meshcore']
         assert configs[1]['serial_port'] == '/dev/serial/by-id/usb-test'
 
+    def test_a_listed_radio_can_be_given_a_label(self, tmp_path):
+        path = write_config(tmp_path, """
+[Devices]
+count = 2
+[Device.0]
+type = meshcore
+connection_type = usb
+serial_port = /dev/serial/by-id/usb-one
+label =   Shack MeshCore
+[Device.1]
+type = meshcore
+connection_type = usb
+serial_port = /dev/serial/by-id/usb-two
+""")
+        configs = MeshConsoleConfig(path).get_device_configs()
+        assert [c['label'] for c in configs] == ['Shack MeshCore', '']
+        # the label is not the id the radio's packets are stored under
+        assert [c['device_id'] for c in configs] == ['', '']
+
+
+class TestRadioLabel:
+    """A radio's ``label`` is what the station calls it on screen. The name
+    the radio has on the mesh is not touched by it."""
+
+    def radio(self, tool, label='', own='Nightjar c883'):
+        b = add_fake(tool, 'meshcore:mc:c8833960d9b3', BackendType.MESHCORE)
+        b._device_name = own
+        b.label = label
+        return b
+
+    def names(self, tool):
+        return (tool.get_health()['backends'][0]['name'],
+                tool.get_backend_status_list()[0].get('device_name'),
+                tool.get_device_telemetry()[0]['name'],
+                tool.get_meshcore_devices()[0]['device_name'])
+
+    def test_without_a_label_a_radio_goes_by_its_own_name(self, tool):
+        self.radio(tool)
+        assert self.names(tool) == ('Nightjar c883',) * 4
+
+    def test_with_a_label_the_station_calls_it_that(self, tool):
+        self.radio(tool, label='Nightjar MC')
+        assert self.names(tool) == ('Nightjar MC',) * 4
+
+    def test_a_blank_label_is_no_label(self, tool):
+        self.radio(tool, label='   ')
+        assert self.names(tool) == ('Nightjar c883',) * 4
+
+    def test_a_label_with_no_name_from_the_radio_yet(self, tool):
+        self.radio(tool, label='Nightjar MC', own=None)
+        assert self.names(tool) == ('Nightjar MC',) * 4
+
+    def test_the_node_keeps_its_own_name(self, tool):
+        b = self.radio(tool, label='Nightjar MC')
+        assert tool._device_name(b) == 'Nightjar c883'
+        assert tool._radio_label(b) == 'Nightjar MC'
+        local = b.local_node_id
+        assert tool.resolve_node_names_bulk([local], db_fallback=False)[local] == 'Nightjar c883'
+
+    def test_the_factory_hands_the_label_to_the_radio(self, monkeypatch):
+        from meshconsole import devices
+        made = FakeBackend('x', BackendType.MESHCORE)
+        monkeypatch.setattr('meshconsole.backend.create_backend', lambda *a, **k: made)
+        cfg = {'type': 'meshcore', 'connection_type': 'usb', 'serial_port': '/dev/serial/by-id/usb-one',
+               'label': ' Nightjar MC '}
+        assert devices.create_backend_from_config(cfg).label == 'Nightjar MC'
+        del cfg['label']
+        assert devices.create_backend_from_config(cfg).label == ''
+
 
 class TestCLI:
 

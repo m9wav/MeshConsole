@@ -2817,7 +2817,9 @@ def create_app(orchestrator):
             for b in orchestrator.backends:
                 if b.is_connected and hasattr(b, 'get_channels'):
                     btype = 'meshcore' if b.backend_type == BackendType.MESHCORE else 'meshtastic'
-                    dev_name = getattr(b, '_device_name', '') or b.device_id
+                    label = getattr(b, 'label', '')
+                    dev_name = ((label.strip() if isinstance(label, str) else '')
+                                or getattr(b, '_device_name', '') or b.device_id)
                     for ch in b.get_channels():
                         ch = dict(ch)
                         ch['device_id'] = b.device_id

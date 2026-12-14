@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.20.0 (2026-12-14)
+
+### A radio can be given a label
+
+- **A listed radio can have a `label`: what MeshConsole calls it on screen.** Until now a radio went by its own name and nothing else, so two radios with the same name read the same in every list, and a radio could not be called one thing on the station and another on the mesh. `label = Shack MeshCore` in a radio's `[Device.N]` section is used wherever the station names its radios: the radio lists in Tools (adverts, regions, channels), Stats, the health report, and the alert when a radio drops or comes back.
+- **It does not rename the radio.** The name the radio has on the mesh is not touched, and the node keeps that name in the node list, on the map and against its messages. Without a label nothing changes.
+- **`config.example.ini` said `device_id` was "a label shown in the UI".** It is the id a radio's packets are stored under, and was shown only when the radio had no name. The file now says so.
+
 ## 4.19.1 (2026-12-14)
 
 ### Fixed

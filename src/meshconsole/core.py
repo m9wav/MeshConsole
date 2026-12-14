@@ -844,7 +844,7 @@ class MeshtasticTool:
         if up and not self.connection_start_time:
             self.connection_start_time = datetime.now()
         try:
-            name = backend.describe()
+            name = self._radio_label(backend) or backend.describe()
         except Exception:
             name = ''
         self.alerts.on_backend_state(backend.device_id, up, name)
@@ -1170,7 +1170,7 @@ class MeshtasticTool:
             if b.backend_type == BackendType.MESHCORE and b.is_connected:
                 devices.append({
                     'device_id': b.device_id,
-                    'device_name': getattr(b, '_device_name', '') or b.device_id,
+                    'device_name': self._radio_label(b) or b.device_id,
                     'local_node_id': b.local_node_id,
                     'pub_key': getattr(b, '_local_pub_key', '') or '',
                 })
@@ -1204,7 +1204,7 @@ class MeshtasticTool:
             'success': True,
             'flood_time': datetime.now().isoformat(),
             'device_id': backend.device_id,
-            'device_name': getattr(backend, '_device_name', '') or backend.device_id,
+            'device_name': self._radio_label(backend) or backend.device_id,
             'pub_key': getattr(backend, '_local_pub_key', '') or '',
         }
 
@@ -1247,7 +1247,7 @@ class MeshtasticTool:
             if self._region_job.get('running'):
                 return {'success': False, 'busy': True, 'error': 'Nearby repeaters are already being asked'}
             self._region_job = {'running': True, 'started_at': datetime.now().isoformat(), 'step': 'calling',
-                                'device_id': radios[0].device_id, 'device_name': self._device_name(radios[0]),
+                                'device_id': radios[0].device_id, 'device_name': self._radio_label(radios[0]),
                                 'done': 0, 'of': 0, 'errors': []}
         threading.Thread(target=self._discover_regions, args=(radios,), name='region-discovery', daemon=True).start()
         return {'success': True}
@@ -1260,7 +1260,7 @@ class MeshtasticTool:
         errors = []
         try:
             for b in radios:
-                name = self._device_name(b) or b.device_id
+                name = self._radio_label(b) or b.device_id
                 note(device_id=b.device_id, device_name=name, step='calling', done=0, of=0)
                 when = datetime.now().isoformat()
                 try:
@@ -1372,7 +1372,7 @@ class MeshtasticTool:
         }
 
     def _clear_contacts(self, backend) -> None:
-        name = self._device_name(backend) or backend.device_id
+        name = self._radio_label(backend) or backend.device_id
         with self._contacts_busy:
             try:
                 rule = self._contact_rule()
@@ -1548,6 +1548,17 @@ class MeshtasticTool:
     # Status, health, telemetry
     # ══════════════════════════════════════════════════════════════
 
+    @classmethod
+    def _radio_label(cls, b: MeshBackend) -> str:
+        """What to call a radio on screen: the ``label`` its config entry
+        gives it, else the radio's own name.  Only for naming the radio as a
+        piece of this station; the node it is on the mesh keeps its own name
+        everywhere (node list, map, messages)."""
+        label = getattr(b, 'label', '')
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+        return cls._device_name(b)
+
     @staticmethod
     def _device_name(b: MeshBackend) -> str:
         if b.backend_type == BackendType.MESHCORE:
@@ -1567,7 +1578,7 @@ class MeshtasticTool:
                 'connected': b.is_connected,
                 'local_node_id': b.local_node_id,
             }
-            device_name = self._device_name(b)
+            device_name = self._radio_label(b)
             if device_name:
                 entry['device_name'] = device_name
             status_list.append(entry)
@@ -1593,7 +1604,7 @@ class MeshtasticTool:
                 'device_id': b.device_id,
                 'type': b.backend_type.value,
                 'connected': bool(b.is_connected),
-                'name': self._device_name(b) or b.device_id,
+                'name': self._radio_label(b) or b.device_id,
             }
             try:
                 st = self.supervisor.state_of(b)
@@ -1637,7 +1648,7 @@ class MeshtasticTool:
         for b in self.backends:
             entry = {
                 'device_id': b.device_id,
-                'name': self._device_name(b) or b.device_id,
+                'name': self._radio_label(b) or b.device_id,
                 'type': b.backend_type.value,
                 'connected': b.is_connected,
                 'local_node_id': b.local_node_id,
