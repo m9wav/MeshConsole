@@ -345,13 +345,22 @@ const ADVERT_KINDS = { 1: 'Companion', 2: 'Repeater', 3: 'Room server', 4: 'Sens
 
 const fx = (v, d = 1) => (num(v) === null ? null : num(v).toFixed(d));
 
+/** One hop of a packet's `route_hops`, when that reading is fairly sure which repeater it
+ *  is: { name, hash, count, confidence }, else null. The one rule for naming a hop from it. */
+export function likelyHop(hop) {
+    if (!hop || !hop.name) return null;
+    const count = num(hop.candidates) || 0;
+    const confidence = num(hop.confidence) || 0;
+    if (count !== 1 && confidence < SURE) return null;
+    return { name: String(hop.name), hash: String(hop.hash || ''), count, confidence };
+}
+
 /** " · first relayed by X" for an overheard packet: the repeater nearest its sender. */
 function heardNear(p) {
     const hops = Array.isArray(p.route_hops) ? p.route_hops : [];
     if (!hops.length) return num(rawOf(p).path_len) === 0 ? ' · heard directly' : '';
-    const first = hops[0];
-    const sure = first && first.name && (first.candidates === 1 || (num(first.confidence) || 0) >= SURE);
-    return sure ? ` · first relayed by ${first.name}` : '';
+    const first = likelyHop(hops[0]);
+    return first ? ` · first relayed by ${first.name}` : '';
 }
 
 /** One-line plain-text summary for a list row. `names` adds who an overheard packet is

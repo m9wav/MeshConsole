@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.21.2 (2026-12-14)
+
+### Changed
+
+- **A copy names the repeater it was heard from wherever the rest of the log already does.** The lines under a packet in Live take that name from the path reading, which gives one only where links seen on other paths confirm it; where it gave none the line showed the bare ID ("from a0"), though the packet's own row read the same hop as a named repeater. The line now falls back to that reading, in italics with a question mark as guessed names are marked elsewhere, and hovering says how many known nodes share the ID. Measured on two stations: the two readings never named different repeaters (373 paths), the fallback names the last hop of 67 of 220 paths on the station where the bare ID showed, and over 4,000 rows its names agree with the paths that name the same repeater outright by a longer ID. How a path is read is not changed.
+
+### Fixed
+
+- **The list of copies in a packet's panel ("Heard 4 times") is a table.** In 4.21.0 each line set its own columns, so a longer signal reading in one line moved that line's radio, hops and signal bars a few pixels away from the lines above and below. 4.21.1 gave the signal a fixed width; now the lines share their columns, each as wide as its widest entry, and the radio's name has the space left over instead of being cut short beside an empty column.
+
 ## 4.21.1 (2026-12-14)
 
 ### Changed

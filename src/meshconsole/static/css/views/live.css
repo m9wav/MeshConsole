@@ -307,19 +307,31 @@
 .pd-payload { color: var(--text-2); overflow-wrap: anywhere; font-size: var(--text-xs); }
 .pd-actions, .nd-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 
-/* Every time the packet was heard; the one the panel is about is marked. */
-.pd-copies { display: flex; flex-direction: column; gap: 2px; margin-bottom: var(--sp-2); }
+/* Every time the packet was heard; the one the panel is about is marked. A table: the
+ * lines share their columns, each as wide as its widest entry, and the radio's name
+ * has what is left. */
+.pd-copies {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    column-gap: var(--sp-3);
+    row-gap: 2px;
+    margin-bottom: var(--sp-2);
+}
 .pd-copy {
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.2fr) 104px;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
     align-items: center;
-    column-gap: var(--sp-3);
     min-height: 30px;
     padding: 0 var(--sp-2);
     border-radius: var(--radius-sm);
     color: var(--text-2);
     font-size: var(--text-xs);
     text-align: left;
+}
+/* Without shared columns: fixed ones, so the lines still agree. */
+@supports not (grid-template-columns: subgrid) {
+    .pd-copy { grid-template-columns: 8ch minmax(0, 1fr) 96px 104px; column-gap: var(--sp-3); }
 }
 .pd-copy:hover { background: var(--surface-3); color: var(--text); }
 .pd-copy.is-current { background: var(--accent-soft); color: var(--text); cursor: default; }

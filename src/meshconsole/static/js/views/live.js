@@ -5,7 +5,7 @@
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS,
-    groupCopies, packetTime, packetPath, pathTravelled, radioName, fmtOffset } from '../lib/packets.js';
+    groupCopies, packetTime, packetPath, pathTravelled, likelyHop, radioName, fmtOffset } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -128,10 +128,22 @@ function queryParams(offset, limit) {
  * (the same reading the packet's own panel shows). Asked for once per path, when a list
  * of copies is first opened. */
 const pathReads = new Map(); // "size:hex" -> hops once read; null while asked for, or when it could not be read
+/* That reading names a repeater only where the links seen on other paths confirm it. Where
+ * it names nobody, the line says who the rest of this log takes the repeater for (the
+ * reading behind "first relayed by"), marked as a guess. */
+const pathGuess = new Map(); // "size:hex" -> { name, hash, count, confidence }, or null
 
-function fromHTML(hash, hops) {
+function fromHTML(key, hash, hops) {
     const hop = hops && hops.length ? hops[hops.length - 1] : null;
     if (hop && hop.how !== 'unknown' && hop.name) return html`<span class="faint">from</span> ${hop.name}`;
+    const guess = pathGuess.get(key);
+    if (guess) {
+        const why = guess.count > 1
+            ? `${guess.count} known nodes share the ID ${hash} (${Math.round(guess.confidence * 100)}% sure)`
+            : `the only known node whose ID starts ${hash}`;
+        return html`<span class="faint">from</span> <span class="node-guess" data-tip="Probably ${guess.name}: ${why}. The links seen on other paths do not confirm it.">${guess.name}<span
+            class="guess-mark" aria-hidden="true">?</span><span class="sr-only"> (probably)</span></span>`;
+    }
     const shared = hop ? Number(hop.candidates) || 0 : -1;
     const tip = `The repeater this copy was heard from, named by the start of its key.${
         shared > 1 ? ` ${shared} known nodes share it.` : shared === 0 ? ' No known node has it.' : ''}`;
@@ -139,14 +151,17 @@ function fromHTML(hash, hops) {
 }
 
 function readPath(key, path) {
-    if (pathReads.size > 600) pathReads.clear();
+    if (pathReads.size > 600) {
+        pathReads.clear();
+        pathGuess.clear();
+    }
     pathReads.set(key, null);
     const last = path.hex.slice(-path.size * 2);
     ctx.api.get('/api/path', { params: { path: path.hex, size: path.size } }).then((d) => {
         const hops = d && Array.isArray(d.hops) ? d.hops : [];
         pathReads.set(key, hops);
         if (!els.grid) return;
-        els.grid.querySelectorAll(`[data-via="${key}"]`).forEach((host) => setHTML(host, fromHTML(last, hops)));
+        els.grid.querySelectorAll(`[data-via="${key}"]`).forEach((host) => setHTML(host, fromHTML(key, last, hops)));
     }).catch(() => { /* the hash stays */ });
 }
 
@@ -158,8 +173,14 @@ function viaHTML(c) {
     // A packet on a direct route carries the repeaters still ahead of it, not where it has been.
     if (!pathTravelled(c)) return html`<span class="faint">on a direct route</span>`;
     const key = `${path.size}:${path.hex}`;
+    const last = path.hex.slice(-path.size * 2);
     if (!pathReads.has(key)) readPath(key, path);
-    return html`<span data-via="${key}">${fromHTML(path.hex.slice(-path.size * 2), pathReads.get(key))}</span>`;
+    if (!pathGuess.has(key)) {
+        const hops = Array.isArray(c.route_hops) ? c.route_hops : [];
+        const guess = hops.length === path.hops ? likelyHop(hops[hops.length - 1]) : null;
+        pathGuess.set(key, guess && guess.hash.toLowerCase() === last.toLowerCase() ? guess : null);
+    }
+    return html`<span data-via="${key}">${fromHTML(key, last, pathReads.get(key))}</span>`;
 }
 
 function copiesHTML(g) {
@@ -638,6 +659,7 @@ const view = {
         groups = [];
         expanded = new Set();
         pathReads.clear();
+        pathGuess.clear();
         pending = [];
         filterKey = '';
         mapsOn = false;

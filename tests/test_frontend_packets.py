@@ -212,6 +212,21 @@ assert.equal(m.packetParties(null), null);
     assert.equal(m.packetPath({ backend: 'meshtastic', raw_packet: { path: 'aa' } }), null);
 }
 
+// When the list's reading of a hop is sure enough to name it: one rule, used for
+// "first relayed by" and for who a copy was heard from.
+{
+    const hop = (extra) => ({ hash: 'a0', name: 'West Down', candidates: 2, confidence: 0.9, ...extra });
+    assert.deepEqual(m.likelyHop(hop()), { name: 'West Down', hash: 'a0', count: 2, confidence: 0.9 });
+    assert.equal(m.likelyHop(hop({ confidence: 0.49 })), null);
+    assert.equal(m.likelyHop(hop({ confidence: 0.5 })).name, 'West Down');
+    assert.equal(m.likelyHop(hop({ candidates: 1, confidence: 0 })).count, 1);        // the only known node with the ID
+    assert.equal(m.likelyHop(hop({ name: '' })), null);
+    assert.equal(m.likelyHop(null), null);
+    const heard = (hops) => m.packetSummary(mc('REQ', 'ROUTING', { route_hops: hops, sender: sure, target_node: sure }));
+    assert.ok(heard([hop(), hop({ name: 'Other' })]).endsWith('first relayed by West Down'));
+    assert.ok(!heard([hop({ confidence: 0.2 }), hop()]).includes('first relayed'));
+}
+
 // What the station calls the radio that heard a packet.
 {
     const devices = [{ device_id: 'meshcore:mc:c8833960d9b3', type: 'meshcore', name: 'Nightjar MC' },

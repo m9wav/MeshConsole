@@ -630,6 +630,17 @@ class TestOnePacketOnce:
         via = live[live.index('function viaHTML('):live.index('function copiesHTML(')]
         assert 'pathTravelled(c)' in via and "'/api/path'" in live
 
+    def test_a_repeater_the_links_do_not_confirm_is_named_as_the_rest_of_the_log_names_it(self):
+        live = _read(self.LIVE)
+        name = live[live.index('function fromHTML('):live.index('function readPath(')]
+        # the confirmed name first; else the list's own reading, marked as a guess; else the ID
+        confirmed, guess, bare = (name.index("hop.how !== 'unknown'"), name.index('pathGuess.get(key)'),
+                                  name.index('class="mono"'))
+        assert confirmed < guess < bare
+        assert 'class="guess-mark"' in name and 'node-guess' in name
+        via = live[live.index('function viaHTML('):live.index('function copiesHTML(')]
+        assert 'likelyHop(hops[hops.length - 1])' in via and 'hops.length === path.hops' in via
+
     def test_new_packets_are_counted_not_new_rows(self):
         live = _read(self.LIVE)
         pill = live[live.index('function renderPill('):live.index('function renderPause(')]
@@ -645,6 +656,15 @@ class TestOnePacketOnce:
         assert css.count('grid-template-columns: var(--lv-cols);') == 2          # the row, and a copy under it
         for rule in ('.lv-heard {', '.lv-subs {', '.lv-sub {', '.pd-copy {'):
             assert rule in css, rule
+
+    def test_the_panels_list_is_a_table(self):
+        # Its lines share their columns, so a longer signal or name in one
+        # line does not move the columns of that line alone.
+        css = _read(self.CSS)
+        table = css[css.index('.pd-copies {'):css.index('.pd-copy:hover')]
+        assert 'grid-template-columns: auto minmax(0, 1fr) auto auto;' in table
+        assert 'grid-column: 1 / -1;' in table and 'grid-template-columns: subgrid;' in table
+        assert '@supports not (grid-template-columns: subgrid)' in table
 
 
 class TestBackboneMap:
