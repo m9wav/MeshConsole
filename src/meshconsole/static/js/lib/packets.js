@@ -346,13 +346,62 @@ const ADVERT_KINDS = { 1: 'Companion', 2: 'Repeater', 3: 'Room server', 4: 'Sens
 const fx = (v, d = 1) => (num(v) === null ? null : num(v).toFixed(d));
 
 /** One hop of a packet's `route_hops`, when that reading is fairly sure which repeater it
- *  is: { name, hash, count, confidence }, else null. The one rule for naming a hop from it. */
+ *  is: { name, hash, count, confidence, id }, else null. The one rule for naming a hop from it. */
 export function likelyHop(hop) {
     if (!hop || !hop.name) return null;
     const count = num(hop.candidates) || 0;
     const confidence = num(hop.confidence) || 0;
     if (count !== 1 && confidence < SURE) return null;
-    return { name: String(hop.name), hash: String(hop.hash || ''), count, confidence };
+    return { name: String(hop.name), hash: String(hop.hash || ''), count, confidence, id: String(hop.node_id || '') };
+}
+
+/** Who the packet list takes the last repeater on a packet's path for: the one this station
+ *  heard it from. It stands in, marked as a guess, where the path reading (/api/path) names
+ *  nobody for that hop. null on a direct route, with no reading, or with one that is unsure. */
+export function lastHopGuess(p, path = packetPath(p)) {
+    if (!p || !path || !pathTravelled(p)) return null;
+    const hops = Array.isArray(p.route_hops) ? p.route_hops : [];
+    if (hops.length !== path.hops) return null;
+    const guess = likelyHop(hops[hops.length - 1]);
+    const last = path.hex.slice(-path.size * 2);
+    return guess && guess.hash.toLowerCase() === last.toLowerCase() ? guess : null;
+}
+
+/** Why a guessed repeater is only a guess, for a tooltip. */
+export function guessReason(guess) {
+    const sure = `${Math.round(guess.confidence * 100)}% sure`;
+    return guess.count > 1 ? `${guess.count} known nodes share the ID ${guess.hash} (${sure})`
+        : `the only known node whose ID starts ${guess.hash}`;
+}
+
+/** What a packet's panel says above the map of its path: `hops` as withLastHopGuess gives them. */
+export function pathNote(hops) {
+    const n = hops.length;
+    const named = hops.filter((h) => h.how !== 'unknown').length;
+    const guess = n ? hops[n - 1].guess : null;
+    if (guess) {
+        // The last repeater is the packet list's reading, not a confirmed one.
+        const count = n === 1 ? `The repeater is probably ${guess.name}.`
+            : named ? `${named} of ${n} repeaters identified; the last is probably ${guess.name}.`
+            : `None of the ${n} repeaters is confirmed; the last is probably ${guess.name}.`;
+        return `${count} A path names each repeater by the start of its key, so ${n === 1 ? 'a name is confirmed' : 'the other names are shown'} only where a link seen on other paths ${n === 1 ? 'bears it out' : 'confirms them'}.`;
+    }
+    const count = named === n ? (n === 1 ? 'The repeater is identified.' : `All ${n} repeaters identified.`)
+        : named ? `${named} of ${n} repeaters identified.`
+        : n === 1 ? 'The repeater could not be identified.' : `None of the ${n} repeaters could be identified.`;
+    if (hops.every((h) => h.how === 'certain')) return count;
+    return `${count} A path names each repeater by the start of its key, so a name is shown only where a link seen on other paths confirms it.`;
+}
+
+/** The path as the server reads it, with the last repeater given the packet list's name for
+ *  it where the server names nobody: the same fallback as a copy's line in Live. The hop
+ *  stays `how: 'unknown'` and gains `guess`; the map still draws only confirmed repeaters. */
+export function withLastHopGuess(hops, p, path) {
+    const last = hops.length - 1;
+    if (last < 0 || hops.length !== path.hops || hops[last].how !== 'unknown') return hops;
+    const guess = lastHopGuess(p, path);
+    if (!guess) return hops;
+    return [...hops.slice(0, last), { ...hops[last], guess }];
 }
 
 /** " · first relayed by X" for an overheard packet: the repeater nearest its sender. */

@@ -578,7 +578,11 @@ class TestMessagePathAndPeople:
 
     def test_an_unnamed_hop_shows_no_guess(self):
         route = _read(self.ROUTE)
-        assert "if (hop.how) return hop.how === 'unknown' ? 'none' : 'high';" in route
+        # The repeaters the reader says a hop could be are never put on its chip.
+        # The one name an unconfirmed hop can carry is handed to it (`guess`):
+        # the packet list's reading of the last hop, drawn as a guess.
+        assert "if (hop.how) return hop.how === 'unknown' ? (hop.guess ? 'mid' : 'none') : 'high';" in route
+        assert "const guess = hop.how === 'unknown' && hop.guess ? hop.guess : null;" in route
         assert "hop.how === 'unknown' ? ''" in route
 
     def test_a_long_list_of_people_can_be_searched(self):
@@ -639,7 +643,22 @@ class TestOnePacketOnce:
         assert confirmed < guess < bare
         assert 'class="guess-mark"' in name and 'node-guess' in name
         via = live[live.index('function viaHTML('):live.index('function copiesHTML(')]
-        assert 'likelyHop(hops[hops.length - 1])' in via and 'hops.length === path.hops' in via
+        assert 'lastHopGuess(c, path)' in via
+
+    def test_the_packet_panel_names_the_last_repeater_the_same_way(self):
+        # One rule for both places: a line in Live and the panel's path list.
+        packets = _read(os.path.join(JS, 'lib', 'packets.js'))
+        rule = packets[packets.index('export function lastHopGuess('):packets.index('export function guessReason(')]
+        assert 'pathTravelled(p)' in rule and 'hops.length !== path.hops' in rule and 'likelyHop(hops[hops.length - 1])' in rule
+        detail = _read(os.path.join(JS, 'components', 'packet-detail.js'))
+        mount = detail[detail.index('function mountPath('):detail.index('function render(')]
+        assert 'const hops = withLastHopGuess(read, p, path);' in mount
+        assert 'pathNote(hops)' in mount and 'routePathHTML(hops)' in mount
+        # the map is given the server's answer as it came: it draws only confirmed repeaters
+        assert 'mountPathMap(mapHost, d)' in mount
+        chips = _read(os.path.join(JS, 'components', 'route-path.js'))
+        assert "hop.guess ? 'mid' : 'none'" in chips and 'class="guess-mark"' in chips
+        assert "guess: ['Probable, not confirmed', 'badge-warn']" in chips
 
     def test_new_packets_are_counted_not_new_rows(self):
         live = _read(self.LIVE)

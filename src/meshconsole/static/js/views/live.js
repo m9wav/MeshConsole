@@ -5,7 +5,7 @@
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS,
-    groupCopies, packetTime, packetPath, pathTravelled, likelyHop, radioName, fmtOffset } from '../lib/packets.js';
+    groupCopies, packetTime, packetPath, pathTravelled, lastHopGuess, guessReason, radioName, fmtOffset } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -138,10 +138,7 @@ function fromHTML(key, hash, hops) {
     if (hop && hop.how !== 'unknown' && hop.name) return html`<span class="faint">from</span> ${hop.name}`;
     const guess = pathGuess.get(key);
     if (guess) {
-        const why = guess.count > 1
-            ? `${guess.count} known nodes share the ID ${hash} (${Math.round(guess.confidence * 100)}% sure)`
-            : `the only known node whose ID starts ${hash}`;
-        return html`<span class="faint">from</span> <span class="node-guess" data-tip="Probably ${guess.name}: ${why}. The links seen on other paths do not confirm it.">${guess.name}<span
+        return html`<span class="faint">from</span> <span class="node-guess" data-tip="Probably ${guess.name}: ${guessReason(guess)}. The links seen on other paths do not confirm it.">${guess.name}<span
             class="guess-mark" aria-hidden="true">?</span><span class="sr-only"> (probably)</span></span>`;
     }
     const shared = hop ? Number(hop.candidates) || 0 : -1;
@@ -175,11 +172,7 @@ function viaHTML(c) {
     const key = `${path.size}:${path.hex}`;
     const last = path.hex.slice(-path.size * 2);
     if (!pathReads.has(key)) readPath(key, path);
-    if (!pathGuess.has(key)) {
-        const hops = Array.isArray(c.route_hops) ? c.route_hops : [];
-        const guess = hops.length === path.hops ? likelyHop(hops[hops.length - 1]) : null;
-        pathGuess.set(key, guess && guess.hash.toLowerCase() === last.toLowerCase() ? guess : null);
-    }
+    if (!pathGuess.has(key)) pathGuess.set(key, lastHopGuess(c, path));
     return html`<span data-via="${key}">${fromHTML(key, last, pathReads.get(key))}</span>`;
 }
 

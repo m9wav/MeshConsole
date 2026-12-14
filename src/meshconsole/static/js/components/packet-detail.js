@@ -4,7 +4,7 @@ import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../l
 import { api } from '../lib/api.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
-import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, packetPath, pathTravelled, packetTime, radioName, fmtOffset, readableDeviceId } from '../lib/packets.js';
+import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, packetPath, pathTravelled, pathNote, withLastHopGuess, packetTime, radioName, fmtOffset, readableDeviceId } from '../lib/packets.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
 import { mountPathMap } from './path-map.js';
@@ -179,17 +179,6 @@ function typeSection(p, mounts) {
     return payload ? html`<p class="pd-payload mono">${payload}</p>` : html`<p class="muted">No decoded content for this packet type.</p>`;
 }
 
-/** What the path section says above the map. */
-function pathNote(hops) {
-    const n = hops.length;
-    const named = hops.filter((h) => h.how !== 'unknown').length;
-    const count = named === n ? (n === 1 ? 'The repeater is identified.' : `All ${n} repeaters identified.`)
-        : named ? `${named} of ${n} repeaters identified.`
-        : n === 1 ? 'The repeater could not be identified.' : `None of the ${n} repeaters could be identified.`;
-    if (hops.every((h) => h.how === 'certain')) return count;
-    return `${count} A path names each repeater by the start of its key, so a name is shown only where a link seen on other paths confirms it.`;
-}
-
 /** Where one copy of a packet came from, in a few words. */
 function copyVia(c) {
     if (c.backend !== 'meshcore') return '';
@@ -225,8 +214,9 @@ function mountPath(host, p, path) {
     let alive = true;
     api.get('/api/path', { params: { path: path.hex, size: path.size }, stream: 'packet-path' }).then((d) => {
         if (!alive) return;
-        const hops = (d && d.hops) || [];
-        if (!hops.length) throw new Error('No path');
+        const read = (d && d.hops) || [];
+        if (!read.length) throw new Error('No path');
+        const hops = withLastHopGuess(read, p, path);
         setHTML(host, html`<p class="pd-path-note muted">${pathNote(hops)}</p>
             <div data-path-map></div>
             ${routePathHTML(hops)}`);

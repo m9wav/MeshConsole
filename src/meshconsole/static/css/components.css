@@ -1026,6 +1026,9 @@ textarea.input {
     white-space: nowrap;
 }
 
+/* The question mark of a guessed name sits against the name, inside the chip's gap. */
+.hop .guess-mark { flex: none; margin-left: -4px; }
+
 .hop[data-conf="high"] { border-color: var(--ok); }
 .hop[data-conf="high"] .hop-hash { color: var(--ok); }
 .hop[data-conf="mid"] { border-color: var(--warn); border-style: dashed; }

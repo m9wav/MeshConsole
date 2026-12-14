@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.21.3 (2026-12-14)
+
+### Changed
+
+- **A packet's panel names the last repeater on its path as the Live log does.** Under "Path to this station" the repeater this station heard the packet from showed as a bare ID ("a0") wherever the path reading could not confirm it, though the list named it, and since 4.21.2 so did the packet's lines in Live. Its chip now carries that name as a guess: dashed, in italics, with a question mark. The line above the map says so ("13 of 23 repeaters identified; the last is probably ..."), and the chip's panel gives the reason and offers the node. One rule serves both places. Only the last repeater is treated this way, the one hop the fallback was measured on; the others are still named only where a link confirms them, and the map still draws only confirmed repeaters.
+
 ## 4.21.2 (2026-12-14)
 
 ### Changed

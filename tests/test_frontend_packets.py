@@ -216,7 +216,8 @@ assert.equal(m.packetParties(null), null);
 // "first relayed by" and for who a copy was heard from.
 {
     const hop = (extra) => ({ hash: 'a0', name: 'West Down', candidates: 2, confidence: 0.9, ...extra });
-    assert.deepEqual(m.likelyHop(hop()), { name: 'West Down', hash: 'a0', count: 2, confidence: 0.9 });
+    assert.deepEqual(m.likelyHop(hop()), { name: 'West Down', hash: 'a0', count: 2, confidence: 0.9, id: '' });
+    assert.equal(m.likelyHop(hop({ node_id: 'mc:a01900000001' })).id, 'mc:a01900000001');
     assert.equal(m.likelyHop(hop({ confidence: 0.49 })), null);
     assert.equal(m.likelyHop(hop({ confidence: 0.5 })).name, 'West Down');
     assert.equal(m.likelyHop(hop({ candidates: 1, confidence: 0 })).count, 1);        // the only known node with the ID
@@ -225,6 +226,59 @@ assert.equal(m.packetParties(null), null);
     const heard = (hops) => m.packetSummary(mc('REQ', 'ROUTING', { route_hops: hops, sender: sure, target_node: sure }));
     assert.ok(heard([hop(), hop({ name: 'Other' })]).endsWith('first relayed by West Down'));
     assert.ok(!heard([hop({ confidence: 0.2 }), hop()]).includes('first relayed'));
+}
+
+// The last repeater on a path, where the path reading names nobody: the list's own reading
+// of that hop, for a line in Live and for the packet's panel alike.
+{
+    const hop = (hash, extra = {}) => ({ hash, name: 'West Down', node_id: 'mc:a01900000001', candidates: 2, confidence: 0.9, ...extra });
+    const heard = (path, hops, raw = {}) => ({ backend: 'meshcore', route_hops: hops,
+        raw_packet: { path, path_hash_size: 1, route_typename: 'ROUTE_TYPE_FLOOD', ...raw } });
+    const p = heard('5f57a0', [hop('5f', { name: 'Lodge' }), hop('57', { name: 'Exmoor' }), hop('a0')]);
+    assert.deepEqual(m.lastHopGuess(p), { name: 'West Down', hash: 'a0', count: 2, confidence: 0.9, id: 'mc:a01900000001' });
+    assert.equal(m.guessReason(m.lastHopGuess(p)), '2 known nodes share the ID a0 (90% sure)');
+    assert.equal(m.guessReason({ ...m.lastHopGuess(p), count: 1 }), 'the only known node whose ID starts a0');
+    // not where the list is unsure, reads another hop, has fewer hops than the path, or the route is direct
+    assert.equal(m.lastHopGuess(heard('5f57a0', [hop('5f'), hop('57'), hop('a0', { confidence: 0.3 })])), null);
+    assert.equal(m.lastHopGuess(heard('5f57a0', [hop('5f'), hop('57'), hop('c6')])), null);
+    assert.equal(m.lastHopGuess(heard('5f57a0', [hop('57'), hop('a0')])), null);
+    assert.equal(m.lastHopGuess(heard('5f57a0', p.route_hops, { route_typename: 'ROUTE_TYPE_DIRECT' })), null);
+    assert.equal(m.lastHopGuess(heard('a0', [])), null);                                  // a one-hop path has no reading
+    assert.equal(m.lastHopGuess({ backend: 'meshtastic', raw_packet: {} }), null);
+
+    // The panel: the server's reading, with that name on the last hop only where it names nobody.
+    const path = m.packetPath(p);
+    const read = (how) => [{ hash: '5f', how: 'linked', name: 'Lodge' }, { hash: '57', how: 'unknown', name: null },
+        { hash: 'a0', how, name: how === 'unknown' ? null : 'West Down', candidates: 3 }];
+    const shown = m.withLastHopGuess(read('unknown'), p, path);
+    assert.equal(shown[2].how, 'unknown');                                               // still not a confirmed name
+    assert.equal(shown[2].guess.name, 'West Down');
+    assert.equal(shown[1].guess, undefined);                                             // only the last hop
+    const confirmed = read('linked');
+    assert.equal(m.withLastHopGuess(confirmed, p, path), confirmed);                     // a confirmed name stands
+    const unsure = heard('5f57a0', [hop('5f'), hop('57'), hop('a0', { confidence: 0.3 })]);
+    assert.equal(m.withLastHopGuess(read('unknown'), unsure, path)[2].guess, undefined);
+    assert.deepEqual(m.withLastHopGuess([], p, path), []);
+
+    // What the panel says above the map.
+    const usual = 'A path names each repeater by the start of its key, so a name is shown only where a link seen on other paths confirms it.';
+    assert.equal(m.pathNote(read('unknown')), `1 of 3 repeaters identified. ${usual}`);
+    assert.equal(m.pathNote(shown), '1 of 3 repeaters identified; the last is probably West Down. A path names each repeater by the start of '
+        + 'its key, so the other names are shown only where a link seen on other paths confirms them.');
+    assert.equal(m.pathNote(read('linked')), `2 of 3 repeaters identified. ${usual}`);
+    assert.equal(m.pathNote([{ hash: 'a0', how: 'unknown', guess: shown[2].guess }]), 'The repeater is probably West Down. A path names each '
+        + 'repeater by the start of its key, so a name is confirmed only where a link seen on other paths bears it out.');
+    assert.ok(m.pathNote([{ hash: '57', how: 'unknown' }, shown[2]]).startsWith('None of the 2 repeaters is confirmed; the last is probably West Down.'));
+    assert.equal(m.pathNote([{ hash: 'a019', how: 'certain' }]), 'The repeater is identified.');
+
+    // The chip: named, dashed, with the question mark; an unconfirmed hop without a guess stays bare.
+    const rp = await import(new URL('../components/route-path.js', pathToFileURL(process.argv[2])).href);
+    assert.equal(rp.hopConfidence(shown[2]), 'mid');
+    assert.equal(rp.hopConfidence(shown[1]), 'none');
+    assert.equal(rp.hopConfidence(shown[0]), 'high');
+    const chips = text(rp.routePathHTML(shown));
+    assert.ok(chips.includes('West Down') && chips.includes('guess-mark') && chips.includes('probably West Down'), chips);
+    assert.equal(chips.split('guess-mark').length, 2);                                   // one mark, on the last chip
 }
 
 // What the station calls the radio that heard a packet.
