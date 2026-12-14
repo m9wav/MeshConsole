@@ -186,10 +186,16 @@ assert.equal(m.packetParties(null), null);
     assert.equal(m.groupCopies([{ id: 1, packet_key: 'Z' }, { id: 2, packet_key: 'Z' }]).length, 2);
     assert.deepEqual(m.groupCopies([]), []);
 
-    assert.equal(m.fmtOffset(0), '+0.0 s');
-    assert.equal(m.fmtOffset(1149), '+1.1 s');
-    assert.equal(m.fmtOffset(-40), '+0.0 s');
+    // to the millisecond, and always in milliseconds
+    assert.equal(m.fmtOffset(0), '+0ms');
+    assert.equal(m.fmtOffset(400), '+400ms');
+    assert.equal(m.fmtOffset(1149), '+1149ms');
+    assert.equal(m.fmtOffset(12.6), '+13ms');
+    assert.equal(m.fmtOffset(30000), '+30000ms');
+    assert.equal(m.fmtOffset(-40), '+0ms');
     assert.equal(m.fmtOffset(NaN), '');
+    // the times the rows carry are finer than a millisecond: the difference keeps the milliseconds
+    assert.equal(m.fmtOffset(m.packetTime({ timestamp: '2026-12-14T19:27:05.759566' }) - m.packetTime({ timestamp: '2026-12-14T19:27:05.359566' })), '+400ms');
 }
 
 // The path a packet carries, and whether it is where the packet has been.

@@ -132,9 +132,10 @@ export function groupCopies(rows, windowMs = COPY_WINDOW_MS) {
     return groups.reverse();
 }
 
-/** How long after a packet was first heard a copy of it came in: "+1.2 s". */
+/** How long after a packet was first heard a copy of it came in, to the millisecond:
+ *  "+400ms". Always in milliseconds, so a column of them reads down by its digits. */
 export function fmtOffset(ms) {
-    return Number.isFinite(ms) ? `+${(Math.max(0, ms) / 1000).toFixed(1)} s` : '';
+    return Number.isFinite(ms) ? `+${Math.round(Math.max(0, ms))}ms` : '';
 }
 
 /** Whether a MeshCore packet's path is where it has been. A flooded packet collects the

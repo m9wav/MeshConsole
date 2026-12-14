@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.21.1 (2026-12-14)
+
+### Changed
+
+- **The copies of a packet give their delay to the millisecond.** Each line under a packet in Live, and in the packet's panel, said how long after the first copy it was heard in tenths of a second ("+0.6 s"). It is now in whole milliseconds ("+607ms"), set to the right under the time so the digits line up. Two radios that hear the same transmission are a few milliseconds apart, which a tenth of a second hid; the time is when the station logged the copy.
+
 ## 4.21.0 (2026-12-14)
 
 ### Live lists a packet once

@@ -5,7 +5,7 @@ Author: M9WAV
 License: MIT
 """
 
-__version__ = "4.21.0"
+__version__ = "4.21.1"
 __author__ = "M9WAV"
 
 from meshconsole.core import (

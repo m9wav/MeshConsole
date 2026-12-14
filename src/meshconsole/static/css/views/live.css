@@ -210,7 +210,8 @@
 .lv-sub:hover { background: var(--surface-3); color: var(--text); }
 .lv-sub:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 0; }
 .lv-sub > * { min-width: 0; }
-.lv-sub-t { grid-column: 1; color: var(--text-3); white-space: nowrap; }
+/* Up to "+30000ms": eight characters, set to the right so the digits line up under the time. */
+.lv-sub-t { grid-column: 1; justify-self: start; min-width: 8ch; text-align: right; color: var(--text-3); white-space: nowrap; }
 .lv-sub-mark { grid-column: 2; justify-self: center; color: var(--text-3); }
 .lv-sub-mark .icon { font-size: 13px; }
 .lv-sub-radio { grid-column: 3 / span 2; display: flex; align-items: center; gap: 6px; color: var(--text); }
@@ -310,7 +311,7 @@
 .pd-copies { display: flex; flex-direction: column; gap: 2px; margin-bottom: var(--sp-2); }
 .pd-copy {
     display: grid;
-    grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1.2fr) auto;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.2fr) 104px;
     align-items: center;
     column-gap: var(--sp-3);
     min-height: 30px;
@@ -323,7 +324,7 @@
 .pd-copy:hover { background: var(--surface-3); color: var(--text); }
 .pd-copy.is-current { background: var(--accent-soft); color: var(--text); cursor: default; }
 .pd-copy > * { min-width: 0; }
-.pd-copy-t { color: var(--text-3); white-space: nowrap; }
+.pd-copy-t { min-width: 8ch; text-align: right; color: var(--text-3); white-space: nowrap; }
 .pd-copy-radio { color: var(--text); }
 .icon-wrap { display: inline-flex; }
 
@@ -448,7 +449,7 @@
     .lv-row .lv-map { left: var(--sp-3); width: auto; right: var(--sp-3); }
 
     .lv-sub {
-        grid-template-columns: 50px minmax(0, 1fr) minmax(0, 1.1fr) auto;
+        grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.1fr) auto;
         column-gap: var(--sp-2);
         height: 32px;
         padding: 0 var(--sp-3);

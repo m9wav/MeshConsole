@@ -168,7 +168,7 @@ function copiesHTML(g) {
     return html`<div class="lv-subs" role="group" aria-label="Each time this packet was heard">${g.copies.map((c, i) => {
         const hops = packetHops(c);
         return html`<button type="button" class="lv-sub" data-copy="${i}">
-            <span class="lv-sub-t num">${fmtOffset(packetTime(c) - t0)}</span>
+            <span class="lv-sub-t num" data-tip="${i ? 'Logged this long after the first copy' : 'The first copy heard'}">${fmtOffset(packetTime(c) - t0)}</span>
             <span class="lv-sub-mark" aria-hidden="true">${icon('corner-down-right')}</span>
             <span class="lv-sub-radio">${icon('radio')}<span class="truncate">${radioName(c.device_id, devices)}</span></span>
             <span class="lv-sub-via truncate">${viaHTML(c)}</span>
