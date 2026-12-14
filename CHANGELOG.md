@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.19.1 (2026-12-14)
+
+### Fixed
+
+- **The Stats page opens again.** Since 4.18.0 it showed "Stats could not start" and nothing else. When the Gone quiet list moved to the Nodes page, two functions that Stats still used were taken out with it: the one that draws the charts and the one that writes "Updated ... ago". Both are back as they were. No other page was affected, and nothing changes on the server.
+
+### Under the bonnet
+
+- `tests/test_frontend_calls.py` reads every module of the web UI and fails when one calls a function that it declares nowhere. That is what happened here, and nothing noticed: a module that calls a missing function still parses, and it fails only when that line runs. The check needs no browser and no Node.js.
+
 ## 4.19.0 (2026-12-14)
 
 ### A full MeshCore contact list can be kept clear

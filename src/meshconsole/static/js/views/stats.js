@@ -244,6 +244,31 @@ function renderHealth() {
     </dl>`);
 }
 
+function drawCharts() {
+    if (!data || !el) return;
+    const pts = series(data.stats);
+    typeRows(els.types, data.stats.portUsage || {}, ctx);
+    if (!d3) {
+        ctx.setHTML(els.activity, ctx.html`<p class="faint sx-note">Charts could not be loaded; the figures above are still current.</p>`);
+        return;
+    }
+    if (activityCleanup) { activityCleanup(); activityCleanup = null; }
+    activityCleanup = drawActivity(d3, els.activity, pts, ctx);
+    el.querySelectorAll('[data-spark]').forEach((svg) => {
+        drawSpark(d3, svg, pts.filter((p) => !p.partial).map((p) => ({ t: p.t, v: p[svg.dataset.spark] })));
+    });
+    const rows = splitRows();
+    const sb = els.split.querySelector('[data-splitbar]');
+    if (sb && rows) splitBar(d3, sb, rows);
+}
+
+function renderStamp() {
+    if (!els.stamp) return;
+    if (!loadedAt) { els.stamp.textContent = ''; return; }
+    const s = Math.round((Date.now() - loadedAt) / 1000);
+    els.stamp.textContent = s < 5 ? 'Updated just now' : `Updated ${s < 60 ? `${s}s` : `${Math.floor(s / 60)}m`} ago`;
+}
+
 function syncNets() {
     els.nets.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.net === net ? 'true' : 'false'));
 }
