@@ -557,8 +557,13 @@ class TestMessagePathAndPeople:
         detail = _read(self.DETAIL)
         assert "api.get('/api/path'" in detail and 'mountPathMap(mapHost, d)' in detail
         assert 'routePathHTML(hops)' in detail              # chips and map say the same thing
-        # A delivered message gives a mode where the receive log gives a size.
-        assert 'path_hash_size' in detail and 'path_hash_mode' in detail
+        # A delivered message gives a mode where the receive log gives a size.  The
+        # reading is shared with the Live log, which names who each copy came from.
+        assert 'const path = packetPath(p);' in detail
+        packets = _read(os.path.join(JS, 'lib', 'packets.js'))
+        reading = packets[packets.index('export function packetPath('):]
+        reading = reading[:reading.index('\n}\n')]
+        assert 'path_hash_size' in reading and 'path_hash_mode' in reading
 
     def test_a_packet_with_hops_but_no_path_says_so(self):
         detail = _read(self.DETAIL)
@@ -592,6 +597,54 @@ class TestMessagePathAndPeople:
         assert 'name only' not in row.lower()
 
 
+
+
+class TestOnePacketOnce:
+    """The Live log lists a packet once, however many times it was heard, and
+    the other times open under it."""
+
+    LIVE = os.path.join(JS, 'views', 'live.js')
+    DETAIL = os.path.join(JS, 'components', 'packet-detail.js')
+    CSS = os.path.join(STATIC, 'css', 'views', 'live.css')
+
+    def test_the_list_is_made_of_packets_and_paged_by_rows(self):
+        live = _read(self.LIVE)
+        assert 'groups = groupCopies(rows);' in live and 'vlist.setItems(groups, flash);' in live
+        # the server pages by rows: what has been loaded is counted in rows, not packets
+        assert 'const offset = rows.length + pending.length;' in live
+        assert "key: (g) => g.key, create: createRow, update: drawCopies" in live
+
+    def test_a_short_first_page_is_topped_up(self):
+        live = _read(self.LIVE)
+        head = live[live.index('async function refreshHead('):live.index('function nearEnd(')]
+        more = live[live.index('async function loadMore('):live.index('function renderNetOptions(')]
+        assert 'nearEnd()) loadMore();' in head and 'nearEnd()) loadMore();' in more
+
+    def test_the_count_opens_the_copies_and_each_opens_its_own_panel(self):
+        live = _read(self.LIVE)
+        assert "e.target.closest('[data-copies]')" in live and 'toggleCopies(rowEl)' in live
+        assert "openCopy(g, Number(copy.dataset.copy))" in live
+        assert 'ctx.openPacket(g.copies[i] || g.p, many ? { copies: g.copies } : undefined)' in live
+        assert "e.key === 'ArrowRight' || e.key === 'ArrowLeft'" in live
+        # a copy on a direct route does not say who it was heard from
+        via = live[live.index('function viaHTML('):live.index('function copiesHTML(')]
+        assert 'pathTravelled(c)' in via and "'/api/path'" in live
+
+    def test_new_packets_are_counted_not_new_rows(self):
+        live = _read(self.LIVE)
+        pill = live[live.index('function renderPill('):live.index('function renderPause(')]
+        assert 'const n = pendingPackets();' in pill
+
+    def test_the_panel_lists_every_time_it_was_heard(self):
+        detail = _read(self.DETAIL)
+        assert 'copiesSection(p, many, ctx)' in detail and "'[data-pd-copy]'" in detail
+        assert 'openPacket(other, ctx, { copies: many })' in detail
+
+    def test_the_copies_lie_on_the_rows_own_columns(self):
+        css = _read(self.CSS)
+        assert css.count('grid-template-columns: var(--lv-cols);') == 2          # the row, and a copy under it
+        for rule in ('.lv-heard {', '.lv-subs {', '.lv-sub {', '.pd-copy {'):
+            assert rule in css, rule
 
 
 class TestBackboneMap:

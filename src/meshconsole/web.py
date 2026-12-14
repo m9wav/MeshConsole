@@ -60,6 +60,7 @@ from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, is
 from meshconsole.placement import place, usable
 from meshconsole.quiet import hour_of
 from meshconsole.regions import RegionBook, scope_of
+from meshconsole.same_packet import message_key, packet_key
 
 logger = logging.getLogger(__name__)
 
@@ -1621,6 +1622,11 @@ def create_app(orchestrator):
             if not isinstance(raw, dict):
                 raw = {}
 
+            # The same for every row of one packet: see same_packet.
+            same = packet_key(packet, raw)
+            if same:
+                packet['packet_key'] = same
+
             if not packet.get('latitude'):
                 port = packet.get('port_name', '')
                 if port in ('POSITION_APP', 'POSITION'):
@@ -1732,6 +1738,11 @@ def create_app(orchestrator):
                 packet['channel_name'] = decoded['channel_name']
                 if is_chat and decoded['text']:
                     packet['channel_text'] = decoded['text']
+                    # A radio on this channel hands the same message over
+                    # read; the two are one packet.
+                    same = message_key(decoded.get('timestamp'), decoded['text'])
+                    if same:
+                        packet['packet_key'] = same
                     who = group_sender(decoded['text'])
                     if who:
                         packet['channel_sender'] = who

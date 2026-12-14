@@ -1,5 +1,25 @@
 # Changelog
 
+## 4.21.0 (2026-12-14)
+
+### Live lists a packet once
+
+- **A packet heard more than once is one line in Live.** The station stores a row each time a radio hears a packet, and Live showed every row: a packet two radios heard was two lines, and one that came in again from each repeater that passed it on was three or four. On a station with three radios, 1,000 lines were 316 packets. Now the line is the packet as it was first heard, and it stays where it is while more copies come in.
+- **A count at the end of the line says how many times it was heard** ("4×") and opens the list: how long after the first each copy came, which radio heard it, the repeater it was heard from, its signal and its hops. A copy opens its own panel. On the keyboard, right arrow opens the list of the line in focus and left arrow closes it.
+- **The packet's panel lists them too** ("Heard 4 times") and changes to the one chosen, so the path and signal of each can be looked at in turn.
+- **What counts as the same packet.** On Meshtastic, the same sender and packet number. On MeshCore, the same kind of packet with the same payload: the path a packet has travelled is not part of its payload, so every copy matches. A channel message that one radio delivered read and another only overheard is one packet too. Copies come within seconds of each other (none more than 20 seconds after the first, in 10,000 rows from two stations); the same bytes heard more than 30 seconds after the first are a packet sent again, and get their own line.
+- **The count above the list is in packets**, with the number of receptions behind them on hovering. "New packets" on the button that appears while the list is paused or scrolled counts packets too.
+- **Nothing is hidden and nothing is stored differently.** Every reception is still in the database and in the list of its packet, and a filter by one radio still shows what that radio heard.
+
+### Fixed
+
+- **In a packet's panel, "Heard by" named the radio by its id** when the radio was not in the node list. It now gives the name the station uses for the radio, its `label` when it has one.
+
+### Under the bonnet
+
+- `/packets` gives every row a `packet_key` when something tells which packet it is (`same_packet.py`); rows of one packet have the same key. The key of a MeshCore channel message is made from its send time and text, the same way for a delivered message and for an overheard one the station could read.
+- The list component (`vlist.js`) can now keep a row's element when its item is replaced (`update`) and lay rows out again when one changes height (`remeasure`). Live pages by rows as before, and goes on loading until the view is full, since a page of rows may be a handful of packets.
+
 ## 4.20.0 (2026-12-14)
 
 ### A radio can be given a label

@@ -147,6 +147,74 @@ assert.equal(m.packetParties(null), null);
     }
     assert.deepEqual(m.typeFilterParams('something-else'), { port_filter: 'something-else' });
 }
+
+// One packet, heard more than once: the rows the server sends, newest first, become one
+// entry per packet.
+{
+    const at = (s) => `2026-12-14T19:27:${String(Math.floor(s)).padStart(2, '0')}.${String(Math.round((s % 1) * 1000)).padStart(3, '0')}000`;
+    let id = 100;
+    const row = (same, s, extra = {}) => ({ id: id++, timestamp: at(s), packet_key: same, backend: 'meshcore', port_name: 'GRP_TXT', ...extra });
+    // as heard, oldest first: A, B, A again by another radio, C (nothing to go by), A a third time, B again
+    const heard = [row('A', 1.0), row('B', 1.2), row('A', 2.5, { device_id: 'meshcore:two' }), row('', 3.0), row('A', 4.1), row('B', 5.0)];
+    const rows = heard.slice().reverse();               // newest first, as the list holds them
+    const groups = m.groupCopies(rows);
+    assert.deepEqual(groups.map((g) => [g.p.packet_key, g.copies.length]), [['', 1], ['B', 2], ['A', 3]]);
+    // newest first by when a packet was first heard; the packet is shown as it was first heard
+    assert.equal(groups[2].p, heard[0]);
+    assert.deepEqual(groups[2].copies, [heard[0], heard[2], heard[4]]);      // in the order heard
+    assert.equal(groups[2].key, m.packetKey(heard[0]));
+    assert.equal(groups.reduce((n, g) => n + g.copies.length, 0), rows.length);   // every row is somewhere, once
+
+    // Another copy arrives: the packet keeps its key and its place, and has one more.
+    const later = [row('A', 6.0), ...rows];
+    const again = m.groupCopies(later);
+    assert.deepEqual(again.map((g) => g.key), groups.map((g) => g.key));
+    assert.equal(again[2].copies.length, 4);
+    // A packet not seen before goes on top.
+    assert.equal(m.groupCopies([row('D', 7.0), ...later])[0].p.packet_key, 'D');
+
+    // The same bytes much later were sent again: that is another packet.
+    const resent = m.groupCopies([row('A', 50.0), ...rows]);
+    assert.deepEqual(resent.map((g) => [g.p.packet_key, g.copies.length]), [['A', 1], ['', 1], ['B', 2], ['A', 3]]);
+    // ... and counted from the first copy, not from the one before.
+    const drawn = [row('E', 0), row('E', 20), row('E', 40)].reverse();
+    assert.deepEqual(m.groupCopies(drawn).map((g) => g.copies.length), [1, 2]);
+    assert.deepEqual(m.groupCopies(drawn, 60000).map((g) => g.copies.length), [3]);
+
+    // Rows with nothing to go by, or no time, are never put together.
+    assert.equal(m.groupCopies([row('', 1), row('', 1), row(undefined, 1)]).length, 3);
+    assert.equal(m.groupCopies([{ id: 1, packet_key: 'Z' }, { id: 2, packet_key: 'Z' }]).length, 2);
+    assert.deepEqual(m.groupCopies([]), []);
+
+    assert.equal(m.fmtOffset(0), '+0.0 s');
+    assert.equal(m.fmtOffset(1149), '+1.1 s');
+    assert.equal(m.fmtOffset(-40), '+0.0 s');
+    assert.equal(m.fmtOffset(NaN), '');
+}
+
+// The path a packet carries, and whether it is where the packet has been.
+{
+    const flood = { backend: 'meshcore', raw_packet: { path: '8157a044', path_hash_size: 1, route_typename: 'FLOOD' } };
+    assert.deepEqual(m.packetPath(flood), { hex: '8157a044', size: 1, hops: 4 });
+    assert.equal(m.pathTravelled(flood), true);
+    assert.equal(m.pathTravelled({ backend: 'meshcore', raw_packet: { path: '44', route_typename: 'DIRECT' } }), false);
+    assert.equal(m.pathTravelled({ backend: 'meshcore', raw_packet: { path: '44', route_typename: 'TC_DIRECT' } }), false);
+    assert.equal(m.pathTravelled({ backend: 'meshcore', raw_packet: { path: '44' } }), true);
+    assert.deepEqual(m.packetPath({ backend: 'meshcore', raw_packet: { path: 'aabbccdd', path_hash_mode: 1 } }), { hex: 'aabbccdd', size: 2, hops: 2 });
+    assert.equal(m.packetPath({ backend: 'meshcore', raw_packet: { path: 'aabbcc', path_hash_size: 2 } }), null);
+    assert.equal(m.packetPath({ backend: 'meshcore', raw_packet: {} }), null);
+    assert.equal(m.packetPath({ backend: 'meshtastic', raw_packet: { path: 'aa' } }), null);
+}
+
+// What the station calls the radio that heard a packet.
+{
+    const devices = [{ device_id: 'meshcore:mc:c8833960d9b3', type: 'meshcore', name: 'Nightjar MC' },
+        { device_id: 'meshtastic:!fa9dc488', type: 'meshtastic', name: '' }];
+    assert.equal(m.radioName('meshcore:mc:c8833960d9b3', devices), 'Nightjar MC');
+    assert.equal(m.radioName('meshtastic:!fa9dc488', devices), '!fa9dc488');
+    assert.equal(m.radioName('meshcore:mc:000000000000', devices), 'mc:000000000000');
+    assert.equal(m.radioName('', devices), '');
+}
 console.log('ok');
 """
 

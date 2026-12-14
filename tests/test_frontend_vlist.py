@@ -124,6 +124,41 @@ const y = (el) => Number(/translateY\((-?[\d.]+)px\)/.exec(el.style.transform)[1
     list.setItems(items(2)); assert.deepEqual(shown(list), [0, 1]);
     list.destroy();
 }
+
+// 6. an item that changes but keeps its key keeps its element: the view is told, and
+//    asks for a new layout when the row has changed height (a packet's copies, listed)
+{
+    const scroller = new El(); let made = 0; const told = [];
+    const open = new Set();
+    const list = new VirtualList(scroller, { rowHeight: () => BASE, heightOf: (g, b) => b + (open.has(g.id) ? 3 * 28 : 0),
+        key: (g) => g.id, create: () => { made++; return new El(); }, update: (el, g) => told.push([el, g]) });
+    const first = items(40).map((g) => ({ ...g, copies: 1 }));
+    list.setItems(first);
+    const built = made;
+    const el3 = list.spacer.kids[3];
+    assert.equal(told.length, 0, 'a row just made is not also updated');
+    list.render();
+    assert.equal(told.length, 0, 'nor is one shown again for the same item');
+
+    const next = first.map((g) => ({ ...g, copies: g.n === 3 ? 2 : 1 }));     // every item is a new object
+    list.setItems(next);
+    assert.equal(made, built, 'no row is rebuilt');
+    assert.equal(list.spacer.kids[3], el3);
+    assert.ok(told.length >= 20 && told.every(([el, g]) => el._index === g.n), 'each row on screen is told its new item');
+    assert.equal(told.find(([el]) => el === el3)[1].copies, 2);
+    assert.equal(list.itemFor({ closest: () => el3 }), next[3]);
+
+    open.add('p3');                                         // the fourth row lists its copies
+    list.remeasure();
+    assert.equal(made, built);
+    assert.equal(el3.style.height, `${BASE + 84}px`);
+    assert.equal(y(list.spacer.kids[4]), 4 * BASE + 84, 'the rows below move down');
+    assert.equal(list.spacer.style.height, `${40 * BASE + 84}px`);
+    open.delete('p3');
+    list.remeasure();
+    assert.equal(y(list.spacer.kids[4]), 4 * BASE);
+    list.destroy();
+}
 console.log('ok');
 """
 

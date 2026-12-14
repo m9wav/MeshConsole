@@ -2,6 +2,7 @@
  * returning plain values or html`` fragments (always escaped). */
 import { html, icon } from './dom.js';
 import { nodes, isNodeId } from './nodes.js';
+import { parseTs } from './time.js';
 
 const TYPES = {
     TEXT_MESSAGE_APP: ['Text', 'message-square', 'text'],
@@ -87,6 +88,71 @@ export function packetKey(p) {
 
 export function rawOf(p) {
     return p && typeof p.raw_packet === 'object' && p.raw_packet ? p.raw_packet : {};
+}
+
+/* ── One packet, heard more than once ─────────────────────────────────────
+ * The station stores a row each time a radio hears a packet, so a packet two
+ * radios hear, or one that comes in again from each repeater that passes it
+ * on, is several rows. The server gives every row of one packet the same
+ * `packet_key`. */
+
+/** Copies of a packet arrive within seconds of the first. The same bytes heard later
+ *  than this were sent again, and are another packet. */
+export const COPY_WINDOW_MS = 30000;
+
+/** When a row was received, in milliseconds (NaN when it does not say). */
+export function packetTime(p) {
+    const d = p ? parseTs(p.timestamp) : null;
+    return d ? d.getTime() : NaN;
+}
+
+/**
+ * The rows of a packet list (newest first), one entry per packet: newest first by when a
+ * packet was first heard, so one already in the list stays where it is as more copies
+ * of it arrive.
+ * @returns {{key:string, p:object, copies:object[]}[]}  `p` is the copy heard first;
+ *   `copies` are all of them in the order heard; `key` is p's own packetKey.
+ */
+export function groupCopies(rows, windowMs = COPY_WINDOW_MS) {
+    const open = new Map(); // packet_key -> the packet its next copy would join
+    const groups = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+        const p = rows[i];
+        const same = p && typeof p.packet_key === 'string' ? p.packet_key : '';
+        const t = packetTime(p);
+        const g = same ? open.get(same) : null;
+        if (g && Math.abs(t - g.t0) <= windowMs) {
+            g.copies.push(p);
+            continue;
+        }
+        const fresh = { key: packetKey(p), p, copies: [p], t0: t };
+        groups.push(fresh);
+        if (same && Number.isFinite(t)) open.set(same, fresh);
+    }
+    return groups.reverse();
+}
+
+/** How long after a packet was first heard a copy of it came in: "+1.2 s". */
+export function fmtOffset(ms) {
+    return Number.isFinite(ms) ? `+${(Math.max(0, ms) / 1000).toFixed(1)} s` : '';
+}
+
+/** Whether a MeshCore packet's path is where it has been. A flooded packet collects the
+ *  repeaters it passes; one on a direct route carries those still ahead of it. */
+export function pathTravelled(p) {
+    return !String(rawOf(p).route_typename || '').toUpperCase().endsWith('DIRECT');
+}
+
+/** The path a MeshCore packet carries: { hex, size, hops }, or null. */
+export function packetPath(p) {
+    if (!p || p.backend !== 'meshcore') return null;
+    const r = rawOf(p);
+    const hex = typeof r.path === 'string' ? r.path : '';
+    // The radio's receive log gives bytes per hop; a delivered message gives a mode, one less.
+    const size = [1, 2, 3].includes(Number(r.path_hash_size)) ? Number(r.path_hash_size)
+        : [1, 2].includes(Number(r.path_hash_mode)) ? Number(r.path_hash_mode) + 1 : 1;
+    if (!hex || hex.length % (size * 2)) return null;
+    return { hex, size, hops: hex.length / (size * 2) };
 }
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : (typeof v === 'string' && v.trim() !== '' && Number.isFinite(+v) ? +v : null));
@@ -395,6 +461,14 @@ export function readableDeviceId(id) {
 
 /** Human label for a radio {device_id, type, name}: its node name, else a readable
  *  configured id, else the backend ("Meshtastic radio"). Never a raw object id. */
+/** What the station calls the radio that heard a packet. `devices` is the list of its radios. */
+export function radioName(deviceId, devices) {
+    const id = String(deviceId || '');
+    if (!id) return '';
+    const d = (devices || []).find((x) => x && x.device_id === id);
+    return d ? deviceLabel(d) : readableDeviceId(id) || 'Radio';
+}
+
 export function deviceLabel(d, { bare = false } = {}) {
     if (!d) return '';
     const name = d.name || d.device_name || '';

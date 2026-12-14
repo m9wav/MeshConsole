@@ -1,7 +1,11 @@
-/* Live view: dense, keyed, virtualised packet log with filters in the URL. */
+/* Live view: dense, keyed, virtualised packet log with filters in the URL.
+ *
+ * The server sends a row for each time a radio heard a packet. The list shows a packet
+ * once, as it was first heard, with a count that opens the other times under it. */
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
-import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS } from '../lib/packets.js';
+import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS,
+    groupCopies, packetTime, packetPath, pathTravelled, radioName, fmtOffset } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -14,9 +18,11 @@ let ctx;
 let root;
 let vlist;
 let cleanups = [];
-let rows = [];
+let rows = [];           // every time a packet was heard, newest first, as the server sends them
 let keys = new Set();
-let pending = [];        // new packets held back while paused / scrolled away
+let groups = [];         // the same, one entry per packet: what the list shows
+let expanded = new Set(); // keys of the packets whose copies are listed
+let pending = [];        // new rows held back while paused / scrolled away
 let total = 0;
 let totalCapped = false;
 let filtered = false;
@@ -44,8 +50,22 @@ function mapBlock() {
 
 const showsMap = (p) => mapsOn && hasCoords(p);
 
-function heightOf(p, base) {
-    return showsMap(p) ? base + mapBlock() : base;
+/** Height of one line in the list of a packet's copies. */
+function copyLine() {
+    return mobileMq && mobileMq.matches ? 32 : 28;
+}
+
+const COPIES_GAP = 8;    // under the last copy
+
+const isOpen = (g) => g.copies.length > 1 && expanded.has(g.key);
+
+/** Extra height a row gets for the list of its copies. */
+function copiesBlock(g) {
+    return isOpen(g) ? g.copies.length * copyLine() + COPIES_GAP : 0;
+}
+
+function heightOf(g, base) {
+    return base + copiesBlock(g) + (showsMap(g.p) ? mapBlock() : 0);
 }
 
 /* Maps whose row has just been discarded. A redraw of the list (fresh node names,
@@ -102,7 +122,125 @@ function queryParams(offset, limit) {
     };
 }
 
-function createRow(p) {
+/* ── A packet's copies ─────────────────────────────────────────────────── */
+
+/* Who a copy was heard from: the last repeater on its path, as the server reads the path
+ * (the same reading the packet's own panel shows). Asked for once per path, when a list
+ * of copies is first opened. */
+const pathReads = new Map(); // "size:hex" -> hops once read; null while asked for, or when it could not be read
+
+function fromHTML(hash, hops) {
+    const hop = hops && hops.length ? hops[hops.length - 1] : null;
+    if (hop && hop.how !== 'unknown' && hop.name) return html`<span class="faint">from</span> ${hop.name}`;
+    const shared = hop ? Number(hop.candidates) || 0 : -1;
+    const tip = `The repeater this copy was heard from, named by the start of its key.${
+        shared > 1 ? ` ${shared} known nodes share it.` : shared === 0 ? ' No known node has it.' : ''}`;
+    return html`<span class="faint">from</span> <span class="mono" data-tip="${tip}">${hash}</span>`;
+}
+
+function readPath(key, path) {
+    if (pathReads.size > 600) pathReads.clear();
+    pathReads.set(key, null);
+    const last = path.hex.slice(-path.size * 2);
+    ctx.api.get('/api/path', { params: { path: path.hex, size: path.size } }).then((d) => {
+        const hops = d && Array.isArray(d.hops) ? d.hops : [];
+        pathReads.set(key, hops);
+        if (!els.grid) return;
+        els.grid.querySelectorAll(`[data-via="${key}"]`).forEach((host) => setHTML(host, fromHTML(last, hops)));
+    }).catch(() => { /* the hash stays */ });
+}
+
+/** Where one copy came from, for its line in the list. */
+function viaHTML(c) {
+    if (c.backend !== 'meshcore') return '';
+    const path = packetPath(c);
+    if (!path) return packetHops(c) === 0 ? html`<span class="faint">heard directly</span>` : '';
+    // A packet on a direct route carries the repeaters still ahead of it, not where it has been.
+    if (!pathTravelled(c)) return html`<span class="faint">on a direct route</span>`;
+    const key = `${path.size}:${path.hex}`;
+    if (!pathReads.has(key)) readPath(key, path);
+    return html`<span data-via="${key}">${fromHTML(path.hex.slice(-path.size * 2), pathReads.get(key))}</span>`;
+}
+
+function copiesHTML(g) {
+    const devices = ctx.store.get('devices') || [];
+    const t0 = packetTime(g.p);
+    return html`<div class="lv-subs" role="group" aria-label="Each time this packet was heard">${g.copies.map((c, i) => {
+        const hops = packetHops(c);
+        return html`<button type="button" class="lv-sub" data-copy="${i}">
+            <span class="lv-sub-t num">${fmtOffset(packetTime(c) - t0)}</span>
+            <span class="lv-sub-mark" aria-hidden="true">${icon('corner-down-right')}</span>
+            <span class="lv-sub-radio">${icon('radio')}<span class="truncate">${radioName(c.device_id, devices)}</span></span>
+            <span class="lv-sub-via truncate">${viaHTML(c)}</span>
+            <span class="lv-sub-sig">${signalHTML(c)}</span>
+            <span class="lv-sub-hops num">${hops === null ? '' : html`${hops}<small>h</small>`}</span>
+        </button>`;
+    })}</div>`;
+}
+
+function copiesTip(g) {
+    const radios = new Set(g.copies.map((c) => c.device_id || '')).size;
+    return `Heard ${g.copies.length} times${radios > 1 ? `, by ${radios} radios` : ''}`;
+}
+
+/** Bring a row up to date with its packet's copies: the count, and the list when it is open. */
+function drawCopies(el, g) {
+    const n = g.copies.length;
+    const open = isOpen(g);
+    const state = `${n}:${open ? 1 : 0}`;
+    if (el._copies !== state) {
+        const more = el._n > 0 && n > el._n;
+        el._copies = state;
+        el._n = n;
+        const cell = el.querySelector('.lv-n');
+        let btn = cell.firstElementChild;
+        if (n > 1) {
+            if (!btn) {
+                btn = node(html`<button type="button" class="lv-heard num" data-copies><span></span>${icon('chevron-down')}</button>`);
+                cell.append(btn);
+            }
+            btn.firstElementChild.textContent = `${n}×`;
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            btn.setAttribute('aria-label', `${copiesTip(g)}. ${open ? 'Hide' : 'List'} them.`);
+            btn.setAttribute('data-tip', copiesTip(g));
+            if (more) {
+                btn.classList.remove('is-up');
+                void btn.offsetWidth;      // start the animation again
+                btn.classList.add('is-up');
+            }
+        } else if (btn) {
+            btn.remove();
+        }
+        el.classList.toggle('is-open', open);
+        const old = el.querySelector('.lv-subs');
+        if (old) old.remove();
+        if (open) el.append(node(copiesHTML(g)));
+    }
+    // Under the row's own line: its copies, then its map.
+    const subs = copiesBlock(g);
+    const below = subs + (el._map ? mapBlock() : 0);
+    el.style.paddingBottom = below ? `${below}px` : '';
+    if (el._map) el._map.host.style.top = subs ? `calc(var(--lv-row-h) + ${subs}px)` : '';
+}
+
+function toggleCopies(rowEl, want) {
+    const g = vlist.itemFor(rowEl);
+    if (!g || g.copies.length < 2) return;
+    const open = expanded.has(g.key);
+    if (want === open) return;
+    if (open) expanded.delete(g.key);
+    else expanded.add(g.key);
+    drawCopies(rowEl, g);
+    vlist.remeasure();
+}
+
+function openCopy(g, i) {
+    const many = g.copies.length > 1;
+    ctx.openPacket(g.copies[i] || g.p, many ? { copies: g.copies } : undefined);
+}
+
+function createRow(g) {
+    const p = g.p;
     const type = packetTypeOf(p);
     const hops = packetHops(p);
     // A packet the radio overheard names its two ends itself; the stored sender is a placeholder.
@@ -117,34 +255,55 @@ function createRow(p) {
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
             <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
             <span class="lv-hops num" role="gridcell">${hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`}</span>
+            <span class="lv-n" role="gridcell"></span>
         </div>`);
     if (showsMap(p)) {
         // The row keeps its one-line layout in the space above; the map fills the rest.
         el.classList.add('has-map');
-        el.style.paddingBottom = `${mapBlock()}px`;
         el._map = rowMap(p);
         el.append(el._map.host);
     }
+    drawCopies(el, g);
     return el;
 }
 
 const uniqMode = () => !!filters.uniq;
 
 function renderCount() {
-    const n = rows.length;
-    let text;
-    if (!loadedOnce) text = '';
-    else if (!n) text = 'No packets';
-    else if (filtered && total >= n && !uniqMode()) text = `${n.toLocaleString()} of ${total.toLocaleString()}${totalCapped ? '+' : ''} matching`;
-    else if (filtered) text = `${n.toLocaleString()}${exhausted ? '' : '+'} matching`;
-    else if (total > n) text = `${n.toLocaleString()} of ${total.toLocaleString()}`;
-    else text = `${n.toLocaleString()} packet${n === 1 ? '' : 's'}`;
+    const n = rows.length;       // receptions loaded: what the server counts
+    const g = groups.length;     // the packets they are
+    const num = (v) => v.toLocaleString();
+    let text = '';
+    let tip = '';
+    if (loadedOnce && !n) {
+        text = 'No packets';
+    } else if (loadedOnce) {
+        let heard = '';
+        if (filtered && total >= n && !uniqMode()) heard = `${num(n)} of ${num(total)}${totalCapped ? '+' : ''}`;
+        else if (filtered) heard = `${num(n)}${exhausted ? '' : '+'}`;
+        else if (total > n) heard = `${num(n)} of ${num(total)}`;
+        const matching = filtered ? ' matching' : '';
+        if (g < n) {
+            // Some were heard more than once: count the packets, and say on request what they are made of.
+            text = `${num(g)}${exhausted ? '' : '+'} packet${g === 1 ? '' : 's'}${matching}`;
+            tip = `From ${heard || num(n)} receptions${matching}. A packet heard more than once is listed once.`;
+        } else {
+            text = heard ? `${heard}${matching}` : `${num(n)} packet${n === 1 ? '' : 's'}`;
+        }
+    }
     els.count.textContent = text;
-    els.grid.setAttribute('aria-rowcount', String(n));
+    if (tip) els.count.setAttribute('data-tip', tip);
+    else els.count.removeAttribute('data-tip');
+    els.grid.setAttribute('aria-rowcount', String(g));
+}
+
+/** How many packets the rows held back would add to the list. */
+function pendingPackets() {
+    return pending.length ? Math.max(0, groupCopies(pending.concat(rows)).length - groups.length) : 0;
 }
 
 function renderPill() {
-    const n = pending.length;
+    const n = pendingPackets();
     els.pill.hidden = !n;
     if (n) {
         setHTML(els.pill, html`${icon('arrow-up')}<span>${n > 99 ? '99+' : n} new packet${n === 1 ? '' : 's'}</span>`);
@@ -166,7 +325,9 @@ function showState(content) {
 function setRows(next, flash) {
     rows = next.length > MAX_ROWS ? next.slice(0, MAX_ROWS) : next;
     keys = new Set(rows.map(packetKey));
-    vlist.setItems(rows, flash);
+    groups = groupCopies(rows);
+    // `flash` names rows; a packet new to the list is known by the row it was first heard as.
+    vlist.setItems(groups, flash);
     renderCount();
 }
 
@@ -243,6 +404,14 @@ async function refreshHead({ reset = false } = {}) {
     } finally {
         loading = false;
     }
+    // The first page may not fill the view, and then nothing is ever scrolled to ask for more.
+    if (myKey === filterKey && vlist && !els.grid.hidden && nearEnd()) loadMore();
+}
+
+/** Whether the end of the list is in or near view. */
+function nearEnd() {
+    const g = els.grid;
+    return g.scrollHeight - g.scrollTop - g.clientHeight < rowHeight() * 12;
 }
 
 async function loadMore() {
@@ -266,6 +435,8 @@ async function loadMore() {
         loadingMore = false;
         els.more.hidden = true;
     }
+    // A page of rows can be a handful of packets: go on until the view is full.
+    if (myKey === filterKey && vlist && nearEnd()) loadMore();
 }
 
 function renderNetOptions() {
@@ -312,7 +483,9 @@ function applyRoute(params) {
     if (changed) {
         rows = [];
         keys = new Set();
-        vlist.setItems(rows);
+        groups = [];
+        expanded = new Set();
+        vlist.setItems(groups);
         loadedOnce = false;
         renderCount();
         refreshHead({ reset: true });
@@ -356,7 +529,7 @@ const view = {
                 <button class="btn lv-pause" type="button" aria-pressed="false"></button>
             </div>
             <div class="lv-cols" aria-hidden="true">
-                <span>Time</span><span>Net</span><span>Type</span><span>From → To</span><span>Summary</span><span>Signal</span><span class="lv-hops">Hops</span>
+                <span>Time</span><span>Net</span><span>Type</span><span>From → To</span><span>Summary</span><span>Signal</span><span class="lv-hops">Hops</span><span class="lv-n">Heard</span>
             </div>
             <div class="lv-body">
                 <button class="lv-pill" type="button" hidden></button>
@@ -373,7 +546,9 @@ const view = {
             more: el.querySelector('.lv-more'),
         });
 
-        vlist = new VirtualList(els.grid, { rowHeight, heightOf, key: packetKey, create: createRow, release: releaseRow });
+        vlist = new VirtualList(els.grid, {
+            rowHeight, heightOf, key: (g) => g.key, create: createRow, update: drawCopies, release: releaseRow,
+        });
         renderPause();
 
         els.net.addEventListener('change', () => setFilter({ net: els.net.value }));
@@ -401,20 +576,31 @@ const view = {
             on(el, 'click', '[data-retry]', () => refreshHead({ reset: true })),
             // Row → detail drawer. Nested controls (node names, links) keep their own behaviour.
             on(els.grid, 'click', '.lv-row', (e, rowEl) => {
+                const g = vlist.itemFor(rowEl);
+                if (!g) return;
+                if (e.target.closest('[data-copies]')) { toggleCopies(rowEl); return; }
+                const copy = e.target.closest('.lv-sub');
+                if (copy) { openCopy(g, Number(copy.dataset.copy)); return; }
                 if (e.target.closest('button, a, [data-node-id], [data-hop], .lv-map')) return; // the map pans and zooms
                 if (String(window.getSelection())) return; // user is selecting text
-                const p = vlist.itemFor(rowEl);
-                if (p) ctx.openPacket(p);
+                openCopy(g, 0);
             }),
             on(els.grid, 'keydown', '.lv-row', (e, rowEl) => {
                 if (e.target !== rowEl) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    const p = vlist.itemFor(rowEl);
-                    if (p) ctx.openPacket(p);
+                    const g = vlist.itemFor(rowEl);
+                    if (g) openCopy(g, 0);
                 } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                     e.preventDefault();
                     vlist.focusIndex(rowEl._index + (e.key === 'ArrowDown' ? 1 : -1));
+                } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                    // As in a tree: right lists the times it was heard, left puts them away.
+                    const g = vlist.itemFor(rowEl);
+                    if (g && g.copies.length > 1) {
+                        e.preventDefault();
+                        toggleCopies(rowEl, e.key === 'ArrowRight');
+                    }
                 }
             }),
             ctx.store.subscribe('devices', renderNetOptions),
@@ -424,8 +610,7 @@ const view = {
 
         const onScroll = () => {
             if (atTop() && !paused && pending.length) flushPending();
-            const g = els.grid;
-            if (g.scrollHeight - g.scrollTop - g.clientHeight < rowHeight() * 12) loadMore();
+            if (nearEnd()) loadMore();
         };
         els.grid.addEventListener('scroll', onScroll, { passive: true });
         const onMq = () => vlist.invalidate();
@@ -450,6 +635,9 @@ const view = {
         vlist = null;
         rows = [];
         keys = new Set();
+        groups = [];
+        expanded = new Set();
+        pathReads.clear();
         pending = [];
         filterKey = '';
         mapsOn = false;

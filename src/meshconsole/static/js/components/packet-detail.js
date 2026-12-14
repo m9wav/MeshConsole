@@ -4,8 +4,7 @@ import { html, icon, setHTML, node, linkify, jsonHTML, copyText, on } from '../l
 import { api } from '../lib/api.js';
 import { openDrawer, toast } from '../lib/ui.js';
 import { fmtDateTime, agoLong, fmtDuration, parseTs } from '../lib/time.js';
-import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, readableDeviceId } from '../lib/packets.js';
-import { nodes } from '../lib/nodes.js';
+import { packetType, packetTypeOf, packetSignal, packetHops, packetSummary, packetText, packetParties, partyRef, rawOf, hasCoords, fmtCoord, nodeRef, fromRef, destRef, backendBadge, signalHTML, packetKey, packetPath, pathTravelled, packetTime, radioName, fmtOffset, readableDeviceId } from '../lib/packets.js';
 import { routePathHTML } from './route-path.js';
 import { mountMiniMap } from './minimap.js';
 import { mountPathMap } from './path-map.js';
@@ -180,18 +179,6 @@ function typeSection(p, mounts) {
     return payload ? html`<p class="pd-payload mono">${payload}</p>` : html`<p class="muted">No decoded content for this packet type.</p>`;
 }
 
-/** The path a MeshCore packet carries: { hex, size, hops }, or null. */
-function pathOf(p) {
-    if (p.backend !== 'meshcore') return null;
-    const r = rawOf(p);
-    const hex = typeof r.path === 'string' ? r.path : '';
-    // The radio's receive log gives bytes per hop; a delivered message gives a mode, one less.
-    const size = [1, 2, 3].includes(Number(r.path_hash_size)) ? Number(r.path_hash_size)
-        : [1, 2].includes(Number(r.path_hash_mode)) ? Number(r.path_hash_mode) + 1 : 1;
-    if (!hex || hex.length % (size * 2)) return null;
-    return { hex, size, hops: hex.length / (size * 2) };
-}
-
 /** What the path section says above the map. */
 function pathNote(hops) {
     const n = hops.length;
@@ -201,6 +188,35 @@ function pathNote(hops) {
         : n === 1 ? 'The repeater could not be identified.' : `None of the ${n} repeaters could be identified.`;
     if (hops.every((h) => h.how === 'certain')) return count;
     return `${count} A path names each repeater by the start of its key, so a name is shown only where a link seen on other paths confirms it.`;
+}
+
+/** Where one copy of a packet came from, in a few words. */
+function copyVia(c) {
+    if (c.backend !== 'meshcore') return '';
+    const hops = packetHops(c);
+    if (hops === 0) return 'heard directly';
+    if (packetPath(c) && !pathTravelled(c)) return 'on a direct route';
+    return hops === null ? '' : `${hops} hop${hops === 1 ? '' : 's'}`;
+}
+
+/** Every time the packet was heard, for a packet heard more than once. */
+function copiesSection(p, copies, ctx) {
+    const devices = (ctx.store && ctx.store.get('devices')) || [];
+    const t0 = packetTime(copies[0]);
+    const mine = packetKey(p);
+    return html`<section class="drawer-section">
+        <h3 class="section-title">${icon('layers')} Heard ${copies.length} times</h3>
+        <div class="pd-copies">${copies.map((c, i) => {
+            const current = packetKey(c) === mine;
+            return html`<button type="button" class="pd-copy${current ? ' is-current' : ''}" data-pd-copy="${i}" ${current ? html`aria-current="true"` : ''}>
+                <span class="pd-copy-t num">${fmtOffset(packetTime(c) - t0)}</span>
+                <span class="pd-copy-radio truncate">${radioName(c.device_id, devices)}</span>
+                <span class="truncate">${copyVia(c)}</span>
+                ${signalHTML(c)}
+            </button>`;
+        })}</div>
+        <p class="muted">One packet, each time a radio of this station received it. What this panel shows is for the one marked.</p>
+    </section>`;
 }
 
 /** Fill the path section from the server's reading of the path. Returns a cleanup function. */
@@ -231,14 +247,15 @@ function mountPath(host, p, path) {
     };
 }
 
-function render(body, p, ctx) {
+function render(body, p, ctx, copies) {
     const mounts = [];
+    const many = Array.isArray(copies) && copies.length > 1 ? copies : null;
     const r = rawOf(p);
     const sig = packetSignal(p);
     const hops = packetHops(p);
     const type = packetTypeOf(p);
     const hasRoute = Array.isArray(p.route_hops) && p.route_hops.length > 0;
-    const path = pathOf(p);
+    const path = packetPath(p);
     if (path) mounts.push((root) => mountPath(root.querySelector('[data-path]'), p, path));
     const ends = packetParties(p);
     // For an overheard packet the node worth opening or filtering by is its real sender,
@@ -247,7 +264,8 @@ function render(body, p, ctx) {
     const senderId = ends ? (exact ? exact.id : '') : p.from_id;
     const senderName = ends ? (exact && exact.name) || '' : p.from_name;
     const senderIsNode = isNodeId(senderId);
-    const heardBy = ends && p.device_id ? nodes.name(String(p.device_id).replace(/^meshcore:/, ''), '') : '';
+    // By the name the station gives its radio, which is not always the name the radio has on the mesh.
+    const heardBy = ends && p.device_id ? radioName(p.device_id, (ctx.store && ctx.store.get('devices')) || []) : '';
 
     setHTML(body, html`
         <section class="drawer-section">
@@ -276,6 +294,8 @@ function render(body, p, ctx) {
             <h3 class="section-title">${icon(type.icon)} ${type.label}</h3>
             ${typeSection(p, mounts)}
         </section>
+
+        ${many ? copiesSection(p, many, ctx) : ''}
 
         ${path ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('route')} Path to this station · ${path.hops} hop${path.hops === 1 ? '' : 's'}</h3>
@@ -326,20 +346,27 @@ function render(body, p, ctx) {
             ctx.openNode(senderId, senderName);
         }
     });
+    // Another time the same packet was heard: the panel changes to that one.
+    const offCopy = on(body, 'click', '[data-pd-copy]', (e, btn) => {
+        const other = many && many[Number(btn.getAttribute('data-pd-copy'))];
+        if (other && packetKey(other) !== packetKey(p)) openPacket(other, ctx, { copies: many });
+    });
     return () => {
         off();
+        offCopy();
         cleanups.forEach((c) => c());
     };
 }
 
-/** Open the packet detail drawer. ctx: { openNode, closeDrawer } */
-export function openPacket(p, ctx, { push = false } = {}) {
+/** Open the packet detail drawer. ctx: { openNode, closeDrawer }. `copies` are every time
+ *  the packet was heard, when that is more than once: the panel lists them. */
+export function openPacket(p, ctx, { push = false, copies = null } = {}) {
     const type = packetTypeOf(p);
     const d = parseTs(p.timestamp);
     openDrawer({
         key: `pkt:${packetKey(p)}`,
         title: `${type.label} packet`,
         subtitle: d ? fmtDateTime(d) : '',
-        render: (body) => render(body, p, ctx),
+        render: (body) => render(body, p, ctx, copies),
     }, { push });
 }

@@ -3,7 +3,11 @@
  * rebuilds the list and a click can never land on a node that is being replaced.
  *
  * Rows are one height by default. Give `heightOf` to let some rows be taller
- * (the Live view does, for rows that carry a map). */
+ * (the Live view does, for rows that carry a map or list a packet's copies).
+ *
+ * An item that changes without changing its key keeps its element. Give `update`
+ * to be told when a row is shown for another object than it was last drawn for,
+ * and call `remeasure()` when a row's height has changed. */
 
 export class VirtualList {
     /**
@@ -13,15 +17,17 @@ export class VirtualList {
      * @param {(item:any, base:number) => number} [o.heightOf]  height of one row, for lists with taller rows
      * @param {(item:any) => string} o.key
      * @param {(item:any, index:number) => HTMLElement} o.create
+     * @param {(el:HTMLElement, item:any) => void} [o.update]  called for a row that is kept while its item was replaced
      * @param {(el:HTMLElement) => void} [o.release]  called when a row element is discarded
      * @param {number} [o.overscan]  rows' worth of extra height rendered above and below the viewport
      */
-    constructor(scroller, { rowHeight, heightOf = null, key, create, release = null, overscan = 10 }) {
+    constructor(scroller, { rowHeight, heightOf = null, key, create, update = null, release = null, overscan = 10 }) {
         this.scroller = scroller;
         this.rowHeight = rowHeight;
         this.heightOf = heightOf;
         this.keyOf = key;
         this.create = create;
+        this.update = update;
         this.release = release;
         this.overscan = overscan;
         this.items = [];
@@ -119,6 +125,12 @@ export class VirtualList {
         this.render();
     }
 
+    /** Rows have changed height (one was opened or closed): lay them out again, keeping every element. */
+    remeasure() {
+        this._tops = null;
+        this.render();
+    }
+
     schedule() {
         if (this._raf) return;
         this._raf = requestAnimationFrame(() => {
@@ -149,7 +161,10 @@ export class VirtualList {
                 el.dataset.key = key;
                 if (this.fresh.has(key)) el.classList.add('is-new');
                 this.els.set(key, el);
+            } else if (this.update && el._item !== item) {
+                this.update(el, item);
             }
+            el._item = item;
             const want = prev ? prev.nextSibling : this.spacer.firstChild;
             if (el !== want) this.spacer.insertBefore(el, want);
             prev = el;

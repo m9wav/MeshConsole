@@ -2407,6 +2407,36 @@ def _craft_group(name, text, timestamp=1796750000, flags=0):
     return (bytes.fromhex(sha256(secret).hexdigest()[:2]) + h.digest()[:2] + cipher).hex()
 
 
+class TestSamePacket:
+    """Every row of one packet comes back with the same ``packet_key``."""
+
+    def test_the_live_feed_and_a_filtered_list_both_carry_it(self, tmp_db):
+        rows = [_packet('!11112222', '^all', 'POSITION_APP', 2, raw={'from': 0x11112222, 'id': 4242},
+                        device_id=f'meshtastic:!0000000{n}') for n in (1, 2)]
+        rows.append(_packet('!11112222', '^all', 'POSITION_APP', 1, raw={'from': 0x11112222, 'id': 4243},
+                            device_id='meshtastic:!00000001'))
+        for r in rows:
+            tmp_db.log_packet(r)
+        _, _, client = make(tmp_db, feed=[dict(r) for r in rows])
+        for url in ('/packets', '/packets?backend=meshtastic'):
+            got = client.get(url).get_json()['packets']
+            assert sorted(p.get('packet_key') for p in got) == [
+                'mt:11112222:00001092', 'mt:11112222:00001092', 'mt:11112222:00001093'], url
+
+    def test_a_row_with_nothing_to_go_by_has_none(self, tmp_db):
+        tmp_db.log_packet(_packet('!11112222', '^all', 'TELEMETRY_APP', 1))
+        _, _, client = make(tmp_db)
+        (p,) = client.get('/packets?backend=meshtastic').get_json()['packets']
+        assert 'packet_key' not in p
+
+    def test_the_stored_row_is_left_as_it_was(self, tmp_db):
+        row = _packet('!11112222', '^all', 'POSITION_APP', 1, raw={'from': 1, 'id': 2})
+        feed = [row]
+        _, _, client = make(tmp_db, feed=feed)
+        assert client.get('/packets').get_json()['packets'][0]['packet_key'] == 'mt:00000001:00000002'
+        assert 'packet_key' not in feed[0]
+
+
 class TestOverheardChannels:
     """Overheard group chat is named and read when the channel name is known,
     and shown as anonymous activity when it is not."""
@@ -2421,6 +2451,42 @@ class TestOverheardChannels:
         (p,) = client.get('/packets?backend=meshcore').get_json()['packets']
         assert p['channel_name'] == '#Devon'
         assert p['channel_text'] == 'net at 8 on the hill'
+
+    def test_a_message_delivered_and_the_same_one_overheard_are_one_packet(self, tmp_db):
+        # One radio is on the channel and hands the message over read; another
+        # is not and overhears it, once from each repeater that passes it on.
+        sent, text = 1796750000, 'Hill Top: net at 8 on the hill'
+        group = _craft_group('#Devon', text, timestamp=sent)
+        delivered = _packet('Hill Top', 'channel:#Devon', 'TEXT_MESSAGE', 3, backend='meshcore', text=text,
+                            raw={'type': 'CHAN', 'channel_idx': 2, 'sender_timestamp': sent, 'txt_type': 0},
+                            device_id='meshcore:mc:aaaaaaaaaaaa')
+        tmp_db.log_packet(delivered)
+        for path, pkt_hash in (('aabb', 77), ('aabbcc', 77)):
+            row = _overheard('GRP_TXT', group, minutes_ago=2, path=path)
+            row['raw_packet'].update(pkt_hash=pkt_hash, payload_type=5)
+            row['device_id'] = 'meshcore:mc:bbbbbbbbbbbb'
+            tmp_db.log_packet(row)
+        other = _overheard('GRP_TXT', _craft_group('#Devon', 'Hill Top: and bring cake', timestamp=sent))
+        other['raw_packet'].update(pkt_hash=78, payload_type=5)
+        tmp_db.log_packet(other)
+        _, _, client = make(tmp_db)
+        rows = client.get('/packets?backend=meshcore').get_json()['packets']
+        keys = {(p['port_name'], p.get('channel_text') or p.get('message')): p.get('packet_key') for p in rows}
+        assert len(rows) == 4
+        same = keys[('TEXT_MESSAGE', text)]
+        assert same and same.startswith('mc:m:')
+        assert keys[('GRP_TXT', text)] == same
+        assert sum(1 for p in rows if p.get('packet_key') == same) == 3
+        assert keys[('GRP_TXT', 'Hill Top: and bring cake')] not in ('', None, same)
+
+    def test_overheard_chat_that_cannot_be_read_goes_by_its_payload(self, tmp_db):
+        for path in ('aabb', 'ccdd'):
+            row = _overheard('GRP_TXT', _craft_group('#NobodyKnowsThis', 'hush'), path=path)
+            row['raw_packet'].update(pkt_hash=0xBEEF, payload_type=5)
+            tmp_db.log_packet(row)
+        _, _, client = make(tmp_db)
+        rows = client.get('/packets?backend=meshcore').get_json()['packets']
+        assert [p.get('packet_key') for p in rows] == ['mc:p:5:0000beef'] * 2
 
     def test_excluded_channel_is_not_decoded(self, tmp_db):
         tmp_db.log_packet(_overheard('GRP_TXT', _craft_group('#Devon', 'should stay hidden')))

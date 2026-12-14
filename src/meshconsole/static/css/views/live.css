@@ -9,8 +9,9 @@
 
 .lv-cols,
 .lv-row {
+    --lv-cols: 86px 34px 112px minmax(210px, 1.15fr) minmax(120px, 2fr) 104px 44px 46px;
     display: grid;
-    grid-template-columns: 86px 34px 112px minmax(210px, 1.15fr) minmax(120px, 2fr) 104px 44px;
+    grid-template-columns: var(--lv-cols);
     align-items: center;
     column-gap: var(--sp-3);
     padding: 0 var(--sp-4);
@@ -31,6 +32,8 @@
 
 .lv-cols .lv-hops,
 .lv-row .lv-hops { text-align: right; }
+.lv-cols .lv-n,
+.lv-row .lv-n { justify-self: end; }
 
 .lv-body {
     position: relative;
@@ -154,6 +157,69 @@
 .lv-row .lv-hops { color: var(--text-2); font-size: var(--text-xs); }
 .lv-hops small { color: var(--text-3); margin-left: 1px; font-size: 0.85em; }
 
+/* One packet, heard more than once: a count at the end of its row opens the list of
+ * every time it was heard. The row grows by the list's height (the script pads the
+ * bottom), and the list lies in that space on the row's own columns. */
+.lv-heard {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    height: 20px;
+    padding: 0 3px 0 7px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    color: var(--text-2);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+}
+.lv-heard .icon { font-size: 12px; color: var(--text-3); transition: transform 0.16s var(--ease); }
+.lv-heard:hover { background: var(--surface-3); border-color: var(--border-strong); color: var(--text); }
+.lv-heard[aria-expanded="true"] { background: var(--accent-soft); border-color: transparent; color: var(--text); }
+.lv-heard[aria-expanded="true"] .icon { transform: rotate(180deg); color: inherit; }
+.lv-heard.is-up { animation: heard-up 1.2s var(--ease); }
+
+@keyframes heard-up {
+    from { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+}
+
+.lv-row.is-open { background: var(--surface-1); }
+.lv-row.is-open:hover { background: var(--surface-1); }
+
+.lv-subs {
+    position: absolute;
+    top: var(--lv-row-h);
+    left: 0;
+    right: 0;
+    cursor: default;
+}
+
+.lv-sub {
+    display: grid;
+    grid-template-columns: var(--lv-cols);
+    align-items: center;
+    column-gap: var(--sp-3);
+    width: 100%;
+    height: 28px;
+    padding: 0 var(--sp-4);
+    color: var(--text-2);
+    font-size: var(--text-xs);
+    text-align: left;
+}
+.lv-sub:hover { background: var(--surface-3); color: var(--text); }
+.lv-sub:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 0; }
+.lv-sub > * { min-width: 0; }
+.lv-sub-t { grid-column: 1; color: var(--text-3); white-space: nowrap; }
+.lv-sub-mark { grid-column: 2; justify-self: center; color: var(--text-3); }
+.lv-sub-mark .icon { font-size: 13px; }
+.lv-sub-radio { grid-column: 3 / span 2; display: flex; align-items: center; gap: 6px; color: var(--text); }
+.lv-sub-radio .icon { flex: none; font-size: 13px; color: var(--text-3); }
+.lv-sub-via { grid-column: 5; }
+.lv-sub-sig { grid-column: 6; }
+.lv-sub-hops { grid-column: 7; text-align: right; }
+.lv-sub-hops small { color: var(--text-3); margin-left: 1px; font-size: 0.85em; }
+
 .lv-pill {
     position: absolute;
     top: var(--sp-3);
@@ -239,6 +305,26 @@
 
 .pd-payload { color: var(--text-2); overflow-wrap: anywhere; font-size: var(--text-xs); }
 .pd-actions, .nd-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+/* Every time the packet was heard; the one the panel is about is marked. */
+.pd-copies { display: flex; flex-direction: column; gap: 2px; margin-bottom: var(--sp-2); }
+.pd-copy {
+    display: grid;
+    grid-template-columns: 52px minmax(0, 1fr) minmax(0, 1.2fr) auto;
+    align-items: center;
+    column-gap: var(--sp-3);
+    min-height: 30px;
+    padding: 0 var(--sp-2);
+    border-radius: var(--radius-sm);
+    color: var(--text-2);
+    font-size: var(--text-xs);
+    text-align: left;
+}
+.pd-copy:hover { background: var(--surface-3); color: var(--text); }
+.pd-copy.is-current { background: var(--accent-soft); color: var(--text); cursor: default; }
+.pd-copy > * { min-width: 0; }
+.pd-copy-t { color: var(--text-3); white-space: nowrap; }
+.pd-copy-radio { color: var(--text); }
 .icon-wrap { display: inline-flex; }
 
 .hop-cands { margin-top: var(--sp-3); }
@@ -315,9 +401,10 @@
 .more-list .nav-item { width: 100%; height: 44px; }
 
 @media (max-width: 1180px) {
-    .lv-cols, .lv-row { grid-template-columns: 78px 30px 100px minmax(170px, 1fr) minmax(100px, 1.4fr) 44px; }
+    .lv-cols, .lv-row { --lv-cols: 78px 30px 100px minmax(170px, 1fr) minmax(100px, 1.4fr) 44px 46px; }
     .lv-cols > :nth-child(6), .lv-row .lv-sig { grid-column: 6; }
-    .lv-cols > :nth-child(7), .lv-row .lv-hops { display: none; }
+    .lv-cols > :nth-child(7), .lv-row .lv-hops, .lv-sub-hops { display: none; }
+    .lv-cols > :nth-child(8), .lv-row .lv-n { grid-column: 7; }
     .lv-row .sig > span:not(.sig-bars):not(.sr-only) { display: none; }
     .lv-row .lv-map {
         left: calc(var(--sp-4) + 78px + 30px + 100px + 3 * var(--sp-3));
@@ -339,11 +426,11 @@
 
     .lv-row {
         --lv-row-h: 60px;
-        grid-template-columns: auto auto minmax(0, 1fr) auto;
+        grid-template-columns: auto auto minmax(0, 1fr) auto auto;
         grid-template-rows: auto auto;
         grid-template-areas:
-            "time net type sig"
-            "who who who who";
+            "time net type n sig"
+            "who who who who who";
         row-gap: 3px;
         column-gap: var(--sp-2);
         padding: 0 var(--sp-3);
@@ -357,5 +444,15 @@
     .lv-who { flex: 0 1 auto; max-width: 56%; }
     .lv-sum { flex: 1 1 0; }
     .lv-row .lv-hops { display: none; }
+    .lv-row .lv-n { grid-area: n; }
     .lv-row .lv-map { left: var(--sp-3); width: auto; right: var(--sp-3); }
+
+    .lv-sub {
+        grid-template-columns: 50px minmax(0, 1fr) minmax(0, 1.1fr) auto;
+        column-gap: var(--sp-2);
+        height: 32px;
+        padding: 0 var(--sp-3);
+    }
+    .lv-sub-t, .lv-sub-radio, .lv-sub-via, .lv-sub-sig { grid-column: auto; }
+    .lv-sub-mark { display: none; }
 }
