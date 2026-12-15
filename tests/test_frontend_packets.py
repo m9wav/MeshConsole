@@ -181,6 +181,22 @@ assert.equal(m.packetParties(null), null);
     assert.deepEqual(m.groupCopies(drawn).map((g) => g.copies.length), [1, 2]);
     assert.deepEqual(m.groupCopies(drawn, 60000).map((g) => g.copies.length), [3]);
 
+    // A radio on another computer posts what it heard a moment later: its copy carries an
+    // earlier time than rows already in the list. The copies are in the order heard all the
+    // same, the packet is shown as it was first heard, and it keeps its key (so its place).
+    const own = [row('F', 10.4), row('F', 10.41, { device_id: 'meshcore:two' })];     // as logged, oldest first
+    const before = m.groupCopies(own.slice().reverse());
+    const late = row('F', 9.7, { device_id: 'feeder:far' });                         // heard first, logged last
+    const after = m.groupCopies([late, ...own.slice().reverse()]);
+    assert.equal(after.length, 1);
+    assert.deepEqual(after[0].copies, [late, own[0], own[1]]);
+    assert.equal(after[0].p, late);
+    assert.equal(after[0].key, before[0].key);
+    assert.deepEqual(after[0].copies.map((c) => m.fmtOffset(m.packetTime(c) - m.packetTime(after[0].p))), ['+0ms', '+700ms', '+710ms']);
+    // ... and one logged between two others goes between them
+    const mid = row('F', 10.405, { device_id: 'feeder:far' });
+    assert.deepEqual(m.groupCopies([mid, ...own.slice().reverse()])[0].copies, [own[0], mid, own[1]]);
+
     // Rows with nothing to go by, or no time, are never put together.
     assert.equal(m.groupCopies([row('', 1), row('', 1), row(undefined, 1)]).length, 3);
     assert.equal(m.groupCopies([{ id: 1, packet_key: 'Z' }, { id: 2, packet_key: 'Z' }]).length, 2);

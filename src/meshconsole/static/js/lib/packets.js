@@ -111,7 +111,10 @@ export function packetTime(p) {
  * packet was first heard, so one already in the list stays where it is as more copies
  * of it arrive.
  * @returns {{key:string, p:object, copies:object[]}[]}  `p` is the copy heard first;
- *   `copies` are all of them in the order heard; `key` is p's own packetKey.
+ *   `copies` are all of them in the order heard, by the time each carries: a radio on
+ *   another computer posts what it heard a moment after the station's own radios have
+ *   logged theirs, so its rows can come in behind later ones. `key` is the packetKey of
+ *   the row the packet first came in as, and stays that as more copies arrive.
  */
 export function groupCopies(rows, windowMs = COPY_WINDOW_MS) {
     const open = new Map(); // packet_key -> the packet its next copy would join
@@ -128,6 +131,11 @@ export function groupCopies(rows, windowMs = COPY_WINDOW_MS) {
         const fresh = { key: packetKey(p), p, copies: [p], t0: t };
         groups.push(fresh);
         if (same && Number.isFinite(t)) open.set(same, fresh);
+    }
+    for (const g of groups) {
+        if (g.copies.length < 2) continue;
+        g.copies.sort((a, b) => packetTime(a) - packetTime(b));   // (stable: rows of one instant stay as they came)
+        g.p = g.copies[0];
     }
     return groups.reverse();
 }

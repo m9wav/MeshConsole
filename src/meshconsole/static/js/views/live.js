@@ -177,6 +177,22 @@ function viaHTML(c) {
     return html`<span data-via="${key}">${fromHTML(key, last, pathReads.get(key))}</span>`;
 }
 
+const hopsHTML = (p) => {
+    const hops = packetHops(p);
+    return hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`;
+};
+
+/** A row's own line is the copy heard first. What on it is that copy's and not the
+ *  packet's: when it was heard, who passed it on, how strong, over how many hops. */
+function drawHead(el, p) {
+    const time = el.querySelector('.lv-time');
+    time.textContent = fmtList(p.timestamp);
+    time.setAttribute('data-tip', fmtDateTime(p.timestamp));
+    el.querySelector('.lv-sum').textContent = packetSummary(p);
+    setHTML(el.querySelector('.lv-sig'), signalHTML(p));
+    setHTML(el.querySelector('.lv-hops'), hopsHTML(p));
+}
+
 function copiesHTML(g) {
     const devices = ctx.store.get('devices') || [];
     const t0 = packetTime(g.p);
@@ -200,6 +216,13 @@ function copiesTip(g) {
 
 /** Bring a row up to date with its packet's copies: the count, and the list when it is open. */
 function drawCopies(el, g) {
+    // A copy heard before the one the row shows can come in after it (a radio on another
+    // computer posts what it heard a moment later): the row's own line becomes that copy's.
+    const head = packetKey(g.p);
+    if (el._head !== head) {
+        el._head = head;
+        drawHead(el, g.p);
+    }
     const n = g.copies.length;
     const open = isOpen(g);
     // Open lines are drawn again when a name they may borrow changes (a one-hop path's repeater).
@@ -258,7 +281,6 @@ function openCopy(g, i) {
 function createRow(g) {
     const p = g.p;
     const type = packetTypeOf(p);
-    const hops = packetHops(p);
     // A packet the radio overheard names its two ends itself; the stored sender is a placeholder.
     const ends = packetParties(p);
     const el = node(html`
@@ -270,7 +292,7 @@ function createRow(g) {
                 <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${ends ? partyRef(ends.to) : destRef(p)}</span></span>
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
             <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
-            <span class="lv-hops num" role="gridcell">${hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`}</span>
+            <span class="lv-hops num" role="gridcell">${hopsHTML(p)}</span>
             <span class="lv-n" role="gridcell"></span>
         </div>`);
     if (showsMap(p)) {
@@ -279,6 +301,7 @@ function createRow(g) {
         el._map = rowMap(p);
         el.append(el._map.host);
     }
+    el._head = packetKey(p);
     drawCopies(el, g);
     return el;
 }

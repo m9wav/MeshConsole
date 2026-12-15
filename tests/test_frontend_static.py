@@ -618,6 +618,23 @@ class TestOnePacketOnce:
         assert 'const offset = rows.length + pending.length;' in live
         assert "key: (g) => g.key, create: createRow, update: drawCopies" in live
 
+    def test_a_row_becomes_the_copy_heard_first_when_that_copy_comes_in_late(self):
+        # A radio on another computer posts what it heard a moment later: the copy heard first
+        # can come in after the row is drawn. The row is kept (its key, its place, open or
+        # shut) and its own line is drawn again from that copy.
+        live = _read(self.LIVE)
+        draw = live[live.index('function drawCopies('):live.index('function toggleCopies(')]
+        assert 'const head = packetKey(g.p);' in draw
+        assert 'if (el._head !== head) {' in draw and 'drawHead(el, g.p);' in draw
+        head = live[live.index('function drawHead('):live.index('function copiesHTML(')]
+        for cell in ('.lv-time', '.lv-sum', '.lv-sig', '.lv-hops'):
+            assert f"el.querySelector('{cell}')" in head
+        made = live[live.index('function createRow('):live.index('const uniqMode')]
+        assert made.index('el._head = packetKey(p);') < made.index('drawCopies(el, g);')
+        # the delays under a packet count from the copy heard first
+        subs = live[live.index('function copiesHTML('):live.index('function copiesTip(')]
+        assert 'const t0 = packetTime(g.p);' in subs
+
     def test_a_short_first_page_is_topped_up(self):
         live = _read(self.LIVE)
         head = live[live.index('async function refreshHead('):live.index('function nearEnd(')]

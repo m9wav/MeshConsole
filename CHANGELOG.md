@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.22.1 (2026-12-15)
+
+### Fixed
+
+- **A packet's copies are listed in the order they were heard.** A radio on another computer (a feeder) stamps each frame with when it heard it and posts it a moment later, so its copy could come in after copies that were heard later. The lines under a packet in Live, and the list in its panel, were in the order the copies came in: a copy heard before the first one listed stood further down, and showed "+0ms" there. Copies are now in the order heard and their delays count from the earliest. The packet's own line is the copy heard first, also when that copy comes in after the row is on the screen: the row keeps its place, stays open if it was open, and takes that copy's time, signal and hops.
+
 ## 4.22.0 (2026-12-15)
 
 ### Added
