@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.21.4 (2026-12-15)
+
+### Fixed
+
+- **A packet that reached the station in one hop names its repeater too.** 4.21.2 and 4.21.3 gave the last repeater of a path the packet list's name for it where the path reading had none, but a path of one hop has no such name: the list weighs a hop by the hops beside it, and there are none. Its line in Live and its chip in the panel went on showing the bare ID ("from a0") among lines that named the same repeater. It now borrows the name the longer paths in the Live list give that ID as their last hop, when at least three do, all the same, none of them unsure; the tooltip says how many. Measured on two stations: 35 one-hop copies that name their repeater outright by a longer ID, each the repeater that would have been lent, none different. Nothing is lent to any other hop, and how a path is read is not changed.
+
 ## 4.21.3 (2026-12-14)
 
 ### Changed

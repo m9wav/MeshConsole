@@ -87,6 +87,7 @@ function matchedContent(hop) {
         : 'No known node has a key that starts this way.';
     const why = hop.how === 'certain' ? 'The packet gives enough of this repeater\'s key to name it.'
         : hop.how === 'linked' ? 'The packet gives only the first byte of this repeater\'s key. A link seen on a path that named its repeaters in full joins it to the hop beside it.'
+        : guess && guess.lent ? `${unsure} It is the repeater this station heard the packet from, and the ${guess.lent} longer paths in the packet list that end at this ID are each read as ${guess.name}.`
         : guess ? `${unsure} The packet list reads it as ${guess.name}${guess.confidence ? `, ${Math.round(guess.confidence * 100)}% sure` : ''}: the repeater this station heard the packet from.`
         : unsure;
     return html`

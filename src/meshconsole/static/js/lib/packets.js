@@ -355,20 +355,66 @@ export function likelyHop(hop) {
     return { name: String(hop.name), hash: String(hop.hash || ''), count, confidence, id: String(hop.node_id || '') };
 }
 
-/** Who the packet list takes the last repeater on a packet's path for: the one this station
- *  heard it from. It stands in, marked as a guess, where the path reading (/api/path) names
- *  nobody for that hop. null on a direct route, with no reading, or with one that is unsure. */
-export function lastHopGuess(p, path = packetPath(p)) {
-    if (!p || !path || !pathTravelled(p)) return null;
+/** A row's own reading of the last repeater on its path: a guess, null where the reading is
+ *  unsure, undefined where the row has no reading of that path at all. */
+function ownLastHop(p, path) {
     const hops = Array.isArray(p.route_hops) ? p.route_hops : [];
-    if (hops.length !== path.hops) return null;
+    if (hops.length !== path.hops) return undefined;
     const guess = likelyHop(hops[hops.length - 1]);
     const last = path.hex.slice(-path.size * 2);
     return guess && guess.hash.toLowerCase() === last.toLowerCase() ? guess : null;
 }
 
+/* A path of one hop has no reading of its own: the list weighs a hop by the hops beside it,
+ * and it has none. Its repeater is still the one this station hears at the end of longer
+ * paths, so it is lent the name those give its ID: when at least LEND_FROM rows on hand read
+ * that ID as the last hop, all as the same repeater and none of them unsure. */
+const LEND_FROM = 3;
+let lastHopsKnown = new Map(); // "size:hash" -> the guess, with `lent`: how many rows agree
+const sameRepeater = (a, b) => (a.id && b.id ? a.id === b.id : a.name === b.name);
+
+/** The name each last-hop ID is given by the rows that read it at the end of a longer path:
+ *  Map "size:hash" -> guess with `lent`. An ID read two ways, unsurely or too rarely is left out. */
+export function lastHopNames(rows) {
+    const read = new Map(); // "size:hash" -> { guess, n }, or null once it cannot be lent
+    for (const p of Array.isArray(rows) ? rows : []) {
+        const path = packetPath(p);
+        if (!path || path.hops < 2 || !pathTravelled(p)) continue;
+        const guess = ownLastHop(p, path);
+        if (guess === undefined) continue;
+        const key = `${path.size}:${path.hex.slice(-path.size * 2).toLowerCase()}`;
+        const had = read.get(key);
+        if (had === null) continue;
+        if (!guess || (had && !sameRepeater(had.guess, guess))) read.set(key, null);
+        else if (had) had.n += 1;
+        else read.set(key, { guess, n: 1 });
+    }
+    const names = new Map();
+    for (const [key, r] of read) if (r && r.n >= LEND_FROM) names.set(key, { ...r.guess, lent: r.n });
+    return names;
+}
+
+/** Take the rows on hand as what is known about last hops (see lastHopNames). The Live log
+ *  does this with every list it shows; with nothing taken, nothing is lent. Returns a string
+ *  that changes when a name that would be lent does, so lines drawn before it can be redrawn. */
+export function rememberLastHops(rows) {
+    lastHopsKnown = lastHopNames(rows);
+    return [...lastHopsKnown].map(([key, g]) => `${key}=${g.id || g.name}`).sort().join(' ');
+}
+
+/** Who the packet list takes the last repeater on a packet's path for: the one this station
+ *  heard it from. It stands in, marked as a guess, where the path reading (/api/path) names
+ *  nobody for that hop. null on a direct route, or where the list is unsure or says nothing. */
+export function lastHopGuess(p, path = packetPath(p)) {
+    if (!p || !path || !pathTravelled(p)) return null;
+    const own = ownLastHop(p, path);
+    if (own !== undefined) return own;
+    return path.hops === 1 ? lastHopsKnown.get(`${path.size}:${path.hex.toLowerCase()}`) || null : null;
+}
+
 /** Why a guessed repeater is only a guess, for a tooltip. */
 export function guessReason(guess) {
+    if (guess.lent) return `${guess.lent} longer paths in this list end at the ID ${guess.hash}, each read as this repeater`;
     const sure = `${Math.round(guess.confidence * 100)}% sure`;
     return guess.count > 1 ? `${guess.count} known nodes share the ID ${guess.hash} (${sure})`
         : `the only known node whose ID starts ${guess.hash}`;

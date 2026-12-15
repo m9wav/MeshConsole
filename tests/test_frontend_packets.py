@@ -246,6 +246,41 @@ assert.equal(m.packetParties(null), null);
     assert.equal(m.lastHopGuess(heard('a0', [])), null);                                  // a one-hop path has no reading
     assert.equal(m.lastHopGuess({ backend: 'meshtastic', raw_packet: {} }), null);
 
+    // A one-hop path is lent the name the longer paths on hand give the same last hop:
+    // when at least three do, all agree, and none is unsure.
+    const one = heard('a0', []);
+    const longer = (n, last = hop('a0')) => Array.from({ length: n }, (_, i) => heard(`5f${i.toString(16).padStart(2, '0')}a0`,
+        [hop('5f', { name: 'Lodge' }), hop('57', { name: 'Exmoor' }), last]));
+    assert.equal(m.lastHopNames(longer(2)).size, 0);                                      // two are too few
+    const names = m.lastHopNames(longer(3));
+    assert.deepEqual([...names.keys()], ['1:a0']);
+    assert.deepEqual(names.get('1:a0'), { name: 'West Down', hash: 'a0', count: 2, confidence: 0.9, id: 'mc:a01900000001', lent: 3 });
+    const other = heard('5f57a0', [hop('5f'), hop('57'), hop('a0', { name: 'Heltec RBA', node_id: 'mc:a00900000002' })]);
+    assert.equal(m.lastHopNames([...longer(5), other]).size, 0);                          // read two ways: not lent
+    assert.equal(m.lastHopNames([...longer(5), unsureRow()]).size, 0);                    // one unsure reading: not lent
+    assert.equal(m.lastHopNames([...longer(5), heard('5f57a0', p.route_hops, { route_typename: 'ROUTE_TYPE_DIRECT' })]).size, 1);
+    assert.equal(m.lastHopNames([...longer(5), one, heard('a0', [])]).get('1:a0').lent, 5); // one-hop paths teach nothing
+    assert.equal(m.lastHopNames(longer(4).map((r) => ({ ...r, raw_packet: { ...r.raw_packet, path_hash_size: 2, path: 'aaaa5f57a019' } }))).size, 0);
+    function unsureRow() { return heard('5f57a0', [hop('5f'), hop('57'), hop('a0', { confidence: 0.3 })]); }
+
+    const sig = m.rememberLastHops(longer(4));
+    assert.equal(sig, '1:a0=mc:a01900000001');
+    assert.equal(m.rememberLastHops(longer(9)), sig);                                     // more rows, same name: nothing to redraw
+    const lent = m.lastHopGuess(one);
+    assert.equal(lent.name, 'West Down');
+    assert.equal(lent.lent, 9);
+    assert.equal(m.guessReason(lent), '9 longer paths in this list end at the ID a0, each read as this repeater');
+    assert.equal(m.lastHopGuess(heard('c6', [])), null);                                  // another ID: nothing known
+    assert.equal(m.lastHopGuess(heard('a0', [], { route_typename: 'ROUTE_TYPE_DIRECT' })), null);
+    assert.equal(m.lastHopGuess(heard('5f57a0', [])), null);                              // only a path of one hop borrows
+    assert.equal(m.lastHopGuess(p).lent, undefined);                                      // a row with its own reading keeps it
+    // the panel of that packet: the one chip, named as a guess
+    const lone = m.withLastHopGuess([{ hash: 'a0', how: 'unknown', name: null, candidates: 3 }], one, m.packetPath(one));
+    assert.equal(lone[0].guess.name, 'West Down');
+    assert.ok(m.pathNote(lone).startsWith('The repeater is probably West Down.'));
+    assert.equal(m.rememberLastHops([]), '');
+    assert.equal(m.lastHopGuess(one), null);                                              // nothing on hand, nothing lent
+
     // The panel: the server's reading, with that name on the last hop only where it names nobody.
     const path = m.packetPath(p);
     const read = (how) => [{ hash: '5f', how: 'linked', name: 'Lodge' }, { hash: '57', how: 'unknown', name: null },

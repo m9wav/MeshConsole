@@ -648,8 +648,14 @@ class TestOnePacketOnce:
     def test_the_packet_panel_names_the_last_repeater_the_same_way(self):
         # One rule for both places: a line in Live and the panel's path list.
         packets = _read(os.path.join(JS, 'lib', 'packets.js'))
-        rule = packets[packets.index('export function lastHopGuess('):packets.index('export function guessReason(')]
+        rule = packets[packets.index('function ownLastHop('):packets.index('export function guessReason(')]
         assert 'pathTravelled(p)' in rule and 'hops.length !== path.hops' in rule and 'likelyHop(hops[hops.length - 1])' in rule
+        # a path of one hop borrows the name the longer paths in the list give its repeater
+        assert 'const LEND_FROM = 3;' in rule and 'path.hops === 1 ? lastHopsKnown.get(' in rule
+        live = _read(os.path.join(JS, 'views', 'live.js'))
+        rows = live[live.index('function setRows('):live.index('function flushPending(')]
+        assert rows.index('lentNames = rememberLastHops(rows);') < rows.index('groups = groupCopies(rows);')
+        assert '`1:${lentNames}`' in live                       # open lines are drawn again when a lent name changes
         detail = _read(os.path.join(JS, 'components', 'packet-detail.js'))
         mount = detail[detail.index('function mountPath('):detail.index('function render(')]
         assert 'const hops = withLastHopGuess(read, p, path);' in mount

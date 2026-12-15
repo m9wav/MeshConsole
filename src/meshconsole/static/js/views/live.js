@@ -5,7 +5,7 @@
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS,
-    groupCopies, packetTime, packetPath, pathTravelled, lastHopGuess, guessReason, radioName, fmtOffset } from '../lib/packets.js';
+    groupCopies, packetTime, packetPath, pathTravelled, lastHopGuess, rememberLastHops, guessReason, radioName, fmtOffset } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -132,6 +132,7 @@ const pathReads = new Map(); // "size:hex" -> hops once read; null while asked f
  * it names nobody, the line says who the rest of this log takes the repeater for (the
  * reading behind "first relayed by"), marked as a guess. */
 const pathGuess = new Map(); // "size:hex" -> { name, hash, count, confidence }, or null
+let lentNames = '';          // what rememberLastHops last said: the names a one-hop path may borrow
 
 function fromHTML(key, hash, hops) {
     const hop = hops && hops.length ? hops[hops.length - 1] : null;
@@ -172,7 +173,7 @@ function viaHTML(c) {
     const key = `${path.size}:${path.hex}`;
     const last = path.hex.slice(-path.size * 2);
     if (!pathReads.has(key)) readPath(key, path);
-    if (!pathGuess.has(key)) pathGuess.set(key, lastHopGuess(c, path));
+    pathGuess.set(key, lastHopGuess(c, path));   // each time: a one-hop path's name comes from the rows on hand
     return html`<span data-via="${key}">${fromHTML(key, last, pathReads.get(key))}</span>`;
 }
 
@@ -201,7 +202,8 @@ function copiesTip(g) {
 function drawCopies(el, g) {
     const n = g.copies.length;
     const open = isOpen(g);
-    const state = `${n}:${open ? 1 : 0}`;
+    // Open lines are drawn again when a name they may borrow changes (a one-hop path's repeater).
+    const state = `${n}:${open ? `1:${lentNames}` : 0}`;
     if (el._copies !== state) {
         const more = el._n > 0 && n > el._n;
         el._copies = state;
@@ -339,6 +341,7 @@ function showState(content) {
 function setRows(next, flash) {
     rows = next.length > MAX_ROWS ? next.slice(0, MAX_ROWS) : next;
     keys = new Set(rows.map(packetKey));
+    lentNames = rememberLastHops(rows);
     groups = groupCopies(rows);
     // `flash` names rows; a packet new to the list is known by the row it was first heard as.
     vlist.setItems(groups, flash);
