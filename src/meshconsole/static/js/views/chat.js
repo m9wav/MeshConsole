@@ -142,8 +142,9 @@ function listedChannels(match = () => true) {
         .sort((a, b) => String(b.last_timestamp || '').localeCompare(String(a.last_timestamp || '')));
 }
 
+/** Connected radios that can send (a feeder only listens). */
 function connectedDevices(backend) {
-    return (ctx.store.get('devices') || []).filter((d) => d.type === backend && d.connected);
+    return (ctx.store.get('devices') || []).filter((d) => d.type === backend && d.connected && !d.feeder);
 }
 
 /** Radios that can carry the active conversation: [{ id, name }]. */

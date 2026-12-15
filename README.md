@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.21.4" alt="PyPI"></a>
-  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.21.4" alt="Python versions"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/v/meshconsole.svg?v=4.22.0" alt="PyPI"></a>
+  <a href="https://pypi.org/project/meshconsole/"><img src="https://img.shields.io/pypi/pyversions/meshconsole.svg?v=4.22.0" alt="Python versions"></a>
   <a href="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml"><img src="https://github.com/m9wav/MeshConsole/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/m9wav/MeshConsole/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <a href="https://m9wav.uk/">m9wav.uk</a>
@@ -111,6 +111,8 @@ meshconsole db prune --days 30                             # delete old packets 
 meshconsole db compact                                     # give disk space back (service stopped)
 meshconsole hash-password                                  # make an auth_password_hash
 meshconsole reset-password                                 # forget a password chosen in the browser
+meshconsole feeder --url https://station.example ...       # post what a radio here hears to a station elsewhere
+meshconsole feeder-key                                     # make a key for a feeder
 ```
 
 To use a configuration file somewhere else, put `--config` before the command, as in `meshconsole --config /etc/meshconsole/config.ini serve`, or set the `MESHCONSOLE_CONFIG` environment variable.
@@ -178,6 +180,45 @@ label = Roof MeshCore
 `label` is optional: what MeshConsole calls that radio on screen (in the radio lists of Tools, Stats, alerts and the health report). Without one a radio goes by its own name. It does not rename the radio: the name it has on the mesh, and so in the node list, on the map and against its messages, stays as it is.
 
 When radios are listed like this, MeshConsole never touches any other serial port. The older single-radio `[Device]` / `[MeshCore]` sections still work.
+
+### A radio on another computer (feeders)
+
+A MeshCore radio does not have to be plugged into the station. Another computer can listen to one and post each frame it hears to the station, which then shows that radio as one more of its own: its packets in Live and Packets under its name, its copies with their own SNR and RSSI, its count on Stats. This is off until you turn it on.
+
+On the station, make a key and name the feeder:
+
+```bash
+meshconsole feeder-key        # prints a new key
+```
+
+```ini
+[Feeders]
+enabled = true
+
+[Feeder.shed]
+label = Shed radio
+key = <the key>
+```
+
+On the other computer, install MeshConsole (`pip install "meshconsole[meshcore]"`), put the key in a file only you can read, and run:
+
+```bash
+meshconsole feeder --url https://station.example --key-file feeder.key --usb /dev/ttyACM0
+```
+
+`--tcp HOST:PORT` and `--ble ADDRESS` reach a companion radio the other ways. `--stdin` takes frames from any other receiver as lines of JSON, one frame a line: `{"hex": "<the frame>", "snr": -5.25, "rssi": -101}` (`snr`, `rssi` and `t`, the Unix time it was heard, are optional; a line with `"rpt": false`, a frame its own receiver would not pass on, is left out).
+
+What to know:
+
+- **A feeder only listens.** Nothing can be sent through it, and it is never offered where you choose a radio to send from. On the other computer the radio is asked who it is and nothing else: its clock, contacts, channels and waiting messages are left alone.
+- **The key is the feeder.** Whoever holds it can add packets to the station's log under that feeder's name, so keep it like a password, give each feeder its own, and use `https`. `meshconsole feeder` will not send a key over plain `http` unless told to with `--allow-http`.
+- **Only what a radio hears is taken.** A post holds the frames as they came off the air, how well each was heard and how long ago. Names, positions and the rest are worked out on the station from the frame's own bytes, as for a radio on a cable. Posts are limited to what one radio could hear.
+- **A feeder that stops posting** shows as not connected. The station is not reported as unwell for it. Frames wait on the other computer for up to two minutes if the station cannot be reached; after that they are dropped, not filed late.
+- **A feeder is taken to be at the station.** On the maps a route ends at the station whichever radio heard the packet, so a feeder some way off will draw the last leg of a route to the wrong place.
+- **A message on one of the station's own channels that only a feeder heard** is logged as a packet but does not join that channel in Chat, as for any radio here that is not on the channel. Direct messages a feeder overhears are not logged at all, as for any radio.
+- **MeshCore only**, and the name after `Feeder.` is what its packets are stored under: do not change it later.
+
+A station can also have no radio of its own and take everything from feeders: set `mode = feeders` under `[Backend]`.
 
 ### Who can do what
 

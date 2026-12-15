@@ -7,7 +7,9 @@ radios in ``auto`` mode.
 A device config dict has the keys ``type`` (meshtastic|meshcore),
 ``connection_type`` (usb|tcp|ble), ``ip``, ``serial_port``, ``ble_address``,
 ``ble_pin``, ``tcp_host``, ``tcp_port``, ``device_id`` and ``label`` (what the
-radio is called on screen; it does not rename the radio).
+radio is called on screen; it does not rename the radio).  A feeder (a
+MeshCore radio on another computer, see meshconsole.backend.feeder) has
+``connection_type`` ``feeder`` with ``feeder_name`` and ``feeder_key``.
 
 Author: M9WAV
 License: MIT
@@ -15,6 +17,7 @@ License: MIT
 
 import logging
 import os
+import re
 import time
 
 from meshconsole.backend.base import MeshBackend
@@ -25,8 +28,10 @@ logger = logging.getLogger(__name__)
 VALID_TYPES = ('meshtastic', 'meshcore')
 VALID_CONNECTIONS = {
     'meshtastic': ('usb', 'tcp'),
-    'meshcore': ('usb', 'tcp', 'ble'),
+    'meshcore': ('usb', 'tcp', 'ble', 'feeder'),
 }
+# A feeder's name is part of the id its packets are stored under.
+_FEEDER_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
 
 
 class DeviceConfigError(ValueError):
@@ -44,6 +49,16 @@ def validate_device_config(cfg: dict) -> None:
         raise DeviceConfigError(
             f"unsupported connection {cfg.get('connection_type')!r} for {btype} "
             f"(expected one of {', '.join(VALID_CONNECTIONS[btype])})")
+    if conn == 'feeder':
+        from meshconsole.backend.feeder import key_problem
+        if not _FEEDER_NAME.match(str(cfg.get('feeder_name') or '')):
+            raise DeviceConfigError(
+                "a feeder's name is 1 to 32 letters, digits, '-' or '_' "
+                "(the section is [Feeder.<name>])")
+        problem = key_problem(str(cfg.get('feeder_key') or ''))
+        if problem:
+            raise DeviceConfigError(f"{problem} (make one with: meshconsole feeder-key)")
+        return
     if btype == 'meshcore':
         if conn == 'usb' and not cfg.get('serial_port'):
             raise DeviceConfigError("meshcore usb device needs a serial_port")
@@ -87,6 +102,13 @@ def create_backend_from_config(cfg: dict, *, db_handler=None, sender_filter=None
             verbose=verbose,
             device_id=device_id,
         )
+        backend.label = label
+        return backend
+
+    if conn == 'feeder':
+        from meshconsole.backend.feeder import FeederBackend
+        backend = FeederBackend(key=cfg['feeder_key'], device_id=device_id or f"feeder:{cfg['feeder_name']}",
+                                verbose=verbose)
         backend.label = label
         return backend
 

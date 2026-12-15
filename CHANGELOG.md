@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.22.0 (2026-12-15)
+
+### Added
+
+- **Feeders: a MeshCore radio on another computer can be one of the station's radios.** The other computer runs `meshconsole feeder --url https://station.example --key-file feeder.key --usb /dev/ttyACM0` (or `--tcp`, `--ble`, or `--stdin` for frames from any other receiver as lines of JSON) and posts each frame its radio hears to the station; the station reads the frames with the same code as for a radio on a cable and shows the feeder under its own name in Live, Packets, Stats and the health report. Off by default: it needs `[Feeders] enabled = true` and a `[Feeder.<name>]` section holding that feeder's key (`meshconsole feeder-key` makes one). A feeder only listens: nothing can be sent through it and it is never offered as a radio to send from; on the other computer the radio's clock, contacts, channels and waiting messages are left alone. Posts go to `POST /api/feeder` with the key as a bearer token, are limited to what one radio could hear, and a caller that keeps presenting unknown keys is turned away for five minutes (a feeder with its key never is, whoever shares its address). A post whose answer was lost on the way back is sent again under the same name and filed once. The sending side never follows a redirect, so its key goes nowhere but the address it was given, and frames wait there for up to two minutes while the station cannot be reached. A feeder that stops posting shows as not connected without the station being reported as unwell. A station can have no radio of its own and take everything from feeders with `[Backend] mode = feeders`. In the dashboard a feeder has a card of its own on Stats (frames taken, refused, last post), reads "not posting" when it is silent where a radio on a cable would read as being retried, and is left out wherever a radio is chosen to send from. A feeder is taken to be where the station is: the maps end a route at the station whichever radio heard it. A message on one of the station's own channels that only a feeder heard is logged as a packet but does not join that channel in Chat, as for any radio here that is not on the channel.
+
 ## 4.21.4 (2026-12-15)
 
 ### Fixed

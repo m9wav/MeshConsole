@@ -42,6 +42,11 @@ class MeshBackend(ABC):
     health_strikes_required: int = 2
     #: Lower bound between two reconnect attempts, in seconds.
     min_reconnect_interval: float = 5.0
+    #: False for a radio that only listens (a feeder): it is never chosen to
+    #: send a message, an advert, a traceroute or anything else.
+    can_transmit: bool = True
+    #: True for a radio on another computer that posts what it hears here.
+    is_feeder: bool = False
 
     def __init__(self):
         self._device_id: str = ""

@@ -165,7 +165,15 @@ function deviceCard(dev) {
     const mc = dev.type === 'meshcore';
     const s = dev.stats || {};
     let metrics;
-    if (mc) {
+    if (dev.feeder) {
+        // A radio on another computer: what is known of it is what it has posted.
+        const f = typeof dev.feeder === 'object' ? dev.feeder : {};
+        metrics = html`
+            ${metric('Frames taken', num(f.frames) === null ? null : fmtInt(f.frames))}
+            ${metric('Refused', num(f.refused) === null ? null : fmtInt(f.refused))}
+            ${metric('Last post', num(f.seconds_since_post) === null ? null : `${ctx.time.fmtDuration(f.seconds_since_post)} ago`)}
+            ${metric('Logged 24 h', fmtInt(dev.packet_count_24h || 0))}`;
+    } else if (mc) {
         const radio = s.radio || {};
         const pk = s.packets || {};
         const core = s.core || {};
@@ -196,11 +204,13 @@ function deviceCard(dev) {
         <header class="sx-device-head">
             <span class="sx-device-ic" aria-hidden="true">${icon(dev.connected ? 'radio' : 'unplug')}</span>
             <div class="sx-device-title">
-                <h3 class="truncate">${name || (mc ? 'MeshCore radio' : 'Meshtastic radio')}</h3>
+                <h3 class="truncate">${name || (dev.feeder ? 'MeshCore feeder' : mc ? 'MeshCore radio' : 'Meshtastic radio')}</h3>
                 <span class="mono faint truncate">${ctx.packets.readableDeviceId(dev.device_id) || (dev.connected ? '' : 'not identified yet')}</span>
             </div>
             ${ctx.packets.backendBadge(dev.type)}
-            <span class="badge ${dev.connected ? 'badge-ok' : 'badge-bad'}">${dev.connected ? 'Connected' : 'Offline'}</span>
+            ${dev.feeder
+                ? html`<span class="badge ${dev.connected ? 'badge-ok' : ''}">${dev.connected ? 'Feeder, posting' : 'Feeder, not posting'}</span>`
+                : html`<span class="badge ${dev.connected ? 'badge-ok' : 'badge-bad'}">${dev.connected ? 'Connected' : 'Offline'}</span>`}
         </header>
         <dl class="sx-metrics">${metrics}</dl>
         ${dev.local_node_id ? html`<footer class="sx-device-foot">Local node ${ctx.packets.nodeRef(dev.local_node_id, name)}</footer>` : ''}

@@ -135,6 +135,33 @@ def build_parser() -> argparse.ArgumentParser:
         'reset-password',
         help='Forget the operator password that was chosen in the browser')
 
+    feeder_parser = subparsers.add_parser(
+        'feeder',
+        help='Post what a MeshCore radio on this computer hears to a MeshConsole '
+             'station elsewhere (listen only: nothing is sent through the radio)')
+    feeder_parser.add_argument('--url', type=str, required=True, metavar='ADDRESS',
+                               help="The station's address, e.g. https://mesh.example")
+    feeder_parser.add_argument('--key-file', type=str, default=None, metavar='PATH',
+                               help="File holding this feeder's key "
+                                    "(default: the MESHCONSOLE_FEEDER_KEY environment variable)")
+    feeder_parser.add_argument('--usb', type=str, default=None, metavar='PORT',
+                               help="Serial port of a MeshCore companion radio")
+    feeder_parser.add_argument('--tcp', type=str, default=None, metavar='HOST:PORT',
+                               help="A MeshCore companion radio reached over TCP")
+    feeder_parser.add_argument('--ble', type=str, default=None, metavar='ADDRESS',
+                               help="A MeshCore companion radio reached over Bluetooth")
+    feeder_parser.add_argument('--ble-pin', type=str, default=None, metavar='PIN',
+                               help="Pairing PIN for --ble, when the radio asks for one")
+    feeder_parser.add_argument('--stdin', action='store_true',
+                               help="Read frames as lines of JSON on standard input "
+                                    '({"hex": ..., "snr": ..., "rssi": ...}) instead of from a radio')
+    feeder_parser.add_argument('--allow-http', action='store_true',
+                               help="Post over plain http (the key is then sent in the clear)")
+
+    subparsers.add_parser(
+        'feeder-key',
+        help="Make a key for a feeder, to put under [Feeder.<name>] in the station's config.ini")
+
     db_parser = subparsers.add_parser('db', help='Database maintenance')
     db_sub = db_parser.add_subparsers(dest='db_command', help='Maintenance action')
     db_sub.add_parser('info', help='Show database size, row counts and date range')
@@ -242,8 +269,10 @@ def _apply_backend_env(args):
         if usb and not port and not mc_serial:
             backend = 'auto'
 
-    # If no backend specified, check availability and fall back
-    if not backend:
+    # If no backend specified, check availability and fall back.  Only where
+    # the configuration leaves the mode at its default: one that names a mode
+    # (feeders, auto, ...) means it, whichever radio libraries are installed.
+    if not backend and _configured_mode() == 'meshtastic':
         try:
             from meshconsole.backend.meshtastic import MESHTASTIC_AVAILABLE
         except ImportError:
@@ -416,6 +445,39 @@ def _reset_password_command(args) -> int:
     return 0
 
 
+def _configured_mode() -> str:
+    """The backend mode the environment or the config file asks for
+    (``meshtastic`` when neither says)."""
+    try:
+        from meshconsole.config import MeshConsoleConfig
+        return MeshConsoleConfig().backend_mode
+    except Exception:
+        return 'meshtastic'
+
+
+def _feeder_command(args) -> int:
+    """Run the feeder until interrupted.  Needs no config.ini and opens no
+    database: it is meant for a computer that is not a station."""
+    from meshconsole import feeder_client
+    chosen = [bool(args.usb), bool(args.tcp), bool(args.ble), bool(args.stdin)]
+    if sum(chosen) != 1:
+        print("Give exactly one of --usb, --tcp, --ble or --stdin.", file=sys.stderr)
+        return 2
+    try:
+        return feeder_client.run(
+            args.url, key_file=args.key_file, usb=args.usb, tcp=args.tcp, ble=args.ble,
+            ble_pin=args.ble_pin, stdin=args.stdin, allow_http=args.allow_http)
+    except feeder_client.FeederError as e:
+        print(f"meshconsole feeder: {e}", file=sys.stderr)
+        return 2
+
+
+def _feeder_key_command(args) -> int:
+    import secrets
+    print(secrets.token_urlsafe(32))
+    return 0
+
+
 def dispatch(args):
     """Execute the CLI command described by *args*.
 
@@ -430,6 +492,16 @@ def dispatch(args):
             print(f"Config file not found: {config_path}", file=sys.stderr)
             sys.exit(2)
         os.environ[ENV_CONFIG_FILE] = os.path.abspath(config_path)
+
+    # The feeder commands run on a computer that is not a station: they say
+    # what they are doing on the console and leave no log file behind.
+    if args.command == 'feeder-key':
+        sys.exit(_feeder_key_command(args))
+    if args.command == 'feeder':
+        import logging
+        from meshconsole.logging_setup import LOG_FORMAT
+        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, force=True)
+        sys.exit(_feeder_command(args))
 
     # Lazy import to avoid circular imports and keep startup fast
     from meshconsole.core import MeshtasticToolError, configure_logging

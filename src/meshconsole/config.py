@@ -429,6 +429,37 @@ class MeshConsoleConfig:
         """Proxy to the underlying ConfigParser.getboolean()."""
         return self._parser.getboolean(section, key, fallback=fallback)
 
+    # ── Feeders ───────────────────────────────────────────────────
+
+    @property
+    def feeders_enabled(self) -> bool:
+        """Whether radios on other computers may post what they hear here."""
+        return self._parser.getboolean('Feeders', 'enabled', fallback=False)
+
+    def get_feeder_configs(self) -> list[dict]:
+        """One device config per ``[Feeder.<name>]`` section, when
+        ``[Feeders] enabled`` is on; otherwise none.
+
+        ``<name>`` is what the feeder's packets are filed under (as
+        ``feeder:<name>``), so it must not change once the feeder has posted.
+        """
+        if not self.feeders_enabled:
+            return []
+        configs = []
+        for section in self._parser.sections():
+            if not section.startswith('Feeder.'):
+                continue
+            name = section[len('Feeder.'):].strip()
+            configs.append({
+                'type': 'meshcore',
+                'connection_type': 'feeder',
+                'device_id': f'feeder:{name}',
+                'feeder_name': name,
+                'feeder_key': self._parser.get(section, 'key', fallback='').strip(),
+                'label': self._parser.get(section, 'label', fallback='').strip(),
+            })
+        return configs
+
     # ── Multi-device configuration (v3.2.0) ──────────────────────
 
     def device_config_source(self) -> str:

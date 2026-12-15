@@ -111,7 +111,8 @@ export function createTraceroute(ctx) {
     const els = {};
 
     function devices() {
-        return (ctx.store.get('devices') || []).filter((d) => d && d.device_id);
+        // A feeder only listens: a trace cannot start from one.
+        return (ctx.store.get('devices') || []).filter((d) => d && d.device_id && !d.feeder);
     }
 
     function renderSource() {

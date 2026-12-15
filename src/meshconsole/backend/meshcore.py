@@ -1536,15 +1536,20 @@ class MeshCoreBackend(MeshBackend):
         return h is not None and h in self._own_channel_hashes()
 
     async def _on_rx_log_data(self, event):
-        """Handle raw RX packet log data from MeshCore.
+        """Handle raw RX packet log data from MeshCore (see _handle_rx_log)."""
+        self._handle_rx_log(event.payload)
 
-        This fires for every received LoRa packet with rich metadata (SNR,
-        RSSI, payload type, etc.).  We use it to:
+    def _handle_rx_log(self, payload, heard: datetime | None = None) -> None:
+        """Take in one received LoRa packet with its metadata (SNR, RSSI,
+        payload type, etc.).  We use it to:
         1. Update the contacts cache with advert data (name, coords)
         2. Emit packets ONLY for types not already handled by dedicated handlers
            (CONTACT_MSG_RECV, CHANNEL_MSG_RECV, ADVERTISEMENT, etc.)
+
+        ``heard``: when the packet was heard, when that is not this moment (a
+        feeder passes a packet on a second or two after its radio heard it).
         """
-        payload = event.payload
+        stamp = (heard or datetime.now()).isoformat()
         payload_type = payload.get("payload_typename", "") or str(payload.get("payload_type", ""))
         snr = payload.get("snr")
         rssi = payload.get("rssi")
@@ -1581,7 +1586,7 @@ class MeshCoreBackend(MeshBackend):
                 "pub_key_prefix": prefix,
                 "adv_name": adv_name,
                 "_full_pub_key": adv_key,
-                "last_seen": datetime.now().isoformat(),
+                "last_seen": stamp,
             }
             # Store signal data and position from RX_LOG_DATA
             if snr is not None:
@@ -1653,7 +1658,7 @@ class MeshCoreBackend(MeshBackend):
                 enriched["adv_lon"] = contact["adv_lon"]
 
         packet = UnifiedPacket(
-            timestamp=datetime.now().isoformat(),
+            timestamp=stamp,
             from_id=f"mc:{from_prefix}",
             to_id="broadcast",
             from_name=from_name,

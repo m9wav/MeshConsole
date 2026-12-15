@@ -55,6 +55,7 @@ from meshconsole.meshcore_channels import (
     MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret, group_channel_hash,
     group_sender)
 from meshconsole.models import BackendType
+from meshconsole.backend.feeder import MAX_BATCH_NAME, MAX_FRAMES_PER_POST, FeederNotRunning
 from meshconsole.backbone import Backbone
 from meshconsole.path_solver import MAX_PATH_BYTES, STATION, PathSolver, _km, is_travelled, path_hash_size, split_path
 from meshconsole.placement import place, usable
@@ -102,7 +103,15 @@ _SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 _ALWAYS_OPEN = frozenset({
     'index', 'static', 'static_versioned', 'pwa_manifest', 'pwa_icon', 'pwa_service_worker',
     'login', 'logout', 'auth_status', 'auth_setup', 'api_health',
+    # A feeder is let in by its own key, not by a session.
+    'api_feeder',
 })
+
+# What one feeder may post in a minute.  A radio on one LoRa channel cannot
+# hear frames faster than they fit on the air, which is far below this; the
+# limits are there so that a key in the wrong hands cannot fill the database.
+FEEDER_POSTS_PER_MINUTE = 120
+FEEDER_FRAMES_PER_MINUTE = 300
 
 # The two routes that serve files from the static folder.
 _STATIC_ENDPOINTS = ('static', 'static_versioned')
@@ -312,19 +321,20 @@ class TokenBucket:
         self._lock = threading.Lock()
         self._buckets: 'dict[str, tuple[float, float]]' = {}
 
-    def take(self, key) -> int:
-        """Consume one token.  Returns 0 on success, else seconds to wait."""
+    def take(self, key, cost: float = 1.0) -> int:
+        """Consume ``cost`` tokens (one unless told).  Returns 0 on success,
+        else seconds to wait."""
         now = self._clock()
         with self._lock:
             if len(self._buckets) > 10000:
                 self._buckets.clear()
             tokens, stamp = self._buckets.get(key, (self.capacity, now))
             tokens = min(self.capacity, tokens + (now - stamp) * self.rate)
-            if tokens >= 1.0:
-                self._buckets[key] = (tokens - 1.0, now)
+            if tokens >= cost:
+                self._buckets[key] = (tokens - cost, now)
                 return 0
             self._buckets[key] = (tokens, now)
-            return max(1, int((1.0 - tokens) / self.rate) + 1)
+            return max(1, int((cost - tokens) / self.rate) + 1)
 
 
 # ── Password hashing ──────────────────────────────────────────────
@@ -1090,7 +1100,10 @@ def create_app(orchestrator):
         return value or None
 
     def json_body() -> dict:
-        data = request.get_json(silent=True)
+        try:
+            data = request.get_json(silent=True)
+        except RecursionError:           # brackets nested past any use
+            data = None
         if not isinstance(data, dict):
             raise BadRequest('Request body must be a JSON object')
         return data
@@ -1556,6 +1569,78 @@ def create_app(orchestrator):
         })
 
     # ── Health ────────────────────────────────────────────────
+
+    # ── Feeders: radios on other computers ────────────────────
+    feeder_bad_keys = AttemptLimiter(max_attempts=10, window_seconds=300)
+    feeder_posts = TokenBucket(capacity=FEEDER_POSTS_PER_MINUTE, per_seconds=60)
+    feeder_frames = TokenBucket(capacity=FEEDER_FRAMES_PER_MINUTE, per_seconds=60)
+
+    def _feeder_wait(wait, what):
+        resp = jsonify({'success': False, 'error': f'{what} — try again in {wait}s',
+                        'retry_after': wait})
+        resp.status_code = 429
+        resp.headers['Retry-After'] = str(wait)
+        return resp
+
+    @app.route('/api/feeder', methods=['POST'])
+    def api_feeder():
+        """What a radio on another computer has heard (``meshconsole feeder``).
+
+        ``Authorization: Bearer <that feeder's key>``, the header every POST
+        here carries (``X-Requested-With: MeshConsole``) and a JSON body
+        ``{"frames": [{"raw": hex, "snr": dB, "rssi": dBm, "age": seconds}]}``;
+        no frames at all is a heartbeat.  ``"batch"``, optional, names the
+        frames of this post: a post whose answer was lost is sent again under
+        the same name and is not filed twice.  There is no such address
+        unless the station has feeders set up.
+        """
+        feeders = [b for b in orchestrator.backends if getattr(b, 'is_feeder', False)]
+        if not feeders:
+            return jsonify({'success': False, 'error': 'Not found'}), 404
+        given = request.headers.get('Authorization', '')
+        key = given[7:].strip() if given[:7].lower() == 'bearer ' else ''
+        feeder = None
+        for b in feeders:       # each is tried, found or not: the time taken tells nothing
+            if b.key_matches(key) and feeder is None:
+                feeder = b
+        if feeder is None:
+            # Only a caller without a key is ever turned away for guessing: a
+            # feeder with its key is never held up by somebody else's guesses,
+            # whoever it shares an address with.
+            ip = client_ip()
+            wait = feeder_bad_keys.retry_after(ip)
+            if wait:
+                return _feeder_wait(wait, 'Too many posts with a key that is not known')
+            feeder_bad_keys.record(ip)
+            return jsonify({'success': False, 'error': 'Feeder key not known'}), 401
+
+        body = json_body()
+        frames = body.get('frames', [])
+        if not isinstance(frames, list):
+            raise BadRequest("'frames' must be a list")
+        if len(frames) > MAX_FRAMES_PER_POST:
+            raise BadRequest(f'Too many frames in one post (the limit is {MAX_FRAMES_PER_POST})')
+        batch = body.get('batch')
+        if batch is not None and not (isinstance(batch, str) and 0 < len(batch) <= MAX_BATCH_NAME):
+            raise BadRequest(f"'batch' is a name of at most {MAX_BATCH_NAME} characters")
+        wait = feeder_posts.take(feeder.device_id)
+        if not wait and frames:
+            wait = feeder_frames.take(feeder.device_id, len(frames))
+        if wait:
+            return _feeder_wait(wait, 'This feeder is posting more than a radio can hear')
+        try:
+            taken = feeder.ingest(frames, batch=batch)
+        except FeederNotRunning:
+            # The station is still starting: the feeder keeps its frames and
+            # asks again.
+            resp = jsonify({'success': False, 'error': 'The station is starting — try again shortly',
+                            'retry_after': 5})
+            resp.status_code = 503
+            resp.headers['Retry-After'] = '5'
+            return resp
+        except Exception as e:
+            return server_error('Taking the feeder post', e)
+        return jsonify({'success': True, **taken})
 
     @app.route('/api/health')
     def api_health():

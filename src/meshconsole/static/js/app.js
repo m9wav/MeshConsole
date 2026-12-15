@@ -157,14 +157,15 @@ function renderDevices(devices) {
     setHTML(el, html`${devices.map((d) => {
         const mc = d.type === 'meshcore';
         const kind = mc ? 'MC' : d.type === 'meshtastic' ? 'MT' : (d.type || '?');
-        const full = mc ? 'MeshCore' : d.type === 'meshtastic' ? 'Meshtastic' : 'Radio';
+        const full = (mc ? 'MeshCore' : d.type === 'meshtastic' ? 'Meshtastic' : 'Radio') + (d.feeder ? ' feeder' : '');
         const name = deviceLabel(d, { bare: true });
         // connected | reconnecting (configured, link down, supervisor retrying) | down (never seen)
-        const state = d.connected ? 'connected' : (d.local_node_id || name) ? 'reconnecting' : 'down';
-        const stateText = { connected: 'connected', reconnecting: 'not connected — retrying', down: 'not connected' }[state];
+        // | idle (a feeder that is not posting: a radio on another computer, nothing here to retry)
+        const state = d.connected ? 'connected' : d.feeder ? 'idle' : (d.local_node_id || name) ? 'reconnecting' : 'down';
+        const stateText = { connected: 'connected', reconnecting: 'not connected — retrying', down: 'not connected', idle: 'not posting' }[state];
         const tip = `${full}${name ? ` · ${name}` : ''} · ${stateText}`;
         return html`<span class="device-pill" data-backend="${d.type}" data-connected="${d.connected ? 'true' : 'false'}" data-state="${state}" data-tip="${tip}">
-            <span class="dot ${state === 'connected' ? 'dot-ok' : state === 'reconnecting' ? 'dot-warn dot-pulse' : 'dot-bad'}"></span><span class="kind">${kind}</span>${
+            <span class="dot ${state === 'connected' ? 'dot-ok' : state === 'reconnecting' ? 'dot-warn dot-pulse' : state === 'idle' ? '' : 'dot-bad'}"></span><span class="kind">${kind}</span>${
             name ? html`<span class="label truncate">${name}</span>` : html`<span class="label">${state === 'connected' ? full : 'offline'}</span>`}
             <span class="sr-only">${stateText}</span></span>`;
     })}`);

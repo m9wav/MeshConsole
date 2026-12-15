@@ -245,6 +245,10 @@ class MeshtasticTool:
         # ── Backends ─────────────────────────────────────────────
         self.backends: list[MeshBackend] = []
         self.backend_mode = self.settings.backend_mode
+        if self.backend_mode == 'feeders':
+            # No radio of its own: what it hears comes from feeders, and
+            # those are MeshCore radios.
+            self.backend_mode = 'meshcore'
         self._device_source = self.settings.device_config_source()
         self._auto_mode = self._device_source == 'auto'
         # (config dict, backend) for every explicitly configured device
@@ -310,7 +314,9 @@ class MeshtasticTool:
                     cfg['connection_type'] = self.connection_type
                     cfg['ip'] = self.device_ip
                     cfg['serial_port'] = self.serial_port or ''
-        return configs
+        # Radios on other computers, when the station takes them: these are
+        # added to whatever radios it has of its own, however those are found.
+        return configs + self.settings.get_feeder_configs()
 
     def _wire_backend(self, backend: MeshBackend) -> None:
         backend.on_packet_received(self._make_packet_handler(backend))
@@ -328,6 +334,12 @@ class MeshtasticTool:
         if not backends:
             return None
         backend = backends[0]
+        if backend.is_feeder and any(
+                getattr(b, 'is_feeder', False) and b.same_key_as(backend) for b in self.backends):
+            # A key names one radio: with two the same, the second could
+            # never be told from the first.
+            logger.error(f"Skipping device — {backend.device_id}: another feeder has the same key")
+            return None
         self._wire_backend(backend)
         self.backends.append(backend)
         self._configured.append((cfg, backend))
@@ -671,7 +683,9 @@ class MeshtasticTool:
         retries it with debounce and back-off.  Returns the number of
         connected backends.
         """
-        for b in list(self.backends):
+        # Feeders first: one is ready the moment it is started, and a radio
+        # that takes its time to answer must not keep a feeder's posts waiting.
+        for b in sorted(self.backends, key=lambda b: not getattr(b, 'is_feeder', False)):
             if b.is_connected:
                 continue
             try:
@@ -1102,7 +1116,8 @@ class MeshtasticTool:
         """
         if device_id:
             b = self._backend_by_device_id(device_id)
-            if capability and not hasattr(b, capability):
+            if (capability and not hasattr(b, capability)) or (
+                    not capability and not getattr(b, 'can_transmit', True)):
                 raise MeshtasticToolError(
                     f"Device {device_id} does not support this operation")
             if not b.is_connected:
@@ -1115,7 +1130,8 @@ class MeshtasticTool:
         else:
             want = (BackendType.MESHCORE if str(destination_id).startswith('mc:')
                     else BackendType.MESHTASTIC)
-            candidates = [b for b in self.backends if b.backend_type == want]
+            candidates = [b for b in self.backends
+                          if b.backend_type == want and getattr(b, 'can_transmit', True)]
             kind = want.value
         for b in candidates:
             if b.is_connected:
@@ -1167,7 +1183,8 @@ class MeshtasticTool:
         """Return a list of connected MeshCore backends (for UI device picker)."""
         devices = []
         for b in self.backends:
-            if b.backend_type == BackendType.MESHCORE and b.is_connected:
+            if (b.backend_type == BackendType.MESHCORE and b.is_connected
+                    and getattr(b, 'can_transmit', True)):
                 devices.append({
                     'device_id': b.device_id,
                     'device_name': self._radio_label(b) or b.device_id,
@@ -1184,7 +1201,8 @@ class MeshtasticTool:
         """
         backend = None
         for b in self.backends:
-            if b.backend_type == BackendType.MESHCORE and b.is_connected:
+            if (b.backend_type == BackendType.MESHCORE and b.is_connected
+                    and getattr(b, 'can_transmit', True)):
                 if device_id is None or b.device_id == device_id:
                     backend = b
                     break
@@ -1581,6 +1599,8 @@ class MeshtasticTool:
             device_name = self._radio_label(b)
             if device_name:
                 entry['device_name'] = device_name
+            if getattr(b, 'is_feeder', False):
+                entry['feeder'] = True
             status_list.append(entry)
         return status_list
 
@@ -1606,6 +1626,8 @@ class MeshtasticTool:
                 'connected': bool(b.is_connected),
                 'name': self._radio_label(b) or b.device_id,
             }
+            if getattr(b, 'is_feeder', False):
+                entry['feeder'] = b.status()
             try:
                 st = self.supervisor.state_of(b)
                 if st.get('down'):
@@ -1617,9 +1639,12 @@ class MeshtasticTool:
                 pass
             backends.append(entry)
 
+        # A feeder is another computer's to keep running: one that is not
+        # posting is shown as such, and the station is no worse for it.
+        own = [e for e in backends if 'feeder' not in e]
         if not backends:
             status = 'no_devices'
-        elif all(e['connected'] for e in backends):
+        elif all(e['connected'] for e in own):
             status = 'ok'
         else:
             status = 'degraded'
@@ -1654,6 +1679,8 @@ class MeshtasticTool:
                 'local_node_id': b.local_node_id,
                 'stats': {},
             }
+            if getattr(b, 'is_feeder', False):
+                entry['feeder'] = b.status()
             try:
                 if b.is_connected and hasattr(b, 'get_device_stats'):
                     entry['stats'] = b.get_device_stats()
