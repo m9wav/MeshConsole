@@ -31,12 +31,19 @@ read this way -- the secret is not guessable -- so only their *activity* (the
 channel hash, timing and volume) is ever visible.  This module never attempts to
 break such a channel.
 
+One channel is keyed neither by a name nor by a secret anyone chose: MeshCore's
+standing **public** channel, whose key is a fixed value shipped in every radio
+and published with the protocol.  It is matched by that known key rather than by
+hashing a name, so overheard public chat reads like any hashtag channel; this is
+the one fixed-key channel built in (see :data:`FIXED_CHANNELS`).
+
 Author: M9WAV
 License: MIT
 """
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -73,6 +80,16 @@ CLOCK_AHEAD_ALLOWED = 366 * 86400        # a badly set clock is still a real sen
 # case-sensitive and the '#' is part of the name; every one is also matched
 # under its other capitalisations.  Operators add their own in configuration.
 CURATED_NAMES: tuple[str, ...] = builtin_names()
+
+# MeshCore's standing public channel.  Its key is a fixed, openly published
+# value (base64 "izOH6cXN6mrJ5e26oRXNcg==") that ships in every radio, not a
+# secret derived from a name, so it is matched by the key itself.  Overheard
+# traffic on it is public by design; reading it is no more a bypass than reading
+# a hashtag channel whose name is published.  A fixed-key channel is a
+# (display name, 16-byte key) pair; this is the only one built in.
+PUBLIC_CHANNEL_NAME = "Public"
+PUBLIC_CHANNEL_KEY = base64.b64decode("izOH6cXN6mrJ5e26oRXNcg==")
+FIXED_CHANNELS: tuple[tuple[str, bytes], ...] = ((PUBLIC_CHANNEL_NAME, PUBLIC_CHANNEL_KEY),)
 
 
 def derive_secret(name: str) -> bytes:
@@ -277,10 +294,15 @@ class ChannelBook:
     variants; membership (``in``) and lookup include the variants."""
 
     def __init__(self, extra: Iterable[str] = (), curated: Iterable[str] = CURATED_NAMES,
-                 exclude: Iterable[str] = (), remembered: Iterable[str] = ()):
+                 exclude: Iterable[str] = (), remembered: Iterable[str] = (),
+                 fixed: Iterable[tuple[str, bytes]] = FIXED_CHANNELS):
         self._lock = threading.Lock()
         # Excluding a name drops it under every capitalisation.
         self._excluded: set[str] = {e.strip().lower() for e in exclude if (e or "").strip()}
+        # Channels matched by a known key rather than by hashing a name, e.g.
+        # MeshCore's standing public channel.  Indexed last and rebuilt with the
+        # rest; an operator can still exclude one by its display name.
+        self._fixed: list[tuple[str, bytes]] = [(n, bytes(k)) for n, k in fixed]
         self._given: list[str] = []                # built-in and operator names
         self._learned: dict[str, None] = {}        # names heard in chat, oldest first
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
@@ -297,6 +319,7 @@ class ChannelBook:
             if (mentioned_channels(name) == [name] and name not in self._forms
                     and self._index(name, self._by_hash, self._names, self._forms)):
                 self._learned[name] = None
+        self._index_fixed(self._by_hash, self._names, self._forms)
 
     def _index(self, name: str, by_hash: dict, names: set, forms: set) -> bool:
         if not name or name in names or name.lower() in self._excluded:
@@ -309,6 +332,17 @@ class ChannelBook:
             secret = derive_secret(form)
             by_hash.setdefault(derive_hash(secret), []).append((form, secret))
         return True
+
+    def _index_fixed(self, by_hash: dict, names: set, forms: set) -> None:
+        """Index the fixed-key channels under their key's hash byte.  The key is
+        used as given -- no name hashing, no case variants -- and a display name
+        the operator excluded is left out."""
+        for name, key in self._fixed:
+            if not name or name in names or name.lower() in self._excluded:
+                continue
+            names.add(name)
+            forms.add(name)
+            by_hash.setdefault(derive_hash(key), []).append((name, key))
 
     def add(self, name: str) -> None:
         name = (name or "").strip()
@@ -349,6 +383,7 @@ class ChannelBook:
         forms: set[str] = set()
         for name in self._given + list(self._learned):
             self._index(name, by_hash, names, forms)
+        self._index_fixed(by_hash, names, forms)
         self._by_hash, self._names, self._forms = by_hash, names, forms
 
     def learned(self) -> list[str]:

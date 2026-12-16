@@ -58,7 +58,7 @@ class TestChannelBook:
         assert book.candidates(mc.channel_hash_for("#MyVillageNet"))
 
     def test_blank_and_duplicate_names_are_ignored(self):
-        book = mc.ChannelBook(extra=["", "  ", "#Devon"], curated=["#Devon"])
+        book = mc.ChannelBook(extra=["", "  ", "#Devon"], curated=["#Devon"], fixed=[])
         assert book.names() == ["#Devon"]
 
     def test_exclude_drops_a_name_from_curated_or_extra(self):
@@ -95,7 +95,7 @@ class TestChannelBook:
     def test_case_variants_are_recognised(self):
         # Seeded with one capitalisation; a radio running another is still read,
         # and the name reported back is the casing that was actually on air.
-        book = mc.ChannelBook(curated=["#Devon"])
+        book = mc.ChannelBook(curated=["#Devon"], fixed=[])
         assert mc.decode_group(craft("#devon", "lower"), book)["channel_name"] == "#devon"
         assert mc.decode_group(craft("#DEVON", "upper"), book)["channel_name"] == "#DEVON"
         assert "#devon" in book and "#DEVON" in book
@@ -116,6 +116,71 @@ class TestChannelBook:
         assert mc.decode_group(craft("#west country", "hi"), book)["channel_name"] == "#west country"
         hyphen = mc.ChannelBook(extra=["#st-austell"])
         assert mc.decode_group(craft("#St-Austell", "hi"), hyphen)["channel_name"] == "#St-Austell"
+
+
+def craft_public(text, timestamp=1796750000, flags=0):
+    """A group packet on MeshCore's standing public channel, which is keyed by a
+    fixed value rather than by hashing a name."""
+    key = mc.PUBLIC_CHANNEL_KEY
+    plain = timestamp.to_bytes(4, "little") + bytes([flags]) + text.encode("utf-8")
+    plain += b"\0" * ((-len(plain)) % 16)
+    cipher = AES.new(key, AES.MODE_ECB).encrypt(plain)
+    h = HMAC.new(key, digestmod=SHA256)
+    h.update(cipher)
+    return bytes.fromhex(sha256(key).hexdigest()[:2]) + h.digest()[:2] + cipher
+
+
+class TestPublicChannel:
+    """MeshCore's public channel is matched by its fixed, published key, so
+    overheard public chat reads like a hashtag channel without hashing a name."""
+
+    def test_public_key_is_the_published_constant(self):
+        import base64
+        assert mc.PUBLIC_CHANNEL_KEY == base64.b64decode("izOH6cXN6mrJ5e26oRXNcg==")
+        assert len(mc.PUBLIC_CHANNEL_KEY) == 16
+
+    def test_public_is_indexed_under_its_keys_hash_not_its_name(self):
+        book = mc.ChannelBook()
+        key_hash = mc.derive_hash(mc.PUBLIC_CHANNEL_KEY)
+        assert any(name == "Public" for name, _ in book.candidates(key_hash))
+        # it is keyed by the fixed key, not by hashing the word "Public"
+        assert key_hash != mc.channel_hash_for("Public")
+        assert "Public" in book and "Public" in book.names()
+
+    def test_overheard_public_chat_is_read(self):
+        book = mc.ChannelBook()
+        got = mc.decode_group(craft_public("Ana: morning all"), book, text_only=True)
+        assert got["channel_name"] == "Public"
+        assert got["text"] == "Ana: morning all"
+        assert got["is_text"]
+
+    def test_public_sits_alongside_hashtag_names_on_the_same_hash_byte(self):
+        # The public key's hash byte is also reachable by hashtag names; both are
+        # tried and the MAC tells them apart, so neither masks the other.
+        book = mc.ChannelBook(extra=["#eastanglia"])
+        key_hash = mc.derive_hash(mc.PUBLIC_CHANNEL_KEY)
+        names = {name for name, _ in book.candidates(key_hash)}
+        assert "Public" in names
+        assert mc.decode_group(craft_public("x: hi"), book)["channel_name"] == "Public"
+
+    def test_a_stranger_packet_is_not_labelled_public(self):
+        # A random packet on the public hash byte that is not public traffic must
+        # not be read as Public: the MAC and the believable-time check both guard.
+        book = mc.ChannelBook()
+        key_hash = mc.derive_hash(mc.PUBLIC_CHANNEL_KEY)
+        junk = bytes.fromhex(key_hash) + b"\x00\x00" + b"\x11" * 32
+        assert mc.decode_group(junk, book) is None
+
+    def test_operator_can_exclude_public(self):
+        book = mc.ChannelBook(exclude=["Public"])
+        assert "Public" not in book
+        assert "Public" not in book.names()
+        assert mc.decode_group(craft_public("x: hi"), book) is None
+
+    def test_a_book_can_be_built_with_no_fixed_channels(self):
+        book = mc.ChannelBook(fixed=[])
+        assert "Public" not in book
+        assert mc.decode_group(craft_public("x: hi"), book) is None
 
 
 class TestDecode:

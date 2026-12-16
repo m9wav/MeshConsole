@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.26.0 (2026-12-16)
+
+### Added
+
+- **The public channel is read.** MeshCore ships a standing public channel whose key is a fixed, published value rather than one derived from a name, so the station could see its activity but not name or read it. That key is now built in: overheard public chat is recognised as "Public" and read like any hashtag channel, and the same twice-over check guards it (the MAC must match and the plaintext must carry a believable send time), so a stranger's packet on the same hash byte is never mislabelled. An operator can leave it out by excluding `Public`.
+
 ## 4.25.0 (2026-12-16)
 
 ### Added
