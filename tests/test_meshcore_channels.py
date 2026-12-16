@@ -359,3 +359,49 @@ class TestGroupSender:
         from meshconsole.meshcore_channels import group_sender
         for text in ('', None, 'no sender here', ': nobody', 'http://example.org', 'x' * 33 + ': too long for a name'):
             assert group_sender(text) == ''
+
+
+class TestChannelDirectory:
+    """Channel names pulled from a directory feed, parsed then tried like any
+    other candidate: a name only makes a channel readable, its own traffic still
+    has to confirm it, and an excluded name stays out."""
+
+    def test_plain_text_feed_one_name_per_line(self):
+        body = "# a comment line\n#devon\n#cornwall\n\n#devon\nnot-a-name\n#has space\n"
+        assert mc.parse_directory_names(body) == ["#devon", "#cornwall"]
+
+    def test_json_object_feed(self):
+        body = ('{"confirmed":[{"name":"#devon","hash":"64"},{"name":"#kent"}],'
+                '"candidates":["#surrey"],"generated":"now"}')
+        assert mc.parse_directory_names(body) == ["#devon", "#kent", "#surrey"]
+
+    def test_json_bare_list_of_strings_or_objects(self):
+        assert mc.parse_directory_names('["#devon", {"name":"#kent"}, "nope", "#a b"]') == ["#devon", "#kent"]
+
+    def test_names_are_deduped_and_capped(self):
+        names = mc.parse_directory_names("\n".join(f"#ch{i}" for i in range(mc.MAX_DIRECTORY + 50)))
+        assert len(names) == mc.MAX_DIRECTORY
+        assert mc.parse_directory_names("#devon\n#devon\n#Devon") == ["#devon", "#Devon"]
+
+    def test_rubbish_feeds_yield_nothing(self):
+        for body in ("", "   ", "{bad json", "<html>no</html>", "[]", "{}", "just words\nmore words"):
+            assert mc.parse_directory_names(body) == []
+
+    def test_fetch_rejects_non_http_scheme(self):
+        with pytest.raises(ValueError):
+            mc.fetch_directory_names("file:///etc/passwd")
+
+    def test_directory_names_recognise_a_channel(self):
+        book = mc.ChannelBook(extra=(), curated=())
+        assert mc.decode_group(craft("#devon", "hi"), book) is None    # not known yet
+        for name in mc.parse_directory_names('{"confirmed":[{"name":"#devon"}]}'):
+            book.add(name)
+        assert "#devon" in book
+        assert mc.decode_group(craft("#devon", "hi"), book)["text"] == "hi"
+
+    def test_an_excluded_name_from_the_directory_stays_out(self):
+        book = mc.ChannelBook(extra=(), curated=(), exclude=["#secret"])
+        for name in mc.parse_directory_names("#secret\n#devon"):
+            book.add(name)
+        assert "#secret" not in book and "#devon" in book
+        assert mc.decode_group(craft("#secret", "hi"), book) is None

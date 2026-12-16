@@ -52,8 +52,8 @@ from meshconsole.database import (
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
-    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret, group_channel_hash,
-    group_sender)
+    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret,
+    fetch_directory_names, group_channel_hash, group_sender)
 from meshconsole.models import BackendType
 from meshconsole.backend.feeder import MAX_BATCH_NAME, MAX_FRAMES_PER_POST, FeederNotRunning
 from meshconsole.backbone import Backbone
@@ -778,6 +778,40 @@ def create_app(orchestrator):
 
     if learn_names and isinstance(getattr(orchestrator, 'packet_listeners', None), list):
         orchestrator.packet_listeners.append(learn_from_arrival)
+
+    # ── Channel directory ─────────────────────────────────────
+    # Names pulled from a directory URL the operator trusts and tried against
+    # overheard traffic, in addition to the built-in list and names learned from
+    # chat.  Read-only and additive: a name only makes a channel readable, its
+    # own traffic still has to confirm it, and excluded names stay out.
+    directory_urls = [u.strip() for u in cfg('Channels', 'directory_url', '').replace('\n', ',').split(',') if u.strip()]
+    directory_hours = max(1, cfg_int('Channels', 'directory_refresh_hours', 24))
+
+    def refresh_channel_directory():
+        total = 0
+        for url in directory_urls:
+            try:
+                names = fetch_directory_names(url)
+            except Exception as e:
+                logger.info(f"Channel directory {url}: could not read ({e})")
+                continue
+            before = len(channel_book)
+            for name in names:
+                channel_book.add(name)
+            added = len(channel_book) - before
+            total += max(0, added)
+            logger.info(f"Channel directory {url}: {len(names)} names, {added} new")
+        return total
+
+    if directory_urls:
+        def _channel_directory_loop():
+            while True:
+                try:
+                    refresh_channel_directory()
+                except Exception as e:
+                    logger.info(f"Channel directory refresh failed: {e}")
+                time.sleep(directory_hours * 3600)
+        threading.Thread(target=_channel_directory_loop, name='channel-directory', daemon=True).start()
 
     app.config.update(
         SESSION_COOKIE_NAME='meshconsole_session',

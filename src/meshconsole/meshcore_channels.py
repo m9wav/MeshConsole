@@ -38,11 +38,13 @@ License: MIT
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import re
 import threading
 import time
 import unicodedata
+import urllib.request
 from hashlib import sha256
 from typing import Iterable
 
@@ -168,6 +170,83 @@ def mentioned_channels(text: str) -> list[str]:
         if len(word) >= 2 and any(c.isalpha() for c in word):
             found.append("#" + word)
     return found
+
+
+MAX_DIRECTORY = 4000     # most names taken from a directory feed in one fetch
+
+
+def _directory_name(value) -> str | None:
+    """One channel name from a feed entry -- a string, or an object with a
+    ``name`` -- kept only if it looks like a channel name."""
+    name = value.get("name") if isinstance(value, dict) else value
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if name.startswith("#") and " " not in name and 1 < len(name) <= 64:
+        return name
+    return None
+
+
+def _dedupe(names: list[str]) -> list[str]:
+    seen, out = set(), []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def parse_directory_names(body: str) -> list[str]:
+    """The channel names in a directory feed, whether JSON or plain text.
+
+    JSON: names come from a top-level list, or from the ``confirmed``,
+    ``candidates``, ``names`` or ``channels`` lists of an object; each entry is a
+    name or an object with a ``name``.  Text: one name per line, ``# `` comment
+    lines ignored.  Only ``#`` names are kept, deduplicated and capped.  The feed
+    is data: a name only ever makes a channel readable, and its own traffic still
+    has to confirm it, so a bad or hostile feed can mislabel nothing."""
+    body = (body or "").strip()
+    found: list[str] = []
+    if body[:1] in "[{":
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if data is not None:
+            lists = []
+            if isinstance(data, list):
+                lists.append(data)
+            elif isinstance(data, dict):
+                for key in ("confirmed", "candidates", "names", "channels"):
+                    if isinstance(data.get(key), list):
+                        lists.append(data[key])
+            for items in lists:
+                for item in items:
+                    name = _directory_name(item)
+                    if name:
+                        found.append(name)
+            return _dedupe(found)[:MAX_DIRECTORY]
+    for line in body.splitlines():
+        s = line.strip()
+        if not s or s.startswith("# "):
+            continue
+        name = _directory_name(s)
+        if name:
+            found.append(name)
+    return _dedupe(found)[:MAX_DIRECTORY]
+
+
+def fetch_directory_names(url: str, timeout: float = 15, max_bytes: int = 2_000_000) -> list[str]:
+    """Fetch a channel directory URL and return its channel names.  http(s) only,
+    read-only, size-capped.  Raises on a bad scheme or a network error."""
+    from urllib.parse import urlparse
+
+    if urlparse(url).scheme not in ("http", "https"):
+        raise ValueError("directory URL must be http or https")
+    req = urllib.request.Request(url, headers={"User-Agent": "MeshConsole-ChannelDirectory"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        body = response.read(max_bytes).decode("utf-8", "replace")
+    return parse_directory_names(body)
 
 
 class ChannelBook:

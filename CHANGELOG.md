@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.24.0 (2026-12-16)
+
+### Added
+
+- **A channel directory URL.** `[Channels] directory_url` lets a station pull channel names from a URL you trust and try them against overheard traffic, in addition to the built-in list and the names learned from chat. The URL may return plain text (one `#name` per line) or JSON (names under `confirmed`, `candidates` or `names`, or a bare list); names are fetched in the background and refreshed every `directory_refresh_hours` (default 24). Excluded names stay excluded, and as ever a channel is only listed once its own traffic confirms the name, so the feed is treated purely as data.
+
 ## 4.23.0 (2026-12-16)
 
 ### Changed
