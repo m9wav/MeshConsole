@@ -662,6 +662,17 @@ const view = {
             ctx.store.subscribe('devices', renderNetOptions),
             ctx.store.subscribe('nodesVersion', debounce(() => { vlist.invalidate(); renderFilterUI(); }, 200)),
             ctx.store.subscribe('prefs', () => vlist.invalidate()),
+            // Signing out — or a session expiring — must not leave private
+            // messages on screen. Drop what is held, clear the grid, close any
+            // open drawer, and refetch: the server sends no DMs to a signed-out
+            // client, so the reset repopulates with public rows only.
+            ctx.store.subscribe('auth', (a) => {
+                if (a && a.authenticated) return;
+                pending = [];
+                setRows([]);
+                ctx.closeDrawer();
+                refreshHead({ reset: true });
+            }),
         ];
 
         const onScroll = () => {

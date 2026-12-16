@@ -13,6 +13,7 @@ import { throttleMax } from './dom.js';
 
 const POLL_MS = 5000;
 const GRACE_MS = 5000;
+const RETRY_MS = 15000;   // how long before we reopen a stream that was refused on reconnect
 
 let es = null;
 let pollTimer = 0;
@@ -81,8 +82,22 @@ function open() {
         tick();
     };
     es.onerror = () => {
-        // EventSource retries on its own. Only escalate if it stays down.
-        if (graceTimer || pollTimer) return;
+        // EventSource retries a dropped connection on its own. But a *refused*
+        // reconnect — a non-200 answer, e.g. the server's 503 at the per-address
+        // cap or a 502 while it restarts — closes the EventSource for good, and
+        // nothing below would reopen it: the page would poll every 5 s for ever.
+        if (graceTimer) return;
+        if (pollTimer) {
+            // Already escalated to polling. If the stream is closed for good,
+            // reopen it ourselves after a wait; a stream merely retrying is left be.
+            if (es && es.readyState === EventSource.CLOSED) {
+                graceTimer = setTimeout(() => {
+                    graceTimer = 0;
+                    if (enabled && !document.hidden) open();
+                }, RETRY_MS);
+            }
+            return;
+        }
         graceTimer = setTimeout(() => {
             graceTimer = 0;
             if (!enabled || document.hidden) return;

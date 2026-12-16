@@ -59,27 +59,40 @@ async function request(method, path, opts = {}) {
         init.body = JSON.stringify(body ?? {});
     }
 
+    const cleanup = () => {
+        clearTimeout(timer);
+        if (stream && streams.get(stream) === ctrl) streams.delete(stream);
+    };
+
     let res;
     try {
         res = await fetch(buildUrl(path, params), init);
     } catch (err) {
+        cleanup();
         if (timedOut) throw new ApiError('The server took too long to respond.', 0, null);
         if (isAbort(err)) throw err;
         throw new ApiError('Cannot reach the MeshConsole server.', 0, null);
-    } finally {
-        clearTimeout(timer);
-        if (stream && streams.get(stream) === ctrl) streams.delete(stream);
     }
 
+    // Keep the timeout (and the stream registration) running until the body has
+    // been read. A connection that stalls *after* the headers arrive would
+    // otherwise hang the read for ever, freezing the view's refresh loop.
     let data = null;
-    const type = res.headers.get('content-type') || '';
-    if (opts.blob && res.ok) {
-        return { blob: await res.blob(), type, filename: filenameFrom(res.headers.get('content-disposition')) };
-    }
-    if (type.includes('application/json')) {
-        try { data = await res.json(); } catch (e) { data = null; }
-    } else if (opts.text) {
-        data = await res.text();
+    try {
+        const type = res.headers.get('content-type') || '';
+        if (opts.blob && res.ok) {
+            return { blob: await res.blob(), type, filename: filenameFrom(res.headers.get('content-disposition')) };
+        }
+        if (type.includes('application/json')) {
+            try { data = await res.json(); } catch (e) { if (timedOut || isAbort(e)) throw e; data = null; }
+        } else if (opts.text) {
+            data = await res.text();
+        }
+    } catch (err) {
+        if (timedOut) throw new ApiError('The server took too long to respond.', 0, null);
+        throw err;                                  // an external abort still propagates as an abort
+    } finally {
+        cleanup();
     }
 
     if (!res.ok) {
