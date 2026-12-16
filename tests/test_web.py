@@ -2407,6 +2407,21 @@ def _craft_group(name, text, timestamp=1796750000, flags=0):
     return (bytes.fromhex(sha256(secret).hexdigest()[:2]) + h.digest()[:2] + cipher).hex()
 
 
+def _craft_public(text, timestamp=1796750000, flags=0):
+    """An overheard packet on MeshCore's standing public channel, which is keyed
+    by a fixed published value rather than by hashing a name."""
+    from hashlib import sha256
+    from Crypto.Cipher import AES
+    from Crypto.Hash import HMAC, SHA256
+    from meshconsole.meshcore_channels import PUBLIC_CHANNEL_KEY
+    key = PUBLIC_CHANNEL_KEY
+    plain = timestamp.to_bytes(4, 'little') + bytes([flags]) + text.encode('utf-8')
+    plain += b'\0' * ((-len(plain)) % 16)
+    cipher = AES.new(key, AES.MODE_ECB).encrypt(plain)
+    h = HMAC.new(key, digestmod=SHA256); h.update(cipher)
+    return (bytes.fromhex(sha256(key).hexdigest()[:2]) + h.digest()[:2] + cipher).hex()
+
+
 class TestSamePacket:
     """Every row of one packet comes back with the same ``packet_key``."""
 
@@ -2547,6 +2562,30 @@ class TestOverheardChannels:
         assert [(c['name'], c['messages']) for c in body['recognised']] == [('#our-village', 1)]
         thread = client.get('/channel-messages/%23our-village?backend=meshcore').get_json()
         assert [m['message'] for m in thread['messages']] == ['M0ABC: evening']
+
+    def test_the_public_channel_is_recognised_when_a_radio_is_not_on_it(self, tmp_db):
+        # Overheard public chat reads under the fixed public key, so it is named
+        # "Public" like any recognised channel when no radio of ours is on it.
+        now = int(time.time())
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_public('Ana: morning', now), minutes_ago=2))
+        _, _, client = make(tmp_db)
+        body = client.get('/overheard-channels').get_json()
+        pub = [c for c in body['recognised'] if c['name'] == 'Public']
+        assert pub and pub[0]['messages'] == 1
+        assert [m['text'] for m in pub[0]['recent']] == ['Ana: morning']
+
+    def test_the_public_channel_a_radio_is_on_is_not_relisted_as_overheard(self, tmp_db):
+        # Regression: the public channel is keyed by a fixed value, not by hashing
+        # "Public".  When a radio is on it, the overheard copy must be suppressed
+        # by that key -- else the channel shows up twice, once as our own and once
+        # overheard, with the very same messages.
+        from meshconsole.meshcore_channels import PUBLIC_CHANNEL_KEY
+        now = int(time.time())
+        tmp_db.log_packet(_overheard('GRP_TXT', _craft_public('Ana: morning', now), minutes_ago=2))
+        orch, _, client = make(tmp_db)
+        orch.backends[1].channel_keys = lambda: {PUBLIC_CHANNEL_KEY}
+        body = client.get('/overheard-channels').get_json()
+        assert [c['name'] for c in body['recognised'] if c['name'] == 'Public'] == []
 
     def test_a_mention_alone_shows_nothing(self, tmp_db):
         # Only actual traffic is ever listed: a name being talked about is not

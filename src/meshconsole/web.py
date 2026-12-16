@@ -52,7 +52,7 @@ from meshconsole.database import (
 from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, TracerouteBusyError, UnknownDeviceError
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
-    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret,
+    MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash,
     directory_refresh_seconds, fetch_directory_names, group_channel_hash, group_sender)
 from meshconsole.models import BackendType
 from meshconsole.backend.feeder import MAX_BATCH_NAME, MAX_FRAMES_PER_POST, FeederNotRunning
@@ -3067,7 +3067,11 @@ def create_app(orchestrator):
                     if dec:
                         name = dec['channel_name']
                         if name not in is_own:
-                            is_own[name] = derive_secret(name) in own
+                            # The key the packet was read with, not the name's:
+                            # the public channel is keyed by a fixed value, so a
+                            # radio on it is matched by that key, not by hashing
+                            # "Public" (which would miss and list it twice).
+                            is_own[name] = dec['key'] in own
                         if is_own[name]:
                             # One of our own channels, heard by a radio that is
                             # not on it: the radio that is has stored it already.
@@ -3146,7 +3150,7 @@ def create_app(orchestrator):
                 payload = raw.get('pkt_payload')
                 dec = decode_group(payload, channel_book, text_only=True)
                 who = group_sender(dec.get('text') or '') if dec else ''
-                if not who or derive_secret(dec['channel_name']) in own or same_packet(payload, seen):
+                if not who or dec['key'] in own or same_packet(payload, seen):
                     continue
                 by_sender.setdefault(who, []).append(pk)
             for packets in by_sender.values():

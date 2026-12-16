@@ -154,6 +154,13 @@ class TestPublicChannel:
         assert got["text"] == "Ana: morning all"
         assert got["is_text"]
 
+    def test_decode_returns_the_key_it_read_with(self):
+        # The caller needs the actual key to tell whether a radio is on the
+        # channel: the fixed value for Public, the name's for a hashtag channel.
+        book = mc.ChannelBook()
+        assert mc.decode_group(craft_public("x: hi"), book)["key"] == mc.PUBLIC_CHANNEL_KEY
+        assert mc.decode_group(craft("#Devon", "net"), book)["key"] == mc.derive_secret("#Devon")
+
     def test_public_sits_alongside_hashtag_names_on_the_same_hash_byte(self):
         # The public key's hash byte is also reachable by hashtag names; both are
         # tried and the MAC tells them apart, so neither masks the other.

@@ -444,6 +444,7 @@ def decode_group(pkt_payload, book: ChannelBook, now: float | None = None,
         {
           "channel_name": "#devon",     # the confirmed name
           "channel_hash": "6c",         # the clear hash byte
+          "key":          b"...",       # the 16-byte key it was read with
           "timestamp":    1796750000,   # sender's time, from the plaintext
           "text":         "...",        # decoded UTF-8 (meaningful for GRP_TXT)
           "is_text":      True,         # whether the plaintext is a chat message
@@ -488,6 +489,10 @@ def decode_group(pkt_payload, book: ChannelBook, now: float | None = None,
         return {
             "channel_name": name,
             "channel_hash": hash_hex,
+            "key": secret,            # the key this channel is read with -- a fixed
+                                      # value for the public channel, otherwise the
+                                      # name's; use it, not derive_secret(name), to
+                                      # tell whether a radio is on the channel.
             "timestamp": timestamp,
             "text": text,
             "is_text": is_text,

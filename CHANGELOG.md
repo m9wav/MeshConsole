@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.26.1 (2026-12-16)
+
+### Fixed
+
+- **The public channel is no longer listed twice.** A radio that is on the public channel is matched by the channel's fixed key, not by hashing the name "Public", so its traffic is now correctly recognised as the station's own and left out of the overheard list. Before, the overheard view relisted it as a channel the station was not on, so the same public messages appeared both as the station's own and as overheard.
+
 ## 4.26.0 (2026-12-16)
 
 ### Added
