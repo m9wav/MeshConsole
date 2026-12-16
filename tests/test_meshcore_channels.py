@@ -478,6 +478,51 @@ class TestChannelDirectory:
         assert "#secret" not in book and "#devon" in book
         assert mc.decode_group(craft("#secret", "hi"), book) is None
 
+    def test_a_feed_replaces_its_own_names_rather_than_piling_up(self):
+        # Regression: names used to accumulate on every refresh, growing the book
+        # (and every decode's cost) without limit.  Each feed now keeps only its
+        # latest fetch.
+        book = mc.ChannelBook(extra=(), curated=(), fixed=[])
+        assert book.set_directory("u", ["#alpha", "#bravo"]) == 2
+        assert book.names() == ["#alpha", "#bravo"]
+        assert book.set_directory("u", ["#bravo", "#charlie"]) == 1   # only #charlie is new
+        assert "#alpha" not in book and book.names() == ["#bravo", "#charlie"]
+        # the same list again changes nothing and reports nothing new
+        assert book.set_directory("u", ["#bravo", "#charlie"]) == 0
+
+    def test_a_feed_stays_bounded_however_often_it_rotates(self):
+        book = mc.ChannelBook(extra=(), curated=(), fixed=[])
+        for run in range(24):
+            book.set_directory("u", [f"#ch{run}-{i}" for i in range(mc.MAX_DIRECTORY + 50)])
+        assert len(book) <= mc.MAX_DIRECTORY        # not 24 × that
+
+    def test_feeds_are_independent(self):
+        book = mc.ChannelBook(extra=(), curated=(), fixed=[])
+        book.set_directory("u", ["#one"])
+        book.set_directory("v", ["#two"])
+        assert set(book.names()) == {"#one", "#two"}
+        book.set_directory("u", ["#three"])                           # replacing u leaves v alone
+        assert set(book.names()) == {"#three", "#two"}
+
+    def test_a_directory_excludes_and_markup_still_apply_to_set_directory(self):
+        book = mc.ChannelBook(extra=(), curated=(), exclude=["#secret"], fixed=[])
+        book.set_directory("u", ["#secret", "#devon"])
+        assert "#secret" not in book and "#devon" in book
+
+    def test_feed_names_with_markup_or_controls_are_rejected(self):
+        body = '#good\n#ba<d\n#has"quote\n#amp&ersand\n#ok-1\n#tab\tname'
+        assert mc.parse_directory_names(body) == ["#good", "#ok-1"]
+        assert mc.parse_directory_names('["#fine", "#b<ad", {"name":"#q\'uote"}]') == ["#fine"]
+
+    def test_a_redirect_to_a_non_http_scheme_is_refused(self):
+        import io
+        import urllib.error
+        import urllib.request
+        handler = mc._HTTPOnlyRedirect()
+        req = urllib.request.Request("https://example.com/feed")
+        with pytest.raises(urllib.error.HTTPError):
+            handler.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "ftp://evil/data")
+
 
 class TestDirectoryRefreshInterval:
     """How often the channel directory is refreshed: minutes win over hours, a

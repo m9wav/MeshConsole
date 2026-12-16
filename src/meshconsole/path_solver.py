@@ -318,22 +318,28 @@ class PathSolver:
             except Exception as e:
                 logger.debug(f"Known nodes could not be read: {e}")
                 rows = []
-            for row in rows:
-                full = str(row.get('full_key') or '').lower()
-                if len(full) < 12:
-                    continue
-                key = full[:12]
-                lat, lon = row.get('lat'), row.get('lon')
-                placed = bool(row.get('has_gps')) and usable(lat, lon)
-                node = {'key': key, 'name': row.get('name') or '',
-                        'pos': (float(lat), float(lon)) if placed else None,
-                        'heard': str(row.get('last_seen') or '')}
-                if key in by_key:
-                    continue
-                by_key[key] = node
-                for width in (2, 4, 6):
-                    by_prefix.setdefault(key[:width], []).append(node)
-            self._by_key, self._by_prefix, self._built = by_key, by_prefix, now
+            if not rows and self._by_key:
+                # A failed or empty read must not wipe a good index and then cache
+                # the gap (and its all-unknown answers) for the full TTL: keep
+                # what we have and try again in about 30 s.
+                self._built = now - self.NODES_TTL + 30
+            else:
+                for row in rows:
+                    full = str(row.get('full_key') or '').lower()
+                    if len(full) < 12:
+                        continue
+                    key = full[:12]
+                    lat, lon = row.get('lat'), row.get('lon')
+                    placed = bool(row.get('has_gps')) and usable(lat, lon)
+                    node = {'key': key, 'name': row.get('name') or '',
+                            'pos': (float(lat), float(lon)) if placed else None,
+                            'heard': str(row.get('last_seen') or '')}
+                    if key in by_key:
+                        continue
+                    by_key[key] = node
+                    for width in (2, 4, 6):
+                        by_prefix.setdefault(key[:width], []).append(node)
+                self._by_key, self._by_prefix, self._built = by_key, by_prefix, now
             self._floor = (datetime.fromtimestamp(self._clock() - self.keep_days * 86400).isoformat()
                            if self.keep_days and self.relays_read is not None else '')
         self.flush_relays()
@@ -404,6 +410,13 @@ class PathSolver:
         return len(keys)
 
     def _note_relays(self, keys, when: str, size: int = 2) -> None:
+        # A sighting time is capped a little ahead of now: these values are
+        # persisted, and a future one would keep a dead repeater "current" until
+        # that date (see is_current).  Receive times are never ahead, so this
+        # only ever catches a clock that has run fast.
+        cap = datetime.fromtimestamp(self._clock() + 300).isoformat()
+        if when > cap:
+            when = cap
         wide = int(size or 1) >= 3
         day = when[:10]
         batch = None

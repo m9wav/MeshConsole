@@ -408,6 +408,16 @@ class TestSightings:
         s.note_packet('!a1b2c3d4', (NOW - 61 * 24) * 3600)
         assert len(s.rows(30)) == 2 and len(s.rows(40)) == 3
 
+    def test_prune_drops_stale_entries_from_the_in_memory_index(self, tmp_db):
+        # _latest gains one entry per node ever heard; prune must drop the stale
+        # ones so it cannot grow without limit on a busy mesh.
+        s = Sightings(tmp_db, clock=lambda: NOW * 3600.0)
+        s.note_packet('mc:aaaa00000001', NOW * 3600)                 # recent
+        s.note_packet('mc:bbbb00000002', (NOW - 500 * 24) * 3600)    # long past
+        assert set(s._latest) == {'mc:aaaa00000001', 'mc:bbbb00000002'}
+        s.prune(30)
+        assert set(s._latest) == {'mc:aaaa00000001'}                 # stale one dropped
+
     def test_how_much_stored_traffic_was_read_is_remembered(self, tmp_db):
         s = Sightings(tmp_db)
         assert s.read is None

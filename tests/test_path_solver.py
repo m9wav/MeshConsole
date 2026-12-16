@@ -342,6 +342,26 @@ class TestWhoIsStillThere:
         s.learn('aa11bb55cc33', 2, when=_ago(0.5))
         assert s.is_current(TWIN) and s.relayed()[TWIN] == _ago(0.5)
 
+    def test_a_future_sighting_time_is_capped(self):
+        # A clock that has run fast must not stamp a sighting years ahead and
+        # keep a dead repeater "current" until then.
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=(NOW + timedelta(days=365)).isoformat())
+        at = s.relayed_at(TWIN)
+        assert at is not None
+        assert NOW.isoformat() <= at <= (NOW + timedelta(seconds=600)).isoformat()
+
+    def test_an_empty_read_keeps_the_last_good_node_index(self):
+        # A failed or empty nodes read must not wipe a good index (and cache the
+        # all-unknown answers that follow); it keeps the last good one.
+        full = 'aa11' + '0' * 60
+        rows = {'v': [{'full_key': full, 'name': 'Tor', 'last_seen': _ago(1), 'has_gps': False}]}
+        s = PathSolver(nodes=lambda: rows['v'], clock=NOW.timestamp, keep_days=30)
+        assert s.node('aa1100000000') is not None      # built from the good read
+        rows['v'] = []                                  # the next read returns nothing
+        s.refresh()
+        assert s.node('aa1100000000') is not None       # the good index is kept, not wiped
+
     def test_a_sighting_older_than_the_period_no_longer_counts(self):
         s = _two_moors(twin_heard_days=200)
         s.learn('aa1100bb5500cc3300', 3, when=_ago(40))

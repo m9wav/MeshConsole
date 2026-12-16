@@ -110,7 +110,7 @@ class AlertManager:
     """Evaluates alert rules and delivers/records the resulting events."""
 
     def __init__(self, settings: dict | None = None, sender=None,
-                 clock=time.time, resolve_name=None):
+                 clock=time.time, resolve_name=None, ticker=None):
         s = dict(settings or {})
         self.enabled = bool(s.get('enabled', False))
         url = (s.get('webhook_url') or '').strip()
@@ -128,13 +128,20 @@ class AlertManager:
 
         self._sender = sender or _post_json
         self._clock = clock
+        # Silences and cooldowns are measured on a monotonic ticker, not the wall
+        # clock: a Pi with no RTC boots on a stale time and NTP then steps it, and
+        # measuring a silence across that jump would fire a burst of false
+        # "node offline" alerts.  Event timestamps still use the wall clock.
+        # A test that injects its own clock gets that as the ticker too, so it
+        # stays in full control.
+        self._ticker = ticker or (time.monotonic if clock is time.time else clock)
         self._resolve_name = resolve_name or (lambda node_id: node_id)
         self._lock = threading.Lock()
         self._events: deque = deque(maxlen=MAX_EVENTS)
         self._last_fired: dict[tuple, float] = {}
         self._last_heard: dict[str, float] = {}
         self._offline: set[str] = set()
-        self._started = clock()
+        self._started = self._ticker()
         self._queue: queue.Queue = queue.Queue(maxsize=100)
         self._worker: threading.Thread | None = None
         self.delivery_failures = 0
@@ -175,7 +182,7 @@ class AlertManager:
 
     def _on_packet(self, packet: dict) -> None:
         from_id = packet.get('from_id') or ''
-        now = self._clock()
+        now = self._ticker()           # a "heard at" mark, measured against later ticks
 
         if from_id in self.watch_nodes:
             self._last_heard[from_id] = now
@@ -228,7 +235,7 @@ class AlertManager:
         if not (self.enabled and self.node_offline_seconds > 0 and self.watch_nodes):
             return
         try:
-            now = self._clock()
+            now = self._ticker()
             for node_id in self.watch_nodes:
                 if node_id in self._offline:
                     continue
@@ -255,20 +262,21 @@ class AlertManager:
 
     def _fire(self, kind: str, severity: str, node_id: str, title: str, detail: str,
               cooldown_key: tuple | None = None, bypass_cooldown: bool = False) -> bool:
-        now = self._clock()
+        mono = self._ticker()           # for the cooldown window (a duration)
+        wall = self._clock()            # for the event's shown timestamp
         key = cooldown_key or (kind, node_id)
         with self._lock:
             if not bypass_cooldown:
                 last = self._last_fired.get(key)
-                if last is not None and now - last < self.cooldown_seconds:
+                if last is not None and mono - last < self.cooldown_seconds:
                     return False
-            self._last_fired[key] = now
+            self._last_fired[key] = mono
             if len(self._last_fired) > 2000:
-                cutoff = now - max(self.cooldown_seconds, 3600)
+                cutoff = mono - max(self.cooldown_seconds, 3600)
                 self._last_fired = {k: t for k, t in self._last_fired.items() if t >= cutoff}
             event = {
-                'ts': datetime.fromtimestamp(now).isoformat(timespec='seconds'),
-                'ts_utc': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'ts': datetime.fromtimestamp(wall).isoformat(timespec='seconds'),
+                'ts_utc': datetime.fromtimestamp(wall, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                 'kind': kind,
                 'severity': severity,
                 'title': title,

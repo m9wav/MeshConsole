@@ -1,7 +1,7 @@
 [Unit]
 Description=MeshConsole — Meshtastic & MeshCore dashboard
 Documentation=https://github.com/m9wav/MeshConsole
-After=network.target meshconsole-firstboot.service
+After=network.target time-sync.target meshconsole-firstboot.service
 Wants=meshconsole-firstboot.service
 
 [Service]

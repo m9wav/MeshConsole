@@ -204,6 +204,36 @@ def clear(mc, radio, room=350, **changes):
     return b, asyncio.run(b._clear_contacts(rule(**changes)))
 
 
+class TestHeardContactCap:
+    """Contacts only ever heard over the air are bounded, so a stream of
+    random-key adverts cannot grow memory (and slow every decode) for ever."""
+
+    def test_heard_contacts_are_capped_but_radio_contacts_are_kept(self, mc):
+        b = station(mc, ListRadio({}))
+        b.MAX_HEARD_CONTACTS = 50
+        # a contact the radio actually holds (has out_path_len): never dropped
+        b._store_contact('ffffffffffff', {'adv_name': 'Mine', 'out_path_len': 0,
+                                           'last_seen': '2020-01-01T00:00:00'})
+        for i in range(600):                              # a flood of heard-only adverts
+            b._store_contact(f'{i:012x}', {'adv_name': f'N{i}',
+                                           'last_seen': f'2026-12-01T{i // 3600 % 24:02d}:{i // 60 % 60:02d}:{i % 60:02d}'})
+        assert len(b._contacts) <= b.MAX_HEARD_CONTACTS   # bounded, not 600+
+        assert 'ffffffffffff' in b._contacts              # the radio's own contact survived
+        assert b._contacts['ffffffffffff']['adv_name'] == 'Mine'
+
+    def test_a_contact_already_known_is_not_capped_away(self, mc):
+        b = station(mc, ListRadio({}))
+        b.MAX_HEARD_CONTACTS = 10
+        for i in range(40):
+            b._store_contact(f'{i:012x}', {'adv_name': f'N{i}', 'last_seen': f'2026-12-01T00:00:{i % 60:02d}'})
+        # updating an existing contact (old is not None) does not trigger eviction churn
+        before = len(b._contacts)
+        last = f'{39:012x}'
+        b._store_contact(last, {'adv_name': 'renamed', 'last_seen': '2026-12-01T00:01:00'})
+        assert last in b._contacts and b._contacts[last]['adv_name'] == 'renamed'
+        assert len(b._contacts) == before
+
+
 class TestClearing:
     def test_stale_contacts_are_taken_out_of_the_radio_and_the_rest_stay(self, mc):
         radio = ListRadio(listed(days(1, 400), days(2, 3), days(3, 45)))

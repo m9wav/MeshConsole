@@ -100,6 +100,26 @@ def test_watched_node_offline_and_back_online():
     assert [e['kind'] for e in m.get_events()] == ['node_online', 'node_offline']
 
 
+def test_a_wall_clock_jump_does_not_fire_false_offline_alerts():
+    # A Pi with no RTC boots on a stale time and NTP then steps it forward.
+    # Silences are measured on the monotonic ticker, so the step is not mistaken
+    # for every watched node going quiet.
+    from datetime import datetime
+    wall, mono, sender = Clock(), Clock(), Sender()
+    m = AlertManager({'enabled': True, 'node_offline_minutes': 60, 'watch_nodes': ['!a', '!b']},
+                     sender=sender, clock=wall, ticker=mono)
+    m.on_packet({'from_id': '!a'})
+    m.on_packet({'from_id': '!b'})
+    wall.now += 3 * 3600                      # the wall clock jumps three hours; the ticker does not
+    m.tick()
+    assert m.get_events() == []               # no false 'node offline' burst
+    mono.now += 61 * 60                       # a real silence still fires
+    m.tick()
+    assert sorted(e['node_id'] for e in m.get_events()) == ['!a', '!b']
+    # the event's shown timestamp is the (stepped) wall clock, not the ticker
+    assert m.get_events()[0]['ts'] == datetime.fromtimestamp(wall.now).isoformat(timespec='seconds')
+
+
 def test_unheard_watched_node_is_measured_from_startup():
     m, clock, sender = manager(node_offline_minutes=10, watch_nodes=['mc:0123456789ab'])
     m.tick()

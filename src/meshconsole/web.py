@@ -65,6 +65,27 @@ from meshconsole.same_packet import message_key, packet_key
 
 logger = logging.getLogger(__name__)
 
+GUNICORN_STREAM_CAP = 16     # live streams allowed under the gunicorn entry point
+
+
+def cap_gunicorn_streams(tool, cap: int = GUNICORN_STREAM_CAP) -> int | None:
+    """Clamp the live-stream (SSE) cap for the gunicorn entry point.
+
+    Under gunicorn each open live stream holds a worker thread for ~60 s, so more
+    streams than ``--threads`` would starve every other request (login, feeder
+    posts, the API).  Clamp however the operator set it -- the example config's
+    ``sse_max_clients = 64`` would otherwise let a few dozen open tabs take every
+    thread.  Returns the effective cap, or ``None`` when there is no broker."""
+    broker = getattr(tool, '_sse', None)
+    if broker is None:
+        return None
+    if broker.max_subscribers > cap:
+        logger.warning("[Web] sse_max_clients=%s capped at %s under gunicorn "
+                       "(one worker thread per live stream)", broker.max_subscribers, cap)
+        broker.max_subscribers = cap
+    return broker.max_subscribers
+
+
 CSRF_HEADER = 'X-Requested-With'
 CSRF_VALUE = 'MeshConsole'
 
@@ -271,6 +292,8 @@ _ResponseCache = ResponseCache
 class AttemptLimiter:
     """Sliding-window counter per key (login failures per client address)."""
 
+    MAX_KEYS = 10000      # hard cap on tracked keys, so a flood cannot grow the table
+
     def __init__(self, max_attempts: int, window_seconds: float, clock=time.monotonic):
         self.max_attempts = max_attempts
         self.window = window_seconds
@@ -298,13 +321,39 @@ class AttemptLimiter:
                 return 0
             return max(1, int(self.window - (now - q[0])) + 1)
 
+    def _bound(self, now) -> None:
+        """Keep the table from growing without bound under a flood of distinct
+        keys: trim expired keys, then, if still over the cap, drop the keys whose
+        most recent attempt is oldest.  Without the hard cap, a table stuck above
+        the cap is rescanned in full on every attempt, under the lock."""
+        if len(self._events) <= self.MAX_KEYS:
+            return
+        for k in list(self._events):
+            self._trim(k, now)
+        over = len(self._events) - self.MAX_KEYS
+        if over > 0:
+            for k in sorted(self._events, key=lambda k: self._events[k][-1])[:over]:
+                del self._events[k]
+
     def record(self, key) -> None:
         now = self._clock()
         with self._lock:
-            if len(self._events) > 10000:       # bound memory under a flood
-                for k in list(self._events):
-                    self._trim(k, now)
             self._events.setdefault(key, deque()).append(now)
+            self._bound(now)
+
+    def attempt(self, key) -> int:
+        """Count one attempt and, in the same locked step, return the seconds to
+        wait if that key is now over the limit (0 if not).  Checking and
+        recording atomically is what stops many parallel guesses from all
+        passing a check taken before any of them was recorded."""
+        now = self._clock()
+        with self._lock:
+            q = self._trim(key, now)
+            if q is not None and len(q) >= self.max_attempts:
+                return max(1, int(self.window - (now - q[0])) + 1)
+            self._events.setdefault(key, deque()).append(now)
+            self._bound(now)
+            return 0
 
     def reset(self, key) -> None:
         with self._lock:
@@ -797,10 +846,9 @@ def create_app(orchestrator):
             except Exception as e:
                 logger.info(f"Channel directory {url}: could not read ({e})")
                 continue
-            before = len(channel_book)
-            for name in names:
-                channel_book.add(name)
-            added = len(channel_book) - before
+            # Replace this feed's previous names rather than pile new ones on
+            # top: a feed that rotates names must not grow the book for ever.
+            added = channel_book.set_directory(url, names)
             total += max(0, added)
             logger.info(f"Channel directory {url}: {len(names)} names, {added} new")
         return total
@@ -1460,13 +1508,12 @@ def create_app(orchestrator):
 
         password = json_body().get('password')
         if not isinstance(password, str) or not password or len(password) > 1024:
-            login_limiter.record(ip)
+            # Already counted by _too_many_attempts above.
             return jsonify({'success': False, 'error': 'Invalid password'}), 401
 
         ok = password_matches(password)
 
         if not ok:
-            login_limiter.record(ip)
             logger.warning(f"Failed login from {ip}")
             return jsonify({'success': False, 'error': 'Invalid password'}), 401
 
@@ -1484,7 +1531,9 @@ def create_app(orchestrator):
         return ok
 
     def _too_many_attempts(ip):
-        wait = login_limiter.retry_after(ip)
+        # Count this attempt and check the limit together: a read-only check
+        # followed by a later record lets parallel guesses all slip through.
+        wait = login_limiter.attempt(ip)
         if not wait:
             return None
         resp = jsonify({'success': False,
@@ -1565,9 +1614,14 @@ def create_app(orchestrator):
         current = data.get('current')
         if not isinstance(current, str) or not current or len(current) > 1024 \
                 or not password_matches(current):
-            login_limiter.record(guess_key)
+            # A wrong current password is the guess that counts (already recorded
+            # by _too_many_attempts above).
             return jsonify({'success': False, 'error': 'The current password is not right',
                             'field': 'current'}), 401
+        # The current password was right, so this was not a guess: clear the
+        # limiter now, before validating the new one — fumbling the new-password
+        # rules must not lock a signed-in operator out of changing it.
+        login_limiter.reset(guess_key)
         password, problem = _new_password(data, 'new')
         if problem:
             return jsonify({'success': False, 'error': problem, 'field': 'new'}), 400
@@ -1578,7 +1632,6 @@ def create_app(orchestrator):
             except OSError as e:
                 return server_error('Saving the operator password', e)
             access.hash, access.stored = hashed, True
-        login_limiter.reset(guess_key)
         start_session()      # new stamp: this browser stays in, every other session is out
         logger.warning(f"Operator password changed from {ip}")
         return jsonify({'success': True, 'authenticated': True,
@@ -3595,11 +3648,9 @@ def create_app(orchestrator):
             resp.status_code = 429
             resp.headers['Retry-After'] = '15'
             return resp
-        try:
-            rows = db.fetch_packets(hours=hours)
-        except Exception as e:
-            _export_lock.release()
-            return server_error('Export', e)
+        # Page lazily through the window rather than fetchall it into memory: a
+        # month of a busy mesh (raw blobs included) could otherwise OOM a Pi.
+        rows = db.iter_packets(hours=hours)
 
         columns = ('timestamp', 'from_id', 'to_id', 'port_name', 'payload', 'backend', 'device_id', 'raw_packet')
         serializer = orchestrator._json_serializer

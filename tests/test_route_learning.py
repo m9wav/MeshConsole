@@ -401,6 +401,13 @@ class TestGeoResolverHaversine:
         d = GeoResolver._haversine(0, 0, 0, 180)
         assert 20000 < d < 20100
 
+    def test_near_antipodal_does_not_raise(self):
+        # Rounding can push the haversine term just past 1.0 for a near-antipodal
+        # pair; without the clamp, sqrt(1 - a) raises "math domain error" and
+        # route decoding then fails on every packet.
+        d = GeoResolver._haversine(10.000044, 20.0, -10.000044, -160.0)
+        assert 20000 < d < 20040
+
 
 class TestGeoResolverScoring:
     """Geographic candidate scoring phases."""
@@ -592,6 +599,75 @@ class TestCoordRefresh:
         assert geo.coord_count == 1
         assert geo.get_coords('Bad') is None
         assert geo.get_coords('Good') == (52.0, 0.5)
+
+    def test_a_name_claimed_from_two_far_apart_places_is_dropped(self):
+        # Names are not keys and an advert can carry any name, so a spoofed
+        # position under a real node's name must not quietly move it.
+        geo = GeoResolver()
+
+        class MockBackend:
+            backend_type = BackendType.MESHCORE
+            _contacts = {
+                'aabb': {'adv_name': 'Repeater', 'adv_lat': 51.5, 'adv_lon': -0.1},    # London
+                'ccdd': {'adv_name': 'Repeater', 'adv_lat': 48.85, 'adv_lon': 2.35},   # Paris: a spoof
+                'eeff': {'adv_name': 'Honest', 'adv_lat': 52.0, 'adv_lon': 0.5},
+            }
+
+        class MockDB:
+            def fetch_nodes_live(self, backend=None):
+                return []
+
+        geo.refresh_coords([MockBackend()], MockDB())
+        assert geo.get_coords('Repeater') is None          # conflicted: trusted for neither place
+        assert geo.get_coords('Honest') == (52.0, 0.5)     # an unambiguous name is unaffected
+
+    def test_the_same_name_with_near_identical_coords_is_kept(self):
+        geo = GeoResolver()
+
+        class MockBackend:
+            backend_type = BackendType.MESHCORE
+            _contacts = {
+                'aabb': {'adv_name': 'Node', 'adv_lat': 51.5, 'adv_lon': -0.1},
+                'ccdd': {'adv_name': 'Node', 'adv_lat': 51.5002, 'adv_lon': -0.1003},   # metres away
+            }
+
+        class MockDB:
+            def fetch_nodes_live(self, backend=None):
+                return []
+
+        geo.refresh_coords([MockBackend()], MockDB())
+        assert geo.get_coords('Node') == (51.5, -0.1)      # minor jitter is not a conflict
+
+    def test_a_contact_and_a_stored_position_that_disagree_are_dropped(self):
+        # A spoofed contact advert reuses a real node's name with attacker
+        # coords; the node's genuine position is only in the DB. The cross-source
+        # disagreement must still be caught, not silently skipped.
+        geo = GeoResolver()
+
+        class MockBackend:
+            backend_type = BackendType.MESHCORE
+            _contacts = {'aabb': {'adv_name': 'Victim', 'adv_lat': 48.85, 'adv_lon': 2.35}}   # Paris: spoof
+
+        class MockDB:
+            def fetch_nodes_live(self, backend=None):
+                return [{'name': 'Victim', 'lat': 51.5, 'lon': -0.1, 'has_gps': True, 'last_seen': 'x'}]  # London
+
+        geo.refresh_coords([MockBackend()], MockDB())
+        assert geo.get_coords('Victim') is None            # conflict across sources -> dropped
+
+    def test_a_contact_and_an_agreeing_stored_position_keeps_the_contact(self):
+        geo = GeoResolver()
+
+        class MockBackend:
+            backend_type = BackendType.MESHCORE
+            _contacts = {'aabb': {'adv_name': 'Node', 'adv_lat': 51.5, 'adv_lon': -0.1}}
+
+        class MockDB:
+            def fetch_nodes_live(self, backend=None):
+                return [{'name': 'Node', 'lat': 51.5003, 'lon': -0.1004, 'has_gps': True, 'last_seen': 'x'}]
+
+        geo.refresh_coords([MockBackend()], MockDB())
+        assert geo.get_coords('Node') == (51.5, -0.1)      # agree within 50 km -> contact wins
 
 
 # ══════════════════════════════════════════════════════════════════

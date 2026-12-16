@@ -465,10 +465,15 @@ class Sightings:
         if now - self._pruned < 86400:
             return
         self._pruned = now
+        oldest = hour_of(now) - int((days_kept(keep_days) + SPARE_DAYS) * 24)
+        # The in-memory index grows one entry per node ever heard (random-key
+        # adverts included); drop the stale ones so it cannot grow for ever.
+        with self._lock:
+            self._latest = {k: v for k, v in self._latest.items() if v[0] >= oldest}
         pruner = getattr(self._db, 'prune_node_hours', None)
         if pruner is not None:
             try:
-                pruner(hour_of(now) - int((days_kept(keep_days) + SPARE_DAYS) * 24))
+                pruner(oldest)
             except Exception as e:
                 logger.debug(f"Old sightings were not dropped: {e}")
 

@@ -1750,6 +1750,8 @@ class MeshCoreBackend(MeshBackend):
 
     _CONTACT_IDENTITY_KEYS = ("adv_name", "_full_pub_key", "adv_lat", "adv_lon")
 
+    MAX_HEARD_CONTACTS = 5000     # cap on contacts only ever heard over the air
+
     def _store_contact(self, prefix: str, contact: dict) -> None:
         """Replace a contact entry; bump the generation only on real change.
 
@@ -1762,7 +1764,31 @@ class MeshCoreBackend(MeshBackend):
             old.get(k) != contact.get(k) for k in self._CONTACT_IDENTITY_KEYS
         )
         self._contacts[prefix] = contact
+        if old is None:
+            self._cap_heard_contacts(keep=prefix)
         if changed:
+            self._contacts_generation += 1
+
+    def _cap_heard_contacts(self, keep: str = "") -> None:
+        """Bound the contacts that were only ever *heard* over the air (not
+        loaded from the radio, so without ``out_path_len``).  One transmitter —
+        or a feeder — announcing random keys would otherwise grow memory for
+        days and slow every route decode, which is O(contacts).  The oldest by
+        ``last_seen`` go first; contacts the radio actually holds are never
+        dropped, and nor is the one just stored."""
+        if len(self._contacts) <= self.MAX_HEARD_CONTACTS:
+            return
+        heard = sorted((str(c.get("last_seen") or ""), p)
+                       for p, c in self._contacts.items()
+                       if p != keep and "out_path_len" not in c)
+        target = len(self._contacts) - int(self.MAX_HEARD_CONTACTS * 0.9)
+        dropped = 0
+        for _, p in heard:
+            if dropped >= target:
+                break
+            self._contacts.pop(p, None)
+            dropped += 1
+        if dropped:
             self._contacts_generation += 1
 
     def _resolve_contact_name(self, pubkey_prefix: str) -> str:

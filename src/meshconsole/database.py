@@ -973,7 +973,9 @@ class DatabaseHandler:
             stats['kept'] = len(keep)
 
             if do_age:
-                cutoff = (now - timedelta(days=max_age_days)).isoformat()
+                # Clamp: timedelta(days>~739k) underflows past datetime.min and
+                # raises, which would abort the whole cycle (message pruning too).
+                cutoff = (now - timedelta(days=min(max_age_days, 36500))).isoformat()
                 self._prune_until(cutoff, keep, batch_rows, pause_s, stop, stats)
 
             if do_size and not stop.is_set():
@@ -1022,7 +1024,7 @@ class DatabaseHandler:
             return 0
         stop = stop or self._prune_stop
         batch_rows = max(1, min(int(batch_rows or 500), 10000))
-        cutoff = (datetime.now() - timedelta(days=max_age_days)).isoformat()
+        cutoff = (datetime.now() - timedelta(days=min(max_age_days, 36500))).isoformat()
         total = 0
         try:
             while not stop.is_set() and not self._closed:
@@ -1344,6 +1346,41 @@ class DatabaseHandler:
         with self._reader() as cur:
             cur.execute(sql, params)
             return cur.fetchall()
+
+    def iter_packets(self, hours=None, chunk: int = 2000):
+        """Yield raw packet rows (shaped as :meth:`fetch_packets`), a chunk at a
+        time via the read pool, so an export does not load a whole window (up to
+        720 h, raw blobs included) into memory at once and risk an OOM.
+
+        Newest first, like :meth:`fetch_packets`.  Keyset on ``(timestamp,
+        rowid)`` so the timestamp index is used -- paging by rowid instead would
+        make the first chunk walk the whole older part of the table to reach a
+        recent window."""
+        since = _cutoff_iso(float(hours)) if hours else ''
+        chunk = max(1, min(int(chunk or 2000), 10000))
+        cursor = None        # (timestamp, rowid) of the last row yielded
+        base = f'SELECT {_PACKET_COLS}, rowid FROM packets WHERE timestamp >= ?'
+        while True:
+            if cursor is None:
+                sql = base + ' ORDER BY timestamp DESC, rowid DESC LIMIT ?'
+                params: list = [since, chunk]
+            else:
+                sql = base + ' AND (timestamp, rowid) < (?, ?) ORDER BY timestamp DESC, rowid DESC LIMIT ?'
+                params = [since, cursor[0], cursor[1], chunk]
+            try:
+                with self._reader() as cur:
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
+            except sqlite3.Error as e:
+                logger.error(f"iter_packets failed: {e}")
+                return
+            if not rows:
+                return
+            for row in rows:
+                cursor = (row[0], row[-1])      # (timestamp, rowid): the keyset cursor
+                yield row[:-1]                  # the fetch_packets-shaped tuple
+            if len(rows) < chunk:
+                return
 
     # Port names only the MeshCore backend writes.  Meshtastic's are its
     # protobuf port names, nearly all ending in _APP, which MeshCore never
@@ -2286,7 +2323,8 @@ class DatabaseHandler:
             with self._reader() as cur:
                 cur.execute(f'SELECT {_PACKET_COLS}, rowid FROM packets WHERE rowid = ?', (int(packet_id),))
                 row = cur.fetchone()
-        except (sqlite3.Error, TypeError, ValueError) as e:
+        except (sqlite3.Error, TypeError, ValueError, OverflowError) as e:
+            # OverflowError: an id too large for SQLite's 64-bit integer -> no such packet.
             logger.error(f"fetch_packet failed: {e}")
             return None
         return _row_to_packet(row) if row else None

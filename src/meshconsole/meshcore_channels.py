@@ -51,6 +51,7 @@ import re
 import threading
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 from hashlib import sha256
 from typing import Iterable
@@ -192,16 +193,23 @@ def mentioned_channels(text: str) -> list[str]:
 MAX_DIRECTORY = 4000     # most names taken from a directory feed in one fetch
 
 
+_BAD_NAME_CHARS = frozenset('<>"\'&`')
+
+
 def _directory_name(value) -> str | None:
     """One channel name from a feed entry -- a string, or an object with a
-    ``name`` -- kept only if it looks like a channel name."""
+    ``name`` -- kept only if it looks like a channel name.  Names carrying
+    markup or control characters are rejected, so a hostile feed cannot smuggle
+    anything through the name even though the front end escapes everything."""
     name = value.get("name") if isinstance(value, dict) else value
     if not isinstance(name, str):
         return None
     name = name.strip()
-    if name.startswith("#") and " " not in name and 1 < len(name) <= 64:
-        return name
-    return None
+    if not (name.startswith("#") and " " not in name and 1 < len(name) <= 64):
+        return None
+    if any(c in _BAD_NAME_CHARS or not c.isprintable() for c in name):
+        return None
+    return name
 
 
 def _dedupe(names: list[str]) -> list[str]:
@@ -266,16 +274,43 @@ def directory_refresh_seconds(minutes: int = 0, hours: int = 0, default_minutes:
     return max(60, int(seconds))
 
 
-def fetch_directory_names(url: str, timeout: float = 15, max_bytes: int = 2_000_000) -> list[str]:
-    """Fetch a channel directory URL and return its channel names.  http(s) only,
-    read-only, size-capped.  Raises on a bad scheme or a network error."""
+class _HTTPOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows redirects only to http(s): a feed cannot bounce the fetch to
+    ``ftp://`` or any other scheme."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from urllib.parse import urlparse
+        if urlparse(newurl).scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(newurl, code, "redirect to a non-http(s) URL is refused",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_directory_names(url: str, timeout: float = 15, max_bytes: int = 2_000_000,
+                          overall_timeout: float = 60) -> list[str]:
+    """Fetch a channel directory URL and return its channel names.  http(s) only
+    (redirects included), read-only, size-capped, and bounded by an overall
+    deadline so a slow-drip server cannot hold the refresh thread.  Raises on a
+    bad scheme, a network error or the deadline."""
     from urllib.parse import urlparse
 
     if urlparse(url).scheme not in ("http", "https"):
         raise ValueError("directory URL must be http or https")
+    opener = urllib.request.build_opener(_HTTPOnlyRedirect())
     req = urllib.request.Request(url, headers={"User-Agent": "MeshConsole-ChannelDirectory"})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        body = response.read(max_bytes).decode("utf-8", "replace")
+    deadline = time.monotonic() + overall_timeout
+    chunks: list[bytes] = []
+    got = 0
+    with opener.open(req, timeout=timeout) as response:
+        while got < max_bytes:
+            if time.monotonic() > deadline:
+                raise TimeoutError("channel directory fetch exceeded its time budget")
+            chunk = response.read(min(65536, max_bytes - got))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+    body = b"".join(chunks).decode("utf-8", "replace")
     return parse_directory_names(body)
 
 
@@ -304,6 +339,10 @@ class ChannelBook:
         # rest; an operator can still exclude one by its display name.
         self._fixed: list[tuple[str, bytes]] = [(n, bytes(k)) for n, k in fixed]
         self._given: list[str] = []                # built-in and operator names
+        # Names from each directory feed, by its URL: the latest fetch replaces
+        # the one before, so a feed that rotates or retracts names cannot grow
+        # the book without limit (which would slow every decode).
+        self._directory: dict[str, list[str]] = {}
         self._learned: dict[str, None] = {}        # names heard in chat, oldest first
         self._by_hash: dict[str, list[tuple[str, bytes]]] = {}
         self._names: set[str] = set()              # canonical names
@@ -350,6 +389,21 @@ class ChannelBook:
             if self._index(name, self._by_hash, self._names, self._forms):
                 self._given.append(name)
 
+    def set_directory(self, source: str, names: Iterable[str]) -> int:
+        """Replace one directory feed's names (keyed by its URL) with its latest
+        fetch, and return how many canonical names are new.  Replacing rather
+        than adding is what keeps the book from growing without bound when a feed
+        rotates or retracts names; a name is still only ever *tried* against real
+        traffic, and an excluded name stays out."""
+        cleaned = _dedupe([n for n in ((x or "").strip() for x in names) if n])[:MAX_DIRECTORY]
+        with self._lock:
+            if self._directory.get(source) == cleaned:
+                return 0
+            before = set(self._names)
+            self._directory[source] = cleaned
+            self._rebuild()
+            return len(self._names - before)
+
     def learn(self, text: str) -> int:
         """Take in the channel names mentioned in a message from open chat.
 
@@ -381,7 +435,8 @@ class ChannelBook:
         by_hash: dict[str, list[tuple[str, bytes]]] = {}
         names: set[str] = set()
         forms: set[str] = set()
-        for name in self._given + list(self._learned):
+        directory = [n for feed in self._directory.values() for n in feed]
+        for name in self._given + directory + list(self._learned):
             self._index(name, by_hash, names, forms)
         self._index_fixed(by_hash, names, forms)
         self._by_hash, self._names, self._forms = by_hash, names, forms

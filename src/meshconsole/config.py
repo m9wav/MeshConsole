@@ -218,6 +218,19 @@ class MeshConsoleConfig:
         return (os.getenv('MESHCONSOLE_WEB_HOST')
                 or self._parser.get('Web', 'host', fallback='127.0.0.1'))
 
+    def _int(self, section: str, key: str, default: int) -> int:
+        """An integer setting, tolerant of a blank or malformed value: returns
+        ``default`` (with a warning) instead of raising, so one bad line in the
+        config cannot crash startup or silently stop the web server."""
+        raw = str(self._parser.get(section, key, fallback='')).strip()
+        if not raw:
+            return default
+        try:
+            return int(float(raw))
+        except (ValueError, OverflowError):
+            logger.warning(f"[{section}] {key} = {raw!r} is not a whole number; using {default}")
+            return default
+
     @property
     def web_port(self) -> int:
         env = os.getenv('MESHCONSOLE_WEB_PORT')
@@ -226,7 +239,7 @@ class MeshConsoleConfig:
                 return int(env)
             except ValueError:
                 logger.warning(f"Ignoring invalid MESHCONSOLE_WEB_PORT={env!r}")
-        return self._parser.getint('Web', 'port', fallback=5055)
+        return self._int('Web', 'port', 5055)
 
     # ── Logging settings ──────────────────────────────────────────
 
@@ -242,11 +255,11 @@ class MeshConsoleConfig:
 
     @property
     def log_max_size_mb(self) -> int:
-        return self._parser.getint('Logging', 'max_size', fallback=10)
+        return self._int('Logging', 'max_size', 10)
 
     @property
     def log_backup_count(self) -> int:
-        return self._parser.getint('Logging', 'backup_count', fallback=5)
+        return self._int('Logging', 'backup_count', 5)
 
     # ── Database settings ─────────────────────────────────────────
 
@@ -262,19 +275,19 @@ class MeshConsoleConfig:
 
     @property
     def db_max_age_days(self) -> int:
-        return max(0, self._parser.getint('Database', 'max_age_days', fallback=0))
+        return max(0, self._int('Database', 'max_age_days', 0))
 
     @property
     def db_messages_max_age_days(self) -> int:
-        return max(0, self._parser.getint('Database', 'messages_max_age_days', fallback=0))
+        return max(0, self._int('Database', 'messages_max_age_days', 0))
 
     @property
     def db_max_size_mb(self) -> int:
-        return max(0, self._parser.getint('Database', 'max_db_size_mb', fallback=0))
+        return max(0, self._int('Database', 'max_db_size_mb', 0))
 
     @property
     def db_prune_interval_seconds(self) -> int:
-        return max(60, self._parser.getint('Database', 'prune_interval_seconds', fallback=3600))
+        return max(60, self._int('Database', 'prune_interval_seconds', 3600))
 
     # ── Privacy ───────────────────────────────────────────────────
 
@@ -381,7 +394,7 @@ class MeshConsoleConfig:
 
     @property
     def max_packets_memory(self) -> int:
-        return self._parser.getint('Database', 'max_packets_memory', fallback=1000)
+        return self._int('Database', 'max_packets_memory', 1000)
 
     # ── Security settings ─────────────────────────────────────────
 
@@ -401,19 +414,19 @@ class MeshConsoleConfig:
     @property
     def auth_timeout(self) -> int:
         """Session timeout in minutes."""
-        return self._parser.getint('Security', 'auth_timeout', fallback=60)
+        return self._int('Security', 'auth_timeout', 60)
 
     # ── Web server tuning ─────────────────────────────────────────
 
     @property
     def web_threads(self) -> int:
         """Worker threads for the built-in (waitress) server."""
-        return max(4, self._parser.getint('Web', 'threads', fallback=32))
+        return max(4, self._int('Web', 'threads', 32))
 
     @property
     def sse_max_clients(self) -> int:
         """Upper bound on simultaneous live-stream (SSE) connections."""
-        return max(1, self._parser.getint('Web', 'sse_max_clients', fallback=64))
+        return max(1, self._int('Web', 'sse_max_clients', 64))
 
     # ── Raw parser access (for backward compat) ──────────────────
 
@@ -422,8 +435,8 @@ class MeshConsoleConfig:
         return self._parser.get(section, key, fallback=fallback)
 
     def getint(self, section: str, key: str, fallback=0):
-        """Proxy to the underlying ConfigParser.getint()."""
-        return self._parser.getint(section, key, fallback=fallback)
+        """An integer setting, tolerant of a blank or malformed value."""
+        return self._int(section, key, fallback)
 
     def getboolean(self, section: str, key: str, fallback=False):
         """Proxy to the underlying ConfigParser.getboolean()."""
@@ -467,7 +480,7 @@ class MeshConsoleConfig:
         if os.getenv('MESHCONSOLE_DEVICE_CONFIGS'):
             return 'env'
         if (self._parser.has_section('Devices')
-                and self._parser.getint('Devices', 'count', fallback=0) > 0):
+                and self._int('Devices', 'count', 0) > 0):
             return 'devices'
         if self.backend_mode == 'auto':
             return 'auto'
@@ -492,15 +505,20 @@ class MeshConsoleConfig:
         if env_configs:
             try:
                 parsed = json.loads(env_configs)
-                if isinstance(parsed, list):
-                    return [c for c in parsed if isinstance(c, dict)]
             except (json.JSONDecodeError, TypeError):
-                pass
-            logger.warning("Invalid MESHCONSOLE_DEVICE_CONFIGS env var, ignoring.")
+                parsed = None
+            if isinstance(parsed, list):
+                return [c for c in parsed if isinstance(c, dict)]
+            # Set but unusable.  Fail closed: this variable is how devices are
+            # pinned off, so a typo must never fall through to opening the
+            # radios named in the config file.
+            logger.error("MESHCONSOLE_DEVICE_CONFIGS is set but is not a JSON list; "
+                         "configuring no devices.")
+            return []
 
         # New-style: [Devices] section with count
         if self._parser.has_section('Devices'):
-            count = self._parser.getint('Devices', 'count', fallback=0)
+            count = self._int('Devices', 'count', 0)
             if count > 0:
                 configs = []
                 for i in range(count):

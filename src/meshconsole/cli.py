@@ -367,17 +367,19 @@ def _db_command(args) -> int:
                   f"size cap {settings.db_max_size_mb or 'none'} MB")
 
         elif action == 'prune':
-            days = args.days if args.days is not None else settings.db_max_age_days
+            days = (args.days if args.days is not None else settings.db_max_age_days) or 0
             msg_days = (args.messages_days if args.messages_days is not None
-                        else settings.db_messages_max_age_days)
-            if days is None or days <= 0:
-                print("Nothing to do: give --days N or set [Database] max_age_days.")
+                        else settings.db_messages_max_age_days) or 0
+            if days <= 0 and msg_days <= 0:
+                print("Nothing to do: give --days N or --messages-days N "
+                      "(or set [Database] max_age_days / messages_max_age_days).")
                 return 2
-            if hasattr(db, 'prune'):
-                result = db.prune(days, messages_max_age_days=msg_days or 0)
-            else:
-                result = db.prune_old_packets(days)
-            print(f"Pruned packets older than {days} days: {result}")
+            # prune_old_packets never touches messages; prune them explicitly, so
+            # `--messages-days N` actually deletes chat history as it says it does.
+            result = db.prune_old_packets(days)
+            result['messages_deleted'] = db.prune_messages(msg_days, pause_s=0)
+            print(f"Pruned: {result.get('packets_deleted', 0)} packets older than {days} days, "
+                  f"{result['messages_deleted']} messages older than {msg_days} days.")
 
         elif action == 'compact':
             before = os.path.getsize(settings.database_file) if os.path.exists(settings.database_file) else 0

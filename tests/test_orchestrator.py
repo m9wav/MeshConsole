@@ -656,6 +656,45 @@ node_offline_minutes = 45
         assert cfg.alerts['watch_nodes'] == ['!a1b2c3d4', 'mc:0123456789ab']
         assert cfg.alerts['battery_below'] == 15 and cfg.alerts['device_disconnect'] is True
 
+    def test_bad_numeric_settings_fall_back_instead_of_crashing(self, tmp_path):
+        # A blank or malformed number must not kill the web server or crash startup.
+        path = write_config(tmp_path, """
+[Web]
+threads =
+port = 7.5
+sse_max_clients = 1e3
+[Database]
+max_age_days = lots
+max_packets_memory = 16 ; inline note
+""")
+        cfg = MeshConsoleConfig(path)
+        assert cfg.web_threads == 32                 # blank -> default, a live dashboard not a dead one
+        assert cfg.web_port == 7                      # int(float('7.5'))
+        assert cfg.sse_max_clients == 1000            # 1e3
+        assert cfg.db_max_age_days == 0               # garbage -> default, no traceback at startup
+        assert cfg.max_packets_memory == 1000         # inline note is not a number here -> default
+
+    def test_an_unusable_device_config_env_var_fails_closed(self, tmp_path, monkeypatch):
+        # Setting MESHCONSOLE_DEVICE_CONFIGS is how devices are pinned off; a typo
+        # must configure nothing, never fall back to the radios in the config file.
+        path = write_config(tmp_path, """
+[Backend]
+mode = dual
+[Device]
+connection_type = tcp
+ip = 192.0.2.10
+[MeshCore]
+connection_type = usb
+serial_port = /dev/serial/by-id/usb-test
+""")
+        cfg = MeshConsoleConfig(path)
+        assert len(cfg.get_device_configs()) == 2            # no env var: the file's radios
+        for bad in ('{}', 'null', '[1,2', 'not json', '"x"'):
+            monkeypatch.setenv('MESHCONSOLE_DEVICE_CONFIGS', bad)
+            assert cfg.get_device_configs() == [], bad       # set but unusable -> no devices
+        monkeypatch.setenv('MESHCONSOLE_DEVICE_CONFIGS', '[]')
+        assert cfg.get_device_configs() == []                # explicit empty still means none
+
     def test_legacy_dual_config_builds_both_devices(self, tmp_path):
         path = write_config(tmp_path, """
 [Backend]
@@ -791,6 +830,26 @@ class TestCLI:
         assert exc.value.code == 0
         out = capsys.readouterr().out
         assert 'Database' in out and 'mesh.db' in out
+
+    def test_db_prune_messages_days_actually_deletes_messages(self, tmp_path, capsys):
+        # Regression: `db prune --messages-days N` used to report success and
+        # delete nothing (it fell through to packet-only pruning).
+        path = write_config(tmp_path)
+        db_file = MeshConsoleConfig(path).database_file
+        db = DatabaseHandler(db_file)
+        old = (datetime.now() - timedelta(days=100)).isoformat()
+        db.log_message(old, 'mc:aa11', 'channel:Public', 'TEXT_MESSAGE', 'old chatter', backend='meshcore')
+        db.close()
+        with pytest.raises(SystemExit) as exc:
+            cli.cli_main(['--config', path, 'db', 'prune', '--messages-days', '30'])
+        assert exc.value.code == 0
+        again = DatabaseHandler(db_file)
+        with again.lock:
+            again.cursor.execute('SELECT COUNT(*) FROM messages')
+            left = again.cursor.fetchone()[0]
+        again.close()
+        assert left == 0
+        assert '1 messages older than 30 days' in capsys.readouterr().out
 
     def test_missing_config_file_is_reported(self, tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:

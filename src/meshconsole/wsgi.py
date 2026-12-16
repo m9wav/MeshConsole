@@ -19,17 +19,16 @@ License: MIT
 import atexit
 
 from meshconsole.core import MeshtasticTool, configure_logging
-from meshconsole.web import create_app
+from meshconsole.web import cap_gunicorn_streams, create_app
 
 configure_logging()
 
 tool = MeshtasticTool(web_enabled=True)
 
-# Every open browser tab holds one server thread for its live-update stream.
-# Unless the operator chose a cap, keep streams well below the recommended
-# `--threads 32` so they can never starve ordinary requests.
-if not tool.config.has_option('Web', 'sse_max_clients'):
-    tool._sse.max_subscribers = min(tool._sse.max_subscribers, 16)
+# Every open browser tab holds one server thread for its live-update stream, so
+# keep streams well below the recommended `--threads 32` however the operator
+# set the cap, or open tabs could take every thread.
+cap_gunicorn_streams(tool)
 
 tool.start_background()
 atexit.register(tool.cleanup)

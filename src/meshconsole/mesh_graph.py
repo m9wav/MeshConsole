@@ -33,15 +33,24 @@ def build_device_edge_counts(host, device_ids: list[str], days: int = 30) -> tup
     """
     placeholders = ','.join('?' * len(device_ids))
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    sql = (f"SELECT raw_packet FROM packets "
+           f"WHERE device_id IN ({placeholders}) AND backend='meshcore' "
+           f"AND timestamp >= ?")
+    params = [*device_ids, cutoff]
+    db = host.db_handler
+    # Read through the read-only pool, not the writer cursor+lock: this query
+    # (open to anonymous visitors on the topology view) pulls 30 days of blobs
+    # and would otherwise block packet ingest for the whole read.
+    reader = getattr(db, '_reader', None)
     try:
-        with host.db_handler.lock:
-            host.db_handler.cursor.execute(
-                f"SELECT raw_packet FROM packets "
-                f"WHERE device_id IN ({placeholders}) AND backend='meshcore' "
-                f"AND timestamp >= ?",
-                [*device_ids, cutoff],
-            )
-            rows = host.db_handler.cursor.fetchall()
+        if reader:
+            with reader() as cur:
+                cur.execute(sql, params)
+                rows = cur.fetchall()
+        else:
+            with db.lock:
+                db.cursor.execute(sql, params)
+                rows = db.cursor.fetchall()
     except Exception as e:
         logger.debug(f"device edge count query failed: {e}")
         return {}, set()

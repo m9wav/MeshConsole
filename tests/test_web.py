@@ -27,7 +27,7 @@ from meshconsole.meshcore_channels import channel_hash_for, derive_secret
 from tests.test_meshcore_channels import craft
 from meshconsole.web import (
     AttemptLimiter, CSRF_HEADER, CSRF_VALUE, ResponseCache, TokenBucket,
-    create_app, hash_password, verify_password_hash,
+    cap_gunicorn_streams, create_app, hash_password, verify_password_hash,
 )
 
 PASSWORD = 'correct horse battery'
@@ -298,6 +298,51 @@ class TestHelpers:
         assert lim.retry_after('other') == 0
         now[0] = 61
         assert lim.retry_after('ip') == 0
+
+    def test_attempt_counts_and_checks_atomically(self):
+        now = [0.0]
+        lim = AttemptLimiter(5, 60, clock=lambda: now[0])
+        # attempt() both records and reports: exactly the limit get a 0 (allowed),
+        # the rest a wait — so parallel guesses can't all pass one shared check.
+        allowed = sum(1 for _ in range(30) if lim.attempt('ip') == 0)
+        assert allowed == 5
+        assert lim.attempt('other') == 0            # a different key is independent
+        now[0] = 61
+        assert lim.attempt('ip') == 0               # the window frees it
+
+    def test_gunicorn_caps_streams_however_the_operator_set_them(self):
+        class Broker:
+            def __init__(self, n): self.max_subscribers = n
+        class Tool:
+            def __init__(self, n): self._sse = Broker(n)
+        # the example config's 64 is clamped so streams can't take every thread
+        t = Tool(64)
+        assert cap_gunicorn_streams(t, cap=16) == 16 and t._sse.max_subscribers == 16
+        # a cap already at or below the limit is left alone
+        low = Tool(8)
+        assert cap_gunicorn_streams(low, cap=16) == 8 and low._sse.max_subscribers == 8
+        # no broker: nothing to do, no crash
+        assert cap_gunicorn_streams(object()) is None
+
+    def test_example_config_does_not_set_streams_above_the_gunicorn_cap(self):
+        import configparser
+        import os
+        path = os.path.join(os.path.dirname(__file__), '..', 'config.example.ini')
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(path)
+        # Either unset (the entry point/waitress decides) or already within the cap.
+        value = cp.getint('Web', 'sse_max_clients', fallback=None)
+        assert value is None or value <= 16
+
+    def test_attempt_limiter_has_a_hard_key_cap(self):
+        now = [0.0]
+        lim = AttemptLimiter(5, 3600, clock=lambda: now[0])
+        lim.MAX_KEYS = 50                           # small cap for the test
+        for i in range(500):                        # a flood of distinct, all-fresh keys
+            now[0] = i * 0.001
+            lim.attempt(f'ip-{i}')
+        assert len(lim._events) <= lim.MAX_KEYS     # bounded, not 500
+        assert f'ip-499' in lim._events             # the most recent survive the eviction
 
     def test_token_bucket(self):
         now = [0.0]
@@ -1348,6 +1393,15 @@ class TestChangePassword:
         assert resp.status_code == 400 and resp.get_json()['field'] == 'new'
         assert verify_password_hash(NEW_PASSWORD, open(_auth_file(tmp_db)).read().strip())
 
+    def test_a_rejected_new_password_does_not_lock_out_a_correct_current(self, tmp_db):
+        # Regression: the limiter records every attempt up front, but a correct
+        # current password with a rejected new one is not a guess. It must not
+        # count toward lockout, or an operator fumbling the rules gets a 429.
+        _, client = self._ready(tmp_db)
+        for _ in range(8):
+            assert self.change(client, new='short').status_code == 400   # right current, bad new
+        assert self.change(client).status_code == 200                    # still free to change it
+
     def test_guessing_the_current_password_is_rate_limited_per_session(self, tmp_db):
         app, client = self._ready(tmp_db)
         for _ in range(5):
@@ -1461,6 +1515,48 @@ class TestExport:
         assert len(row) == 8
         assert row[1].startswith("'=") and row[4].startswith("'@")
         assert json.loads(row[7])['decoded']['text'] == '@SUM(A1)'      # decoded, not a blob repr
+
+    def test_mesh_graph_counts_read_through_the_pool_not_the_writer_lock(self, tmp_db):
+        # The topology edge query (open to anonymous visitors) pulls 30 days of
+        # blobs; it must go through the read pool, not block packet ingest.
+        import meshconsole.mesh_graph as mg
+        acquired = []
+        real = tmp_db.lock
+
+        class Probe:
+            def __enter__(self): acquired.append(1); return real.__enter__()
+            def __exit__(self, *a): return real.__exit__(*a)
+
+        tmp_db.lock = Probe()
+        host = type('H', (), {'db_handler': tmp_db})()
+        mg.build_device_edge_counts(host, ['meshcore:aa'], days=30)
+        assert acquired == []            # the writer lock was never taken
+
+    def test_export_pages_the_window_in_bounded_chunks(self, tmp_db):
+        # M9: /export must page the window, never fetchall it into memory.
+        import contextlib
+        for i in range(55):
+            tmp_db.log_packet(_packet(f'!{i:08x}', '^all', 'TELEMETRY_APP', i + 1))
+        sizes = []
+        real = tmp_db._reader
+
+        @contextlib.contextmanager
+        def probe():
+            with real() as cur:
+                class C:
+                    def execute(self, sql, params=()):
+                        return cur.execute(sql, params)
+                    def fetchall(self):
+                        rows = cur.fetchall(); sizes.append(len(rows)); return rows
+                    def __getattr__(self, n):
+                        return getattr(cur, n)
+                yield C()
+
+        tmp_db._reader = probe
+        got = list(tmp_db.iter_packets(hours=720, chunk=20))
+        assert len(got) == 55                       # every row, lazily
+        assert sizes and max(sizes) <= 20           # never more than one chunk resident
+        assert got[0][0] >= got[-1][0]              # newest first (timestamp is column 0)
 
     def test_bad_format_and_reuse(self, tmp_db):
         _, _, client = make(tmp_db)

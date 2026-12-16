@@ -1688,15 +1688,22 @@ class MeshtasticTool:
                 logger.debug(f"Error getting stats for {b.device_id}: {e}")
             devices.append(entry)
 
-        # Per-device packet counts from DB
+        # Per-device packet counts from DB. Read through the read-only pool, not
+        # the writer cursor+lock, so this request-path query does not block the
+        # packet worker (the module's own rule: reads use the pool).
         try:
-            with self.db_handler.lock:
-                self.db_handler.cursor.execute('''
-                    SELECT device_id, COUNT(*), MAX(timestamp) FROM packets
-                    WHERE timestamp >= ?
-                    GROUP BY +device_id
-                ''', ((datetime.now() - timedelta(hours=24)).isoformat(),))
-                heard = {row[0]: (row[1], row[2]) for row in self.db_handler.cursor.fetchall()}
+            sql = ('SELECT device_id, COUNT(*), MAX(timestamp) FROM packets '
+                   'WHERE timestamp >= ? GROUP BY +device_id')
+            params = ((datetime.now() - timedelta(hours=24)).isoformat(),)
+            reader = getattr(self.db_handler, '_reader', None)
+            if reader:
+                with reader() as cur:
+                    cur.execute(sql, params)
+                    heard = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+            else:
+                with self.db_handler.lock:
+                    self.db_handler.cursor.execute(sql, params)
+                    heard = {row[0]: (row[1], row[2]) for row in self.db_handler.cursor.fetchall()}
             now = datetime.now()
             for d in devices:
                 count, last = heard.get(d['device_id'], (0, None))
