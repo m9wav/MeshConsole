@@ -5,7 +5,7 @@
 import { html, setHTML, node, icon, on, debounce, cssVar } from '../lib/dom.js';
 import { VirtualList } from '../lib/vlist.js';
 import { packetKey, packetTypeOf, packetSummary, packetHops, packetParties, partyRef, typeFilterParams, hasCoords, signalHTML, backendBadge, fromRef, destRef, TYPE_FILTERS,
-    groupCopies, packetTime, packetPath, pathTravelled, lastHopGuess, rememberLastHops, guessReason, radioName, fmtOffset } from '../lib/packets.js';
+    groupCopies, strongestCopy, packetTime, packetPath, pathTravelled, lastHopGuess, rememberLastHops, guessReason, radioName, fmtOffset } from '../lib/packets.js';
 import { fmtList, fmtDateTime } from '../lib/time.js';
 import { attachNodePicker } from '../components/node-picker.js';
 import { mountMiniMap } from '../components/minimap.js';
@@ -182,14 +182,29 @@ const hopsHTML = (p) => {
     return hops === null ? '' : html`<span data-tip="${hops} hop${hops === 1 ? '' : 's'} from the sender">${hops}<small>h</small></span>`;
 };
 
+/** How strong, on a packet's own line. Heard more than once, it is the strongest of the
+ *  copies, and says so: each copy has its own strength under the row, and the first
+ *  heard is often the weakest (the sender itself, before any repeater). */
+function headSignal(g) {
+    if (g.copies.length < 2) return signalHTML(g.p);
+    const best = strongestCopy(g.copies);
+    const by = radioName(best.device_id, ctx.store.get('devices') || []);
+    return signalHTML(best, { note: `Strongest of ${g.copies.length} copies${by ? `, heard by ${by}` : ''}` });
+}
+
+/** What a row's own line shows that can change under it: which copy was heard first, how
+ *  many there are, and which is the strongest. */
+const headOf = (g) => `${packetKey(g.p)}:${g.copies.length}:${g.copies.length > 1 ? packetKey(strongestCopy(g.copies)) : ''}`;
+
 /** A row's own line is the copy heard first. What on it is that copy's and not the
  *  packet's: when it was heard, who passed it on, how strong, over how many hops. */
-function drawHead(el, p) {
+function drawHead(el, g) {
+    const p = g.p;
     const time = el.querySelector('.lv-time');
     time.textContent = fmtList(p.timestamp);
     time.setAttribute('data-tip', fmtDateTime(p.timestamp));
     el.querySelector('.lv-sum').textContent = packetSummary(p);
-    setHTML(el.querySelector('.lv-sig'), signalHTML(p));
+    setHTML(el.querySelector('.lv-sig'), headSignal(g));
     setHTML(el.querySelector('.lv-hops'), hopsHTML(p));
 }
 
@@ -218,10 +233,11 @@ function copiesTip(g) {
 function drawCopies(el, g) {
     // A copy heard before the one the row shows can come in after it (a radio on another
     // computer posts what it heard a moment later): the row's own line becomes that copy's.
-    const head = packetKey(g.p);
+    // And the strength on the line is that of the strongest copy, which a later one may be.
+    const head = headOf(g);
     if (el._head !== head) {
         el._head = head;
-        drawHead(el, g.p);
+        drawHead(el, g);
     }
     const n = g.copies.length;
     const open = isOpen(g);
@@ -291,7 +307,7 @@ function createRow(g) {
             <span class="lv-main"><span class="lv-who" role="gridcell"><span class="lv-from truncate">${ends ? partyRef(ends.from) : fromRef(p)}</span>
                 <span class="lv-arrow" aria-hidden="true">${icon('arrow-right')}</span><span class="lv-to truncate">${ends ? partyRef(ends.to) : destRef(p)}</span></span>
             <span class="lv-sum truncate" role="gridcell">${packetSummary(p)}</span></span>
-            <span class="lv-sig" role="gridcell">${signalHTML(p)}</span>
+            <span class="lv-sig" role="gridcell">${headSignal(g)}</span>
             <span class="lv-hops num" role="gridcell">${hopsHTML(p)}</span>
             <span class="lv-n" role="gridcell"></span>
         </div>`);
@@ -301,7 +317,7 @@ function createRow(g) {
         el._map = rowMap(p);
         el.append(el._map.host);
     }
-    el._head = packetKey(p);
+    el._head = headOf(g);
     drawCopies(el, g);
     return el;
 }

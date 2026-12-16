@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.23.0 (2026-12-16)
+
+### Changed
+
+- **One mark in the strip for the station's radios, with the list behind it.** The strip had a pill for every radio, and with several radios and feeders they ran off the page. It now carries one mark: the radio's name where there is one radio, otherwise how many are connected ("7 radios", "6 of 7 radios"), coloured by the worst of them. Clicking it lists every radio with its network, whether it is connected (a feeder: whether it is posting) and when it last heard a packet, and links to the radios on the Stats page (`#/stats?show=radios`).
+- **In Live, a packet heard more than once shows the signal of its strongest copy.** The strength on a packet's own line was that of the copy heard first, which is often the weakest (the sender itself, before any repeater). It is now that of the strongest copy, by RSSI and then SNR, and its tip says so and which radio heard it ("Strongest of 7 copies, heard by ..."). Each copy under the row still has its own, and clicking the packet's line still opens the copy heard first.
+- **When a radio last heard a packet.** `/stats/devices` gives `last_heard` and `seconds_since_heard` for every radio, from the packet log of the last day, and a feeder's card on the Stats page shows "Last heard" beside "Last post": posting is not hearing.
+
+### Fixed
+
+- **A feeder whose radio or receiver is not there no longer tells the station that all is well.** `meshconsole feeder` posted a heartbeat as soon as it started and every minute after, whatever the state of what it listened to. A receiver piped in with `--stdin` that could not start (its radio had hung), restarted with the feeder every minute by its service, therefore showed at the station as a feeder posting normally, with nothing heard. The feeder now posts heartbeats only while its source is there: with `--stdin`, from the program's first line of output (or once its output has stayed open 20 seconds) until it ends; with a radio of its own, while the radio's link is up. Frames already heard are still posted. A feeder with nothing to listen to shows as "not posting" after three minutes. Needs this version on the computer the feeder runs on.
+
 ## 4.22.1 (2026-12-15)
 
 ### Fixed

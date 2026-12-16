@@ -11,6 +11,7 @@ import json
 import os
 import struct
 import threading
+import time
 from datetime import datetime, timedelta
 
 import pytest
@@ -429,11 +430,16 @@ class TestStation:
 
     def test_the_stats_page_is_told_what_it_has_posted(self, tool):
         tool.connect_all()
+        tool.backends[0].ingest([])                 # it posts, and has heard nothing
+        (dev,) = tool.get_device_telemetry()
+        assert dev['connected'] is True and dev['last_heard'] is None and dev['seconds_since_heard'] is None
         tool.backends[0].ingest([heard(group_text())])
         assert tool.drain_packets()
         (dev,) = tool.get_device_telemetry()
         assert dev['feeder']['frames'] == 1 and dev['connected'] is True
         assert dev['packet_count_24h'] == 1 and dev['name'] == 'Bench radio'
+        # when it last heard something is told apart from when it last posted
+        assert dev['last_heard'] and 0 <= dev['seconds_since_heard'] < 60
 
     def test_the_supervisor_leaves_it_alone(self, tool):
         tool.connect_all()
@@ -739,6 +745,25 @@ class TestDashboard:
     def test_the_stats_card_of_a_feeder(self):
         stats = self._read('views', 'stats.js')
         assert 'if (dev.feeder) {' in stats and "'Feeder, not posting'" in stats
+        # posting is not hearing: the card gives both
+        assert "metric('Last post'" in stats and "metric('Last heard'" in stats
+
+    def test_the_strip_has_one_mark_for_the_radios_and_the_list_behind_it(self):
+        """However many radios, the strip does not run off the page: one
+        mark, and the list (with when each last heard a packet) under it."""
+        app = self._read('app.js')
+        draw = app[app.index('function renderDevices('):app.index('function radiosPanel(')]
+        assert 'id="radios-open" aria-haspopup="dialog"' in draw
+        assert "up === radios.length ? `${up} radios` : `${up} of ${radios.length} radios`" in draw
+        assert 'devices.map((d) => html`<span class="device-pill"' not in app      # not a pill a radio
+        panel = app[app.index('function radiosPanel('):app.index('function renderAuthButton(')]
+        assert "'Feeder, posting' : 'Feeder, not posting'" in panel
+        assert 'href="#/stats?show=radios"' in panel
+        assert "api.get('/stats/devices', { stream: 'radios-panel' })" in panel
+        assert "` · heard ${fmtDuration(dev.seconds_since_heard)} ago` : ' · nothing heard in a day'" in panel
+        assert "on($('#strip-devices'), 'click', '#radios-open', (e, btn) => openRadios(btn));" in app
+        stats = self._read('views', 'stats.js')
+        assert "toRadios = p.show === 'radios';" in stats and "el.querySelector('#sx-dev-h')" in stats
 
 
 # ── The sending side ──────────────────────────────────────────────
@@ -866,6 +891,25 @@ class TestUploader:
         up.step()
         assert len(st.posts) == 2 and st.posts[-1][2] == {'frames': []}
 
+    def test_says_nothing_while_what_it_listens_to_is_not_there(self):
+        """The radio is gone, or the program read has ended: a heartbeat
+        would tell the station that all is well.  Frames still waiting go."""
+        up, st, clock = uploader(heartbeat=60)
+        up.source(False)
+        up.step()
+        clock.now += 300
+        up.step()
+        assert st.posts == []
+        assert up.add('AABB')
+        up.step()
+        assert len(st.posts) == 1 and [f['raw'] for f in st.posts[-1][2]['frames']] == ['aabb']
+        clock.now += 61
+        up.step()
+        assert len(st.posts) == 1                   # still nothing to listen to
+        up.source(True)
+        up.step()
+        assert len(st.posts) == 2 and st.posts[-1][2] == {'frames': []}
+
     def test_kept_while_the_station_is_out_of_reach_then_sent(self):
         up, st, clock = uploader()
         up.add('aabb')
@@ -941,6 +985,56 @@ class TestLines:
         lines = ['{"hex": "aabb"}', 'noise', '{"ev": "stats"}', '{"hex": "ccdd", "snr": 3}']
         feeder_client.read_lines(up, io.StringIO('\n'.join(lines) + '\n'), threading.Event())
         assert up.waiting() == 2
+
+
+    def test_a_program_is_there_from_its_first_line(self):
+        up, st, clock = uploader(heartbeat=60)
+        up.source(False)
+        seen = []
+
+        class Lines:
+            def __iter__(self):
+                up.step()
+                seen.append(len(st.posts))          # it has said nothing yet
+                yield '{"ev": "start"}\n'
+                up.step()
+                seen.append(len(st.posts))          # one line, of any kind: it is there
+
+        feeder_client.read_lines(up, Lines(), threading.Event())
+        assert seen == [0, 1] and st.posts[0][2] == {'frames': []}
+        clock.now += 61
+        up.step()
+        assert len(st.posts) == 1                   # the program has ended: nothing more is said
+
+    def test_a_program_that_ends_at_once_was_never_there(self):
+        up, st, _ = uploader()
+        up.source(False)
+        feeder_client.read_lines(up, io.StringIO(''), threading.Event())
+        up.step()
+        assert st.posts == []
+
+    def test_a_program_that_stays_is_there_though_it_says_nothing(self):
+        up, st, _ = uploader()
+        up.source(False)
+        gate = threading.Event()
+
+        class Quiet:
+            def __iter__(self):
+                gate.wait(5)
+                return iter(())
+
+        reader = threading.Thread(target=feeder_client.read_lines, args=(up, Quiet(), threading.Event()),
+                                  kwargs={'settle': 0.05})
+        reader.start()
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not up._source_up:
+                time.sleep(0.01)
+            up.step()
+            assert len(st.posts) == 1 and st.posts[0][2] == {'frames': []}
+        finally:
+            gate.set()
+            reader.join(5)
 
 
 class TestSettingUp:
@@ -1022,6 +1116,23 @@ class TestSettingUp:
         sent = [f['raw'] for _, _, body in st.posts for f in body['frames']]
         assert sent == ['aabb', 'ccdd']
         assert all(k == KEY and a == 'https://station.example/api/feeder' for a, k, _ in st.posts)
+
+    def test_a_receiver_that_cannot_start_is_not_reported_as_there(self, tmp_path, monkeypatch):
+        """The program piped in ended without a word (its radio is gone) and
+        whatever runs the pair starts them again every minute: no start of
+        the feeder may post, or the station shows a radio that hears nothing
+        as connected."""
+        st = Station()
+        key = tmp_path / 'key'
+        key.write_text(KEY)
+        key.chmod(0o600)
+        real = feeder_client.Uploader
+        monkeypatch.setattr(feeder_client, 'Uploader',
+                            lambda address, key, **kw: real(address, key, post=st, **kw))
+        for _ in range(3):
+            assert feeder_client.run('https://station.example', key_file=str(key), stdin=True,
+                                     stream=io.StringIO('')) == 0
+        assert st.posts == []
 
 
 class TestCommand:

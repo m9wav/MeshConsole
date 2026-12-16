@@ -1692,13 +1692,24 @@ class MeshtasticTool:
         try:
             with self.db_handler.lock:
                 self.db_handler.cursor.execute('''
-                    SELECT device_id, COUNT(*) FROM packets
+                    SELECT device_id, COUNT(*), MAX(timestamp) FROM packets
                     WHERE timestamp >= ?
                     GROUP BY +device_id
                 ''', ((datetime.now() - timedelta(hours=24)).isoformat(),))
-                counts = {row[0]: row[1] for row in self.db_handler.cursor.fetchall()}
+                heard = {row[0]: (row[1], row[2]) for row in self.db_handler.cursor.fetchall()}
+            now = datetime.now()
             for d in devices:
-                d['packet_count_24h'] = counts.get(d['device_id'], 0)
+                count, last = heard.get(d['device_id'], (0, None))
+                d['packet_count_24h'] = count
+                # When this radio last heard a packet that was logged, within
+                # the day: a radio can be connected and hear nothing.
+                d['last_heard'] = last
+                d['seconds_since_heard'] = None
+                if last:
+                    try:
+                        d['seconds_since_heard'] = max(0, int((now - datetime.fromisoformat(str(last))).total_seconds()))
+                    except ValueError:
+                        d['last_heard'] = None
         except Exception as e:
             logger.debug(f"Per-device packet counts unavailable: {e}")
 

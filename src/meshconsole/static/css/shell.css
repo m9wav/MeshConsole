@@ -270,6 +270,28 @@
     flex: none;
 }
 
+/* The mark for the station's radios: it opens the list of them. */
+button.device-pill {
+    font-family: inherit;
+    cursor: pointer;
+}
+
+button.device-pill:hover,
+button.device-pill[aria-expanded="true"] {
+    border-color: var(--border-strong);
+    color: var(--text);
+}
+
+.device-pill > svg {
+    flex: none;
+    width: 14px;
+    height: 14px;
+}
+
+.device-pill .count {
+    display: none;
+}
+
 .device-pill .kind {
     font-weight: 600;
     font-size: var(--text-2xs);
@@ -438,6 +460,10 @@
 
     .device-pill .label {
         display: none;
+    }
+
+    .device-pill .count {
+        display: inline;
     }
 
     .strip-stream .text {

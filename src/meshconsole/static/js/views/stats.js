@@ -20,6 +20,7 @@ let ctx;
 let el;
 let cleanups = [];
 let net = '';
+let toRadios = false;     // the address asks for the radios (the strip's list links here)
 let data = null;          // { stats, split:{meshtastic,meshcore}, devices, health }
 let loadedAt = 0;
 let loading = false;
@@ -172,6 +173,7 @@ function deviceCard(dev) {
             ${metric('Frames taken', num(f.frames) === null ? null : fmtInt(f.frames))}
             ${metric('Refused', num(f.refused) === null ? null : fmtInt(f.refused))}
             ${metric('Last post', num(f.seconds_since_post) === null ? null : `${ctx.time.fmtDuration(f.seconds_since_post)} ago`)}
+            ${dev.seconds_since_heard === undefined ? '' : metric('Last heard', num(dev.seconds_since_heard) === null ? 'not in a day' : `${ctx.time.fmtDuration(dev.seconds_since_heard)} ago`)}
             ${metric('Logged 24 h', fmtInt(dev.packet_count_24h || 0))}`;
     } else if (mc) {
         const radio = s.radio || {};
@@ -283,6 +285,14 @@ function syncNets() {
     els.nets.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', b.dataset.net === net ? 'true' : 'false'));
 }
 
+/** Bring the radios into view, once, when the address asked for them. */
+function showRadios() {
+    if (!toRadios || els.body.hidden) return;
+    toRadios = false;
+    const head = el.querySelector('#sx-dev-h');
+    if (head) head.scrollIntoView({ block: 'start' });
+}
+
 function renderAll() {
     els.state.hidden = true;
     els.body.hidden = false;
@@ -293,6 +303,7 @@ function renderAll() {
     drawCharts();
     renderStamp();
     syncNets();
+    showRadios();
     els.scope.textContent = net ? `${(NETS.find((n) => n.id === net) || NETS[0]).label} only` : 'all networks';
 }
 
@@ -439,6 +450,8 @@ export default {
     },
 
     onRoute(p) {
+        toRadios = p.show === 'radios';
+        showRadios();
         const next = p.net === 'meshtastic' || p.net === 'meshcore' ? p.net : '';
         if (next !== net) {
             net = next;

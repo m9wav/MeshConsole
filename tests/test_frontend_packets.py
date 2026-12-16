@@ -197,6 +197,25 @@ assert.equal(m.packetParties(null), null);
     const mid = row('F', 10.405, { device_id: 'feeder:far' });
     assert.deepEqual(m.groupCopies([mid, ...own.slice().reverse()])[0].copies, [own[0], mid, own[1]]);
 
+    // Of the copies of a packet, the one heard strongest: by RSSI, then by SNR.
+    {
+        const copy = (rssi, snr) => ({ id: id++, backend: 'meshcore', raw_packet: { ...(rssi === null ? {} : { rssi }), ...(snr === null ? {} : { snr }) } });
+        const weak = copy(-105, 9), strong = copy(-56, 11.5), clean = copy(-71, 13.5);
+        assert.equal(m.strongestCopy([weak, strong, clean]), strong);
+        assert.equal(m.strongestCopy([clean, weak]), clean);
+        const level = copy(-70, 13), better = copy(-70, 13.5);
+        assert.equal(m.strongestCopy([level, better]), better);          // as strong: the cleaner
+        assert.equal(m.strongestCopy([level, copy(-70, 13)]), level);    // nothing between them: the first
+        const bare = copy(null, null), snrOnly = copy(null, 4);
+        assert.equal(m.strongestCopy([bare, snrOnly, weak]), weak);      // one that gives no strength comes after
+        assert.equal(m.strongestCopy([bare, snrOnly]), snrOnly);
+        assert.equal(m.strongestCopy([bare]), bare);
+        assert.equal(m.strongestCopy([]), null);
+        // whose figures they are is said where that is needed
+        assert.ok(String(m.signalHTML(strong, { note: 'Strongest of 3 copies, heard by Bench' })).includes('data-tip="Strongest of 3 copies, heard by Bench: RSSI -56 dBm · SNR 11.5 dB"'));
+        assert.ok(String(m.signalHTML(strong)).includes('data-tip="RSSI -56 dBm · SNR 11.5 dB"'));
+    }
+
     // Rows with nothing to go by, or no time, are never put together.
     assert.equal(m.groupCopies([row('', 1), row('', 1), row(undefined, 1)]).length, 3);
     assert.equal(m.groupCopies([{ id: 1, packet_key: 'Z' }, { id: 2, packet_key: 'Z' }]).length, 2);

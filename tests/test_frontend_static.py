@@ -624,16 +624,33 @@ class TestOnePacketOnce:
         # shut) and its own line is drawn again from that copy.
         live = _read(self.LIVE)
         draw = live[live.index('function drawCopies('):live.index('function toggleCopies(')]
-        assert 'const head = packetKey(g.p);' in draw
-        assert 'if (el._head !== head) {' in draw and 'drawHead(el, g.p);' in draw
+        assert 'const head = headOf(g);' in draw
+        assert 'if (el._head !== head) {' in draw and 'drawHead(el, g);' in draw
         head = live[live.index('function drawHead('):live.index('function copiesHTML(')]
         for cell in ('.lv-time', '.lv-sum', '.lv-sig', '.lv-hops'):
             assert f"el.querySelector('{cell}')" in head
         made = live[live.index('function createRow('):live.index('const uniqMode')]
-        assert made.index('el._head = packetKey(p);') < made.index('drawCopies(el, g);')
+        assert made.index('el._head = headOf(g);') < made.index('drawCopies(el, g);')
+        # what the line shows changes with the copy heard first, and with every further copy
+        assert "const headOf = (g) => `${packetKey(g.p)}:${g.copies.length}:${g.copies.length > 1 ? packetKey(strongestCopy(g.copies)) : ''}`;" in live
         # the delays under a packet count from the copy heard first
         subs = live[live.index('function copiesHTML('):live.index('function copiesTip(')]
         assert 'const t0 = packetTime(g.p);' in subs
+
+    def test_a_packet_heard_more_than_once_shows_its_strongest_copy(self):
+        # How strong is one copy's. On the packet's own line it is that of the strongest
+        # copy, said to be so; each copy under the row has its own.
+        live = _read(self.LIVE)
+        head = live[live.index('function headSignal('):live.index('const headOf')]
+        assert 'if (g.copies.length < 2) return signalHTML(g.p);' in head
+        assert 'const best = strongestCopy(g.copies);' in head
+        assert "signalHTML(best, { note: `Strongest of ${g.copies.length} copies${by ? `, heard by ${by}` : ''}` })" in head
+        made = live[live.index('function createRow('):live.index('const uniqMode')]
+        assert '<span class="lv-sig" role="gridcell">${headSignal(g)}</span>' in made
+        drawn = live[live.index('function drawHead('):live.index('function copiesHTML(')]
+        assert "setHTML(el.querySelector('.lv-sig'), headSignal(g));" in drawn
+        subs = live[live.index('function copiesHTML('):live.index('function copiesTip(')]
+        assert '<span class="lv-sub-sig">${signalHTML(c)}</span>' in subs
 
     def test_a_short_first_page_is_topped_up(self):
         live = _read(self.LIVE)

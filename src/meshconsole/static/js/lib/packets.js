@@ -177,6 +177,22 @@ export function packetSignal(p) {
     return { rssi: rssi === 0 ? null : rssi, snr, level };
 }
 
+/** Of the copies of one packet, the one heard strongest: by RSSI, then by SNR. A copy
+ *  that gives neither comes after every one that does. */
+export function strongestCopy(copies) {
+    let best = null;
+    let most = null;
+    for (const c of copies || []) {
+        const s = packetSignal(c);
+        const has = [s.rssi === null ? -Infinity : s.rssi, s.snr === null ? -Infinity : s.snr];
+        if (!best || has[0] > most[0] || (has[0] === most[0] && has[1] > most[1])) {
+            best = c;
+            most = has;
+        }
+    }
+    return best;
+}
+
 /** Hops travelled, when it can be known. */
 export function packetHops(p) {
     const r = rawOf(p);
@@ -549,10 +565,11 @@ export function packetSummary(p, { names = false } = {}) {
 }
 
 /** Signal bars fragment. */
-export function signalHTML(p, { numbers = true } = {}) {
+export function signalHTML(p, { numbers = true, note = '' } = {}) {
     const s = packetSignal(p);
     if (!s.level && s.rssi === null && s.snr === null) return html`<span class="sig faint">—</span>`;
-    const tip = [s.rssi !== null ? `RSSI ${s.rssi} dBm` : '', s.snr !== null ? `SNR ${s.snr} dB` : ''].filter(Boolean).join(' · ');
+    const figures = [s.rssi !== null ? `RSSI ${s.rssi} dBm` : '', s.snr !== null ? `SNR ${s.snr} dB` : ''].filter(Boolean).join(' · ');
+    const tip = note ? `${note}: ${figures}` : figures;      // (whose figures they are, where that needs saying)
     return html`<span class="sig" data-level="${s.level}" data-tip="${tip}">
         <span class="sig-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>${numbers
             ? html`<span>${s.rssi !== null ? s.rssi : ''}${s.rssi !== null && s.snr !== null ? '/' : ''}${s.snr !== null ? s.snr : ''}</span>` : ''}

@@ -56,6 +56,9 @@ SPOOL_FRAMES = 2000
 #: With nothing heard, say so this often: it is how the station knows the
 #: feeder is still there.
 HEARTBEAT_SECONDS = 60.0
+# A program read with --stdin that has written nothing yet is taken to be
+# there once its output has stayed open this long.
+SOURCE_SETTLE_SECONDS = 20.0
 #: A radio on a serial port is never reconnected faster than this: rapid
 #: reconnects have corrupted the storage of some boards.
 RECONNECT_SECONDS = 30.0
@@ -196,6 +199,7 @@ class Uploader:
         self._batch: list = []
         self._batch_name = ''
         self._last_ok: float | None = None
+        self._source_up = True
         self._failures = 0
         self._said = ''                         # the last trouble reported, so it is said once
         self.heard = 0
@@ -230,6 +234,13 @@ class Uploader:
                 self._frames.popleft()
                 self.dropped += 1
 
+    def source(self, up: bool) -> None:
+        """Say whether the radio, or the program, this feeder listens to is
+        there.  While it is not, no heartbeat is posted (frames still
+        waiting are): a feeder with nothing to listen to must not tell the
+        station that all is well."""
+        self._source_up = bool(up)
+
     def step(self) -> float:
         """Post what is waiting (or a heartbeat when one is due).  Returns the
         seconds to wait before the next round."""
@@ -244,7 +255,7 @@ class Uploader:
             if not self._batch and head:
                 self._batch, self._batch_name = head, secrets.token_hex(8)
             batch = list(self._batch)
-        due = self._last_ok is None or now - self._last_ok >= self._heartbeat
+        due = self._source_up and (self._last_ok is None or now - self._last_ok >= self._heartbeat)
         if not batch and not due:
             return 1.0
         frames = []
@@ -360,14 +371,29 @@ def frame_from_line(line: str, now: float | None = None) -> Optional[tuple[str, 
     return raw, obj.get('snr'), obj.get('rssi'), age
 
 
-def read_lines(uploader: Uploader, stream, stop: threading.Event) -> None:
-    """Feed ``uploader`` from lines of JSON until the stream ends."""
-    for line in stream:
-        if stop.is_set():
-            break
-        frame = frame_from_line(line)
-        if frame is not None:
-            uploader.add(*frame)
+def read_lines(uploader: Uploader, stream, stop: threading.Event,
+               settle: float = SOURCE_SETTLE_SECONDS) -> None:
+    """Feed ``uploader`` from lines of JSON until the stream ends.
+
+    The program writing the lines is taken to be there from its first line,
+    or once the stream has stayed open ``settle`` seconds.  One that ends at
+    once (its radio is gone, and whatever runs it starts it again and
+    again) never has the feeder say that it is alive.
+    """
+    there = threading.Timer(settle, uploader.source, args=(True,))
+    there.daemon = True
+    there.start()
+    try:
+        for line in stream:
+            if stop.is_set():
+                break
+            uploader.source(True)
+            frame = frame_from_line(line)
+            if frame is not None:
+                uploader.add(*frame)
+    finally:
+        there.cancel()
+        uploader.source(False)
 
 
 async def _listen_to_radio(uploader: Uploader, source: dict, stop: threading.Event) -> None:
@@ -401,6 +427,7 @@ async def _listen_to_radio(uploader: Uploader, source: dict, stop: threading.Eve
                 raise ConnectionError("the radio did not answer")
             radio.subscribe(EventType.RX_LOG_DATA, on_frame)
             radio.subscribe(EventType.DISCONNECTED, on_lost)
+            uploader.source(True)
             logger.info(f"Feeder: listening to the radio ({source['what']})")
             while not stop.is_set() and not lost.is_set():
                 await asyncio.sleep(0.5)
@@ -409,6 +436,7 @@ async def _listen_to_radio(uploader: Uploader, source: dict, stop: threading.Eve
         except Exception as e:
             logger.warning(f"Feeder: the radio is not there ({e or e.__class__.__name__})")
         finally:
+            uploader.source(False)
             if radio is not None:
                 try:
                     await radio.disconnect()
@@ -450,6 +478,7 @@ def run(url: str, *, key_file: str | None = None, usb: str | None = None, tcp: s
     source = None if stdin else radio_source(usb, tcp, ble, ble_pin)
     stop = stop or threading.Event()
     uploader = Uploader(address, key)
+    uploader.source(False)      # until the radio answers, or the program read says something
     poster = threading.Thread(target=uploader.run, args=(stop,), name='feeder-post', daemon=True)
     poster.start()
     logger.info(f"Feeder: posting to {address}")

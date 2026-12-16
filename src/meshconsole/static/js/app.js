@@ -3,12 +3,12 @@ import { html, setHTML, icon, hydrateIcons, on, $ } from './lib/dom.js';
 import { api } from './lib/api.js';
 import { store, bus, applyPrefs, setPref, resolvedTheme } from './lib/state.js';
 import { router } from './lib/router.js';
-import { setServerOffset } from './lib/time.js';
+import { setServerOffset, fmtDuration } from './lib/time.js';
 import { sse } from './lib/sse.js';
 import { auth } from './lib/auth.js';
 import { nodes } from './lib/nodes.js';
 import { deviceLabel } from './lib/packets.js';
-import { toast, initTooltips, openModal, errorState, closePopover } from './lib/ui.js';
+import { toast, initTooltips, openModal, errorState, closePopover, openPopover } from './lib/ui.js';
 import { openPalette } from './lib/palette.js';
 import { createContext } from './lib/ctx.js';
 import { AUTHOR, REPO_URL } from './lib/brand.js';
@@ -146,29 +146,95 @@ function renderRate(rate) {
     if (!el.hidden) setHTML(el, html`<b>${rate}</b> pkt/min`);
 }
 
+/* ── The station's radios: one mark in the strip, the list behind it ───── */
+const STATE_TEXT = { connected: 'connected', reconnecting: 'not connected — retrying', down: 'not connected', idle: 'not posting' };
+const STATE_DOT = { connected: 'dot-ok', reconnecting: 'dot-warn dot-pulse', down: 'dot-bad', idle: '' };
+const STATE_ORDER = ['down', 'reconnecting', 'idle', 'connected'];     // the worst first
+
+function radioOf(d) {
+    const mc = d.type === 'meshcore';
+    const name = deviceLabel(d, { bare: true });
+    // connected | reconnecting (configured, link down, supervisor retrying) | down (never seen)
+    // | idle (a feeder that is not posting: a radio on another computer, nothing here to retry)
+    const state = d.connected ? 'connected' : d.feeder ? 'idle' : (d.local_node_id || name) ? 'reconnecting' : 'down';
+    return {
+        d, name, state,
+        kind: mc ? 'MC' : d.type === 'meshtastic' ? 'MT' : (d.type || '?'),
+        full: (mc ? 'MeshCore' : d.type === 'meshtastic' ? 'Meshtastic' : 'Radio') + (d.feeder ? ' feeder' : ''),
+    };
+}
+
+/** "All 4 connected", "5 of 7 connected, 1 not connected — retrying, 1 not posting" */
+function radiosSummary(radios) {
+    const n = radios.length;
+    const count = (state) => radios.filter((r) => r.state === state).length;
+    const up = count('connected');
+    const head = up < n ? `${up} of ${n} connected` : n === 1 ? 'Connected' : `All ${n} connected`;
+    const rest = STATE_ORDER.filter((st) => st !== 'connected' && count(st)).map((st) => `${count(st)} ${STATE_TEXT[st]}`);
+    return [head, ...rest].join(', ');
+}
+
+let radiosDrawn = '';
+let radiosPop = null;
+
+/** However many radios the station has, the strip carries one mark for them: the one
+ *  radio by its name, or how many of them are connected. The list is behind it. */
 function renderDevices(devices) {
     const el = $('#strip-devices');
     if (!devices || !devices.length) {
+        radiosDrawn = '';
         setHTML(el, store.get('status')
             ? html`<span class="device-pill" data-connected="false">${icon('unplug')}<span class="label">No radios connected</span></span>`
             : html``);
         return;
     }
-    setHTML(el, html`${devices.map((d) => {
-        const mc = d.type === 'meshcore';
-        const kind = mc ? 'MC' : d.type === 'meshtastic' ? 'MT' : (d.type || '?');
-        const full = (mc ? 'MeshCore' : d.type === 'meshtastic' ? 'Meshtastic' : 'Radio') + (d.feeder ? ' feeder' : '');
-        const name = deviceLabel(d, { bare: true });
-        // connected | reconnecting (configured, link down, supervisor retrying) | down (never seen)
-        // | idle (a feeder that is not posting: a radio on another computer, nothing here to retry)
-        const state = d.connected ? 'connected' : d.feeder ? 'idle' : (d.local_node_id || name) ? 'reconnecting' : 'down';
-        const stateText = { connected: 'connected', reconnecting: 'not connected — retrying', down: 'not connected', idle: 'not posting' }[state];
-        const tip = `${full}${name ? ` · ${name}` : ''} · ${stateText}`;
-        return html`<span class="device-pill" data-backend="${d.type}" data-connected="${d.connected ? 'true' : 'false'}" data-state="${state}" data-tip="${tip}">
-            <span class="dot ${state === 'connected' ? 'dot-ok' : state === 'reconnecting' ? 'dot-warn dot-pulse' : state === 'idle' ? '' : 'dot-bad'}"></span><span class="kind">${kind}</span>${
-            name ? html`<span class="label truncate">${name}</span>` : html`<span class="label">${state === 'connected' ? full : 'offline'}</span>`}
-            <span class="sr-only">${stateText}</span></span>`;
-    })}`);
+    const radios = devices.map(radioOf);
+    // Drawn again only when what it shows has changed: its list may be open under it.
+    const drawn = radios.map((r) => `${r.d.device_id}|${r.name}|${r.state}`).join('\n');
+    if (drawn === radiosDrawn && el.firstElementChild) return;
+    radiosDrawn = drawn;
+    if (radiosPop && radiosPop.isConnected) closePopover();
+    const up = radios.filter((r) => r.state === 'connected').length;
+    const worst = STATE_ORDER.find((st) => radios.some((r) => r.state === st));
+    const one = radios.length === 1 ? radios[0] : null;
+    const label = one ? (one.name || (one.state === 'connected' ? one.full : 'offline'))
+        : up === radios.length ? `${up} radios` : `${up} of ${radios.length} radios`;
+    const tip = one ? `${one.full}${one.name ? ` · ${one.name}` : ''} · ${STATE_TEXT[one.state]}` : `Radios: ${radiosSummary(radios)}`;
+    setHTML(el, html`<button type="button" class="device-pill" id="radios-open" aria-haspopup="dialog" aria-expanded="false"
+            data-backend="${one ? one.d.type : ''}" data-connected="${up === radios.length ? 'true' : 'false'}" data-state="${worst}" data-tip="${tip}">
+        <span class="dot ${STATE_DOT[worst]}"></span>${one ? html`<span class="kind">${one.kind}</span>` : icon('radio')}<span class="label truncate">${label}</span>${
+        one ? '' : html`<span class="count num" aria-hidden="true">${up}/${radios.length}</span>`}
+        <span class="sr-only">${one ? STATE_TEXT[one.state] : ''}</span></button>`);
+}
+
+function radiosPanel(radios) {
+    return html`<div class="radios-pop">
+        <div class="radios-head"><span>Radios</span><span class="faint">${radiosSummary(radios)}</span></div>
+        <ul class="radios-list">${radios.map((r) => html`<li class="radios-item" data-state="${r.state}" data-backend="${r.d.type}">
+            <span class="dot ${STATE_DOT[r.state]}"></span><span class="kind">${r.kind}</span>
+            <span class="radios-text"><span class="radios-name truncate">${r.name || r.full}</span>
+            <span class="radios-sub">${r.d.feeder ? (r.d.connected ? 'Feeder, posting' : 'Feeder, not posting') : STATE_TEXT[r.state]}<span data-heard="${r.d.device_id}"></span></span></span>
+        </li>`)}</ul>
+        <a class="radios-more" href="#/stats?show=radios">${icon('chart-column')}<span>Radio details in Stats</span></a>
+    </div>`;
+}
+
+/** The list of radios under the strip's mark. When each last heard a packet is asked for
+ *  as it opens: a radio can be connected, or a feeder posting, and hear nothing. */
+async function openRadios(btn) {
+    const pop = openPopover(btn, radiosPanel((store.get('devices') || []).map(radioOf)));
+    radiosPop = pop;
+    if (!pop) return;                                       // it was open: now it is shut
+    try {
+        const d = await api.get('/stats/devices', { stream: 'radios-panel' });
+        if (!pop.isConnected) return;
+        ((d && d.devices) || []).forEach((dev) => {
+            const at = [...pop.querySelectorAll('[data-heard]')].find((h) => h.dataset.heard === dev.device_id);
+            if (!at || dev.seconds_since_heard === undefined) return;        // (an older server does not say)
+            at.textContent = Number.isFinite(dev.seconds_since_heard)
+                ? ` · heard ${fmtDuration(dev.seconds_since_heard)} ago` : ' · nothing heard in a day';
+        });
+    } catch (e) { /* the list stands without it */ }
 }
 
 function renderAuthButton(a) {
@@ -305,6 +371,7 @@ function boot() {
     });
     $('#auth-button').addEventListener('click', () => (store.get('auth').authenticated ? auth.logout() : auth.login()));
     on(document, 'click', '#tab-more', openMore);
+    on($('#strip-devices'), 'click', '#radios-open', (e, btn) => openRadios(btn));
 
     store.subscribe('stream', renderStream, true);
     store.subscribe('rate', renderRate, true);
