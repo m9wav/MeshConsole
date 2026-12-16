@@ -1,5 +1,22 @@
 # Changelog
 
+## 4.27.0 (2026-12-16)
+
+### Added
+
+- **"Probably online" for a repeater seen relaying.** A repeater can go days without announcing itself while quietly passing other stations' traffic on. Opening such a node used to read "Offline" (the panel judged it from direct sightings only) even while the nodes list — which already counts a relay sighting — showed it alive. The panel now takes the fresher of the two: when that is a relay sighting it reads "Probably online — seen relaying traffic …", otherwise Online/Quiet/Offline as before. `/api/node` returns `last_relayed` alongside `last_seen` (kept apart, so `last_seen` stays what the node itself sent).
+
+### Fixed
+
+- **A near-antipodal node no longer stops route decoding.** A great-circle distance could round just past its domain and raise, which silently halted route learning for every packet until that node's position changed.
+- **The live dashboard recovers from a refused stream reconnect.** If the live-update stream was refused on reconnect (the per-address cap, or the server restarting behind a proxy), the page stayed on "Reconnecting" and polled every few seconds indefinitely; it now retries the stream and recovers. A response whose body stalls after its headers is also no longer able to freeze the Live, Stats and node refreshes.
+- **Signing out clears private messages from Live at once.** Direct-message text already loaded into the Live list stayed on screen after sign-out until a reload; it is now cleared immediately.
+- **Things that only grew are bounded.** Channel-directory names replace per feed instead of piling up; the MeshCore contact table and the sightings index are capped and pruned, so a stream of adverts can no longer grow memory and slow every decode over a long uptime.
+- **`db prune --messages-days N` now deletes messages.** It previously reported success and removed nothing.
+- **Config and startup are more forgiving.** A blank or malformed numeric setting falls back to its default with a warning instead of killing the web server or crash-looping startup, and a malformed `MESHCONSOLE_DEVICE_CONFIGS` configures no devices rather than falling back to the configured radios.
+- **Alerts survive a clock jump.** Silences and cooldowns are measured on a monotonic clock, so an NTP step after boot no longer fires a burst of false "node offline" alerts.
+- **Lower-traffic reliability touches.** Request-path reads for the device-stats and topology views no longer hold the database writer lock; `/export` streams the window instead of loading it all into memory; the login limiter counts attempts atomically and bounds its table; the channel-directory fetch follows only http(s) redirects, has an overall deadline, and rejects markup in names; `/api/packet` with an out-of-range id returns 404 rather than 500; retention clamps an over-large age window; and the gunicorn entry point keeps live streams well below its thread count.
+
 ## 4.26.1 (2026-12-16)
 
 ### Fixed
