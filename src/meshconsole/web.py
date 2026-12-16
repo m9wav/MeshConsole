@@ -2475,6 +2475,17 @@ def create_app(orchestrator):
 
             first_seen = summary.get('first_seen')
             last_seen = summary.get('last_seen') or (live.last_seen if live else None)
+            # A repeater is often seen passing others' packets on long after its
+            # own last announcement -- being named on a path is being seen.  That
+            # sighting is kept apart from last_seen (which stays what was heard
+            # from the node itself), so the panel can say "probably still up --
+            # seen relaying" rather than call a working repeater offline.
+            last_relayed = None
+            if node_id.startswith('mc:'):
+                try:
+                    last_relayed = path_solver.relayed_at(node_id[3:])
+                except Exception as e:
+                    logger.debug(f"Relay sighting for {node_id} unavailable: {e}")
             packets_24h = summary.get('packets_24h', 0)
             port_counts = dict(summary.get('port_counts', {}))
             if heard:
@@ -2525,6 +2536,7 @@ def create_app(orchestrator):
                 'role': info.get('role') or '',
                 'first_seen': first_seen,
                 'last_seen': last_seen,
+                'last_relayed': last_relayed,
                 'position': position,
                 'telemetry': telemetry,
                 'packets_24h': packets_24h,

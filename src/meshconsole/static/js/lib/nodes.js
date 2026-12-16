@@ -72,6 +72,31 @@ export function nodeState(lastSeen) {
     return 'offline';
 }
 
+/** A node's presence for its panel, taking relaying into account.
+ *
+ * `lastHeard` is when the node itself was heard (its own packets or, for a
+ * channel sender, a message under its name — see `heardAs`). `relayed` is when
+ * it was last seen passing other stations' packets on, or null. A repeater can
+ * go days without announcing itself while quietly relaying all the while, so
+ * when relaying is the fresher evidence we trust it and call the node *probably*
+ * online — the same sighting the nodes list already counts, just said plainly
+ * here instead of reading as "offline".
+ *
+ * Returns `{ level, probable, at }`: `level` is online/stale/offline from the
+ * freshest evidence (same thresholds as `nodeState`); `probable` is true when
+ * that evidence is a relay sighting rather than a direct one; `at` is the
+ * timestamp the level was judged from. */
+export function nodePresence(lastHeard, relayed) {
+    const directAge = ageSeconds(lastHeard);
+    const relayAge = ageSeconds(relayed);
+    const byRelay = relayAge < directAge;          // relaying is the fresher evidence
+    const age = byRelay ? relayAge : directAge;
+    let level = 'offline';
+    if (age < 30 * 60) level = 'online';
+    else if (age < 24 * 3600) level = 'stale';
+    return { level, probable: byRelay && level !== 'offline', at: byRelay ? relayed : lastHeard };
+}
+
 /** What a node's panel counts as the node being heard, from /api/node's answer.
  *
  * A MeshCore channel message names its sender but carries no key.  Where one

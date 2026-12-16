@@ -285,6 +285,9 @@ textarea.input {
 .dot-warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
 .dot-bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .dot-info { background: var(--info); box-shadow: 0 0 0 3px var(--info-soft); }
+/* "Probably online": a hollow green ring — alive by inference (seen relaying),
+   not the solid dot of a direct sighting. */
+.dot-maybe { background: transparent; box-shadow: inset 0 0 0 2px var(--ok), 0 0 0 3px var(--ok-soft); }
 
 .dot-pulse {
     animation: dot-pulse 2.4s var(--ease) infinite;
@@ -319,6 +322,10 @@ textarea.input {
 .badge-warn { background: var(--warn-soft); color: var(--warn); }
 .badge-bad { background: var(--bad-soft); color: var(--bad); }
 .badge-info { background: var(--info-soft); color: var(--info); }
+/* "Probably online": the green of "online" with a thin outline, so it reads as
+   hopeful but tentative — the node is inferred up from relaying, not confirmed. */
+.badge-maybe { background: var(--ok-soft); color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok); }
+.badge-maybe > .icon { width: 12px; height: 12px; }
 .badge-accent { background: var(--accent-soft); color: var(--accent); }
 
 .badge-type {

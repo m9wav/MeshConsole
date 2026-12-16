@@ -495,6 +495,17 @@ class PathSolver:
             found = {key: self._relaying(seen, floor) for key, seen in self._relays.items()}
         return {key: when for key, when in found.items() if when}
 
+    def relayed_at(self, key: str) -> str | None:
+        """When one node was last seen passing packets on within the period, or
+        ``None`` -- the single-node form of :meth:`relayed`, looked up by the
+        first twelve characters of its key.  Same evidence bar (three bytes
+        once, or two on two different days), so a node a panel shows as
+        "probably still up -- seen relaying" is exactly one the lists count.
+        """
+        self._index()
+        with self._relays_lock:
+            return self._relaying(self._relays.get(str(key or "").lower()[:12]), self._floor)
+
     def _current(self, node: dict) -> bool:
         floor = self._floor
         return (not floor or node['heard'] >= floor

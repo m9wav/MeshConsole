@@ -395,3 +395,29 @@ class TestWhoIsStillThere:
     def test_a_solver_with_nowhere_to_keep_sightings_has_nothing_to_read(self):
         assert PathSolver(nodes=lambda: NODES, keep_days=30).relays_read == 0
 
+
+class TestRelayedAt:
+    """`relayed_at` is the single-node form of `relayed`, for a node's panel."""
+
+    def test_it_matches_what_relayed_gives_for_that_node(self):
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(2))
+        assert s.relayed_at(TWIN) == s.relayed()[TWIN] == _ago(2)
+
+    def test_a_node_never_seen_relaying_is_none(self):
+        s = _two_moors(twin_heard_days=200)
+        assert s.relayed_at(TWIN) is None                      # nothing learnt yet
+        assert s.relayed_at('ee0000000000') is None            # not a node it has seen
+
+    def test_the_key_is_taken_to_its_first_twelve_characters(self):
+        # A node id carries a longer key; the relay index is by the first twelve.
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(2))
+        assert s.relayed_at(TWIN + 'ffffffff') == _ago(2)
+        assert s.relayed_at(TWIN.upper()) == _ago(2)
+
+    def test_a_sighting_too_old_for_the_period_does_not_count(self):
+        s = _two_moors(twin_heard_days=200)
+        s.learn('aa1100bb5500cc3300', 3, when=_ago(40))        # beyond keep_days=30
+        assert s.relayed_at(TWIN) is None
+

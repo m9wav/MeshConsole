@@ -8,7 +8,7 @@
 import { html, icon, setHTML, node, copyText, on } from '../lib/dom.js';
 import { api } from '../lib/api.js';
 import { openDrawer, closeDrawer, toast, errorState } from '../lib/ui.js';
-import { nodes, nodeState, isNodeId, heardAs } from '../lib/nodes.js';
+import { nodes, nodeState, nodePresence, isNodeId, heardAs } from '../lib/nodes.js';
 import { parseTs, fmtDateTime, fmtSmart, agoLong, fmtDuration } from '../lib/time.js';
 import { packetType, packetTypeOf, packetSummary, packetSignal, hasCoords, backendBadge, nodeRef, rawOf, isSenderName } from '../lib/packets.js';
 import { mountMiniMap } from './minimap.js';
@@ -60,6 +60,7 @@ async function fetchNode(id) {
         role: user.role || '',
         first_seen: null,
         last_seen: (dir && dir.lastSeen) || (from[0] && from[0].timestamp) || null,
+        last_relayed: null,            // the directory's lastSeen already folds relaying in
         position: pos ? { lat: +pos.latitude, lon: +pos.longitude, alt: num(pos.altitude), ts: pos.timestamp } : null,
         telemetry: tel ? {
             battery: num(tel.battery_level), voltage: num(tel.voltage), channel_util: num(tel.channel_util),
@@ -121,7 +122,16 @@ function renderDetail(body, d, ctx, drawer) {
 
     const namesakes = byName ? 0 : nodes.named(d.name).length;
     const heard = heardAs(d, namesakes);
-    const state = nodeState(heard.lastHeard);
+    // A repeater heard from days ago may still be relaying others' traffic right
+    // now; when that is the fresher sighting we say "probably online" rather than
+    // let a working node read as offline (the nodes list counts the same thing).
+    const presence = nodePresence(heard.lastHeard, d.last_relayed);
+    const state = presence.level;
+    const probable = presence.probable;
+    const statusLabel = probable ? 'Probably online' : STATE_LABEL[state];
+    // Classes for the plain (not-probable) badge; the probable one styles itself.
+    const statusBadge = STATE_BADGE[state];
+    const statusDot = state === 'online' ? 'dot-ok' : state === 'stale' ? 'dot-warn' : '';
 
     const tiles = [];
     tiles.push(tile('Last heard', heard.lastHeard ? agoLong(heard.lastHeard) : '—', '', heard.lastHeard ? fmtDateTime(heard.lastHeard, false) : ''));
@@ -141,7 +151,9 @@ function renderDetail(body, d, ctx, drawer) {
     setHTML(body, html`
         <section class="drawer-section">
             <div class="nd-id">
-                <span class="badge ${STATE_BADGE[state]}"><span class="dot ${state === 'online' ? 'dot-ok' : state === 'stale' ? 'dot-warn' : ''}"></span>${STATE_LABEL[state]}</span>
+                ${probable
+                    ? html`<span class="badge badge-maybe" data-tip="Not heard from directly lately, but it's been relaying other stations' traffic — so it's very likely still up."><span class="dot dot-maybe"></span>${icon('waypoints')} ${statusLabel}</span>`
+                    : html`<span class="badge ${statusBadge}"><span class="dot ${statusDot}"></span>${statusLabel}</span>`}
                 ${backendBadge(d.backend)}
                 ${d.hw_model ? html`<span class="badge badge-type">${d.hw_model}</span>` : ''}
                 ${d.role ? html`<span class="badge">${d.role}</span>` : ''}
@@ -166,7 +178,8 @@ function renderDetail(body, d, ctx, drawer) {
 
         <section class="drawer-section"><div class="pd-tiles">${tiles}</div>
             ${d.first_seen ? html`<p class="faint nd-first">First heard ${fmtDateTime(d.first_seen, false)}</p>` : ''}
-            ${heard.bySaid ? html`<p class="faint nd-first">Last heard by a channel message under this name.${d.last_seen ? ` Its own key was last heard ${fmtDateTime(d.last_seen, false)}.` : ''}</p>` : ''}</section>
+            ${heard.bySaid ? html`<p class="faint nd-first">Last heard by a channel message under this name.${d.last_seen ? ` Its own key was last heard ${fmtDateTime(d.last_seen, false)}.` : ''}</p>` : ''}
+            ${probable ? html`<p class="faint nd-first nd-relay">${icon('waypoints')} Seen relaying other stations' traffic ${agoLong(d.last_relayed)} — so it is very likely still up.${heard.lastHeard ? ` It last announced itself ${agoLong(heard.lastHeard)}.` : ' It has not been heard announcing itself directly.'}</p>` : ''}</section>
 
         ${d.position ? html`<section class="drawer-section">
             <h3 class="section-title">${icon('map-pin')} Position

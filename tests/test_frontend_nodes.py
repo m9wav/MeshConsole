@@ -81,13 +81,91 @@ def test_what_counts_as_a_node_being_heard(tmp_path):
     assert done.stdout.strip().endswith('ok')
 
 
+PRESENCE = r"""
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+
+const el = () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {}, append() {}, classList: { add() {}, remove() {}, toggle() {} },
+    addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] });
+globalThis.document = { createElement: el, documentElement: el(), body: el(), addEventListener() {}, querySelector: () => null,
+    querySelectorAll: () => [], createDocumentFragment: el, createTextNode: () => ({}) };
+globalThis.window = globalThis;
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.location = { hash: '', origin: 'http://x', href: 'http://x/' };
+
+const m = await import(pathToFileURL(process.argv[2]).href);
+// Fix each timestamp once, so comparing p.at to it can never drift by a millisecond.
+const ago = (minutes) => new Date(Date.now() - minutes * 60000).toISOString();
+const HOUR = 60, DAY = 24 * 60;
+
+// 1. heard from directly and recently: online, and not merely "probably"
+{
+    const p = m.nodePresence(ago(10), null);
+    assert.equal(p.level, 'online'); assert.equal(p.probable, false);
+}
+
+// 2. the exact bug: silent by its own packets for days, but relaying minutes ago
+{
+    const relayed = ago(10);
+    const p = m.nodePresence(ago(4 * DAY), relayed);
+    assert.equal(p.level, 'online'); assert.equal(p.probable, true); assert.equal(p.at, relayed);
+}
+
+// 3. relaying within the day: probably online (stale), still said plainly
+{
+    const p = m.nodePresence(ago(4 * DAY), ago(3 * HOUR));
+    assert.equal(p.level, 'stale'); assert.equal(p.probable, true);
+}
+
+// 4. neither heard nor relayed within the day: offline, nothing to be hopeful about
+{
+    const p = m.nodePresence(ago(4 * DAY), ago(2 * DAY));
+    assert.equal(p.level, 'offline'); assert.equal(p.probable, false);
+}
+
+// 5. its own packets are the fresher evidence: online by them, not "probably"
+{
+    const direct = ago(5);
+    const p = m.nodePresence(direct, ago(3 * HOUR));
+    assert.equal(p.level, 'online'); assert.equal(p.probable, false); assert.equal(p.at, direct);
+}
+
+// 6. never heard from itself, only ever seen relaying: probably online on that alone
+{
+    const p = m.nodePresence(null, ago(15));
+    assert.equal(p.level, 'online'); assert.equal(p.probable, true);
+}
+
+// 7. nothing at all: offline
+{
+    const p = m.nodePresence(null, null);
+    assert.equal(p.level, 'offline'); assert.equal(p.probable, false);
+}
+console.log('ok');
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason='Node.js is not installed')
+def test_a_node_relaying_reads_as_probably_online(tmp_path):
+    harness = tmp_path / 'presence.mjs'
+    harness.write_text(PRESENCE)
+    done = subprocess.run([NODE, str(harness), NODES], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr or done.stdout
+    assert done.stdout.strip().endswith('ok')
+
+
 def test_the_panel_uses_it_for_the_state_the_tiles_and_the_note():
     with open(DRAWER, encoding='utf-8') as f:
         js = f.read()
     assert 'const heard = heardAs(d, namesakes);' in js
-    assert 'nodeState(heard.lastHeard)' in js and 'nodeState(d.last_seen)' not in js
+    # The state follows what was heard (direct or relayed), never the raw last_seen.
+    assert 'nodePresence(heard.lastHeard, d.last_relayed)' in js and 'nodeState(d.last_seen)' not in js
     assert 'heard.packets24h.toLocaleString()' in js
     assert 'Last heard by a channel message under this name.' in js
+    # A repeater seen relaying reads as "probably online", friendly and explained.
+    assert 'Probably online' in js and 'badge-maybe' in js
+    assert "Seen relaying other stations' traffic" in js
 
 
 def test_a_sender_opens_its_node_as_the_list_of_nodes_stands_at_the_click():

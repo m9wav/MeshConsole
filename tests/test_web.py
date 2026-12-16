@@ -1490,7 +1490,7 @@ class TestNewEndpoints:
         _, _, client = make(db)
         node = client.get('/api/node/!11112222').get_json()
         assert set(node) == {'id', 'name', 'short_name', 'backend', 'hw_model', 'role', 'first_seen',
-                             'last_seen', 'position', 'telemetry', 'packets_24h', 'port_counts',
+                             'last_seen', 'last_relayed', 'position', 'telemetry', 'packets_24h', 'port_counts',
                              'neighbors', 'recent_packets', 'channel_messages', 'said_last', 'said_24h',
                              'name_only'}
         assert node['name_only'] is False
@@ -1615,6 +1615,32 @@ class TestNewEndpoints:
         assert later['mc:aa1100000000'] == seen > announced['mc:aa1100000000']
         assert later['mc:bb2200000000'] == announced['mc:bb2200000000']
         assert 'mc:aa1100000000' not in self._last_seen(client, '?backend=meshtastic')
+
+    def test_a_node_detail_says_when_it_was_last_seen_relaying(self, tmp_db):
+        # A repeater last heard from in the spring but relaying every day: its
+        # panel should be able to say "probably still up", so last_relayed is
+        # returned alongside last_seen (which stays the node's own announcement).
+        for key, name in (('aa1100000000', 'Tor Relay'), ('bb2200000000', 'Moor Top')):
+            tmp_db.log_packet(_packet(f'mc:{key}', 'broadcast', 'NODEINFO', 200 * self.DAY, backend='meshcore',
+                                      raw={'adv_name': name, 'adv_key': key.ljust(64, '0')}))
+        seen, earlier = _ts(2 * self.DAY), _ts(5 * self.DAY)
+        # Tor Relay: three bytes -> a sighting.  Moor Top: two bytes once -> too little to go by.
+        tmp_db.batch_upsert_relay_seen([('aa1100000000', seen, earlier, seen), ('bb2200000000', seen, '', '')])
+        _, _, client = make(tmp_db)
+        tor = client.get('/api/node/mc:aa1100000000').get_json()
+        assert tor['last_relayed'] == seen
+        assert tor['last_seen'] == tmp_db.fetch_node_summary('mc:aa1100000000')['last_seen']  # own packet, untouched
+        assert tor['last_seen'] < seen                                   # heard from long before it was seen relaying
+        moor = client.get('/api/node/mc:bb2200000000').get_json()
+        assert moor['last_relayed'] is None                             # too little to go by: not called a sighting
+
+    def test_a_meshtastic_node_detail_has_no_relay_sighting(self, tmp_db):
+        # Relaying sightings are a MeshCore notion; a Meshtastic node's panel
+        # simply gets a null, never a stray value.
+        tmp_db.log_packet(_packet('!12341234', '^all', 'NODEINFO_APP', 10 * self.DAY,
+                                  raw={'decoded': {'user': {'longName': 'Shack'}}}))
+        _, _, client = make(tmp_db)
+        assert client.get('/api/node/!12341234').get_json()['last_relayed'] is None
 
     def test_nodes_include_role(self, seeded):
         db, _ = seeded
