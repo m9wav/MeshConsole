@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.24.1 (2026-12-16)
+
+### Changed
+
+- The channel directory example in `config.example.ini` uses a neutral placeholder URL.
+
 ## 4.24.0 (2026-12-16)
 
 ### Added
