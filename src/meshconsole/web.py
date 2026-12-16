@@ -53,7 +53,7 @@ from meshconsole.errors import MeshtasticToolError, RecipientUnknownError, Trace
 from meshconsole.meshcore_rx import rx_parties, sender_prefix
 from meshconsole.meshcore_channels import (
     MAX_LEARNED, ChannelBook, channel_hash_for, decode_group, derive_hash, derive_secret,
-    fetch_directory_names, group_channel_hash, group_sender)
+    directory_refresh_seconds, fetch_directory_names, group_channel_hash, group_sender)
 from meshconsole.models import BackendType
 from meshconsole.backend.feeder import MAX_BATCH_NAME, MAX_FRAMES_PER_POST, FeederNotRunning
 from meshconsole.backbone import Backbone
@@ -785,7 +785,9 @@ def create_app(orchestrator):
     # chat.  Read-only and additive: a name only makes a channel readable, its
     # own traffic still has to confirm it, and excluded names stay out.
     directory_urls = [u.strip() for u in cfg('Channels', 'directory_url', '').replace('\n', ',').split(',') if u.strip()]
-    directory_hours = max(1, cfg_int('Channels', 'directory_refresh_hours', 24))
+    directory_interval = directory_refresh_seconds(
+        cfg_int('Channels', 'directory_refresh_minutes', 0),
+        cfg_int('Channels', 'directory_refresh_hours', 0))
 
     def refresh_channel_directory():
         total = 0
@@ -810,7 +812,7 @@ def create_app(orchestrator):
                     refresh_channel_directory()
                 except Exception as e:
                     logger.info(f"Channel directory refresh failed: {e}")
-                time.sleep(directory_hours * 3600)
+                time.sleep(directory_interval)
         threading.Thread(target=_channel_directory_loop, name='channel-directory', daemon=True).start()
 
     app.config.update(

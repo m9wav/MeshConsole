@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.25.0 (2026-12-16)
+
+### Added
+
+- **Sub-hour channel directory refresh.** `[Channels] directory_refresh_minutes` sets how often the channel directory URL is re-fetched, for a faster feedback loop (minimum a minute); it takes precedence over `directory_refresh_hours`. The default stays 60 minutes.
+
 ## 4.24.1 (2026-12-16)
 
 ### Changed

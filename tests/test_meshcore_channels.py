@@ -405,3 +405,21 @@ class TestChannelDirectory:
             book.add(name)
         assert "#secret" not in book and "#devon" in book
         assert mc.decode_group(craft("#secret", "hi"), book) is None
+
+
+class TestDirectoryRefreshInterval:
+    """How often the channel directory is refreshed: minutes win over hours, a
+    sensible default, never less than a minute."""
+
+    def test_minutes_win_over_hours(self):
+        assert mc.directory_refresh_seconds(minutes=15, hours=24) == 900
+
+    def test_hours_when_no_minutes(self):
+        assert mc.directory_refresh_seconds(minutes=0, hours=2) == 7200
+
+    def test_default_when_neither(self):
+        assert mc.directory_refresh_seconds() == 3600
+        assert mc.directory_refresh_seconds(default_minutes=30) == 1800
+
+    def test_never_below_a_minute(self):
+        assert mc.directory_refresh_seconds(minutes=0, hours=0, default_minutes=0) == 60

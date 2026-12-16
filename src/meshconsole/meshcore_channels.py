@@ -236,6 +236,19 @@ def parse_directory_names(body: str) -> list[str]:
     return _dedupe(found)[:MAX_DIRECTORY]
 
 
+def directory_refresh_seconds(minutes: int = 0, hours: int = 0, default_minutes: int = 60) -> int:
+    """How often to refresh a channel directory, in seconds.  ``minutes`` wins
+    over ``hours`` (so sub-hour refresh is possible); if neither is set the
+    default is used.  Never less than a minute."""
+    if minutes > 0:
+        seconds = minutes * 60
+    elif hours > 0:
+        seconds = hours * 3600
+    else:
+        seconds = default_minutes * 60
+    return max(60, int(seconds))
+
+
 def fetch_directory_names(url: str, timeout: float = 15, max_bytes: int = 2_000_000) -> list[str]:
     """Fetch a channel directory URL and return its channel names.  http(s) only,
     read-only, size-capped.  Raises on a bad scheme or a network error."""
